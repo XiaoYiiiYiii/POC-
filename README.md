@@ -47,7 +47,10 @@ GitHub 镜像：
 ```bat
 git clone https://github.com/XiaoYiiiYiii/POC-.git D:\poc-inventory-entry-and-exit
 ```
+仓库是 **Private**，clone 时会要求账号 + 令牌：Gitee 用「私人令牌」，GitHub 用 PAT（勾 repo）。
 没装 git 就网页 `Code → Download ZIP` 解压。**路径别放桌面、别含中文**。
+
+> 本机 git 用的是免安装 MinGit，放在 `E:\Tools\git`，已加入用户 PATH；安装软件统一放 E 盘，C 盘只放系统。
 
 ### 3. 装依赖
 双击 **`安装依赖.bat`**。
