@@ -3,6 +3,9 @@ chcp 936 >nul
 title 一键更新 - POC 出入库录单助手
 cd /d "%~dp0"
 
+rem 把常见 git 安装位置补进 PATH（本机 git 装在 E 盘）
+set "PATH=%PATH%;E:\Tools\git\cmd;E:\Git\cmd;D:\Git\cmd;%ProgramFiles%\Git\cmd"
+
 echo ============================================
 echo    POC 出入库录单助手  ·  一键更新
 echo    目录：%CD%
@@ -75,9 +78,9 @@ rem ================== 异常提示 ==================
 :NOGIT
 echo  [X] 没找到 git
 echo.
-echo      这台电脑还没装 Git for Windows。
-echo      下载安装后重新打开本窗口即可：https://git-scm.com/download/win
-echo      安装时一路默认（勾选 Git from the command line）。
+echo      这台电脑还没装 git。本项目用的是免安装版：
+echo        下载 MinGit 解压到 E:\Tools\git 即可
+echo        或安装 Git for Windows：https://git-scm.com/download/win
 echo.
 pause
 exit /b 1
@@ -98,9 +101,9 @@ echo  [X] 连不上远端仓库
 echo.
 echo      这不是代码问题，通常是网络。可以依次试：
 echo        1) 浏览器打开 https://gitee.com 或 https://github.com ，确认能上网
-echo        2) GitHub 在国内经常连不上，改用 Gitee 的地址更稳
+echo        2) GitHub 在国内经常连不上，本项目默认走 Gitee
 echo        3) 公司网络限制时，用手机热点试一次
-echo        4) 本项目若配了两个远端，可切换：git remote -v 查看，git pull gitee master
+echo        4) 查看远端：git remote -v
 echo.
 pause
 exit /b 1
