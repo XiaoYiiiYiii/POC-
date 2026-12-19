@@ -45,7 +45,7 @@ echo.
 echo  完成：两个仓库都已是最新。
 echo.
 echo  窗口 5 秒后自动关闭...
-timeout /t 5 >nul
+ping -n 6 127.0.0.1 >nul
 exit /b 0
 
 

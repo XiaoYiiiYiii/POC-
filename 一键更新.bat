@@ -64,7 +64,7 @@ echo.
 echo  完成。data\ 目录里的本机配置没有被改动。
 echo.
 echo  窗口 8 秒后自动关闭...
-timeout /t 8 >nul
+ping -n 9 127.0.0.1 >nul
 exit /b 0
 
 :UPTODATE
