@@ -97,6 +97,12 @@ git clone https://github.com/XiaoYiiiYiii/POC-.git D:\poc-inventory-entry-and-ex
 
 git 本身不会主动监听远端，所以更新是"要用时点一下"，不是后台自动。
 
+### 改完代码怎么发回两个仓库
+
+双击 **`推送.bat`**：列出改动 → 让你输一句提交说明（直接回车用「更新」）→ 自动 `git add` + `commit` → 一条命令同时推 Gitee 和 GitHub（`origin` 上配了两个 pushurl）。
+
+命令行等价：`git push origin master`，或别名 `git sync`。
+
 ---
 
 ## 五、业务口径（详见 `说明.md`）
