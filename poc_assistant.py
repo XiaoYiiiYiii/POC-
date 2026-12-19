@@ -1,0 +1,3417 @@
+# -*- coding: utf-8 -*-
+"""
+POC 出入库助手（本地窗体）
+==========================
+页签一 · 出入库清单：选择 领用出库 / 采购入库 / 调拨入库(转入)，读表预览、分组汇总、导出 CSV。
+页签二 · 结存对账：读取表格结存，与 POC 原料库存查询比对，列出件数/重量差额与调平建议。
+
+运行：python poc_assistant.py
+默认空跑：只读表、出清单，不碰 POC。
+"""
+import os
+import re
+import csv
+import glob
+import json
+import threading
+import time
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+import poc_core as core
+import poc_enhance as enh
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# 真实配置统一放 data/（git 忽略），缺失时从 config.example/ 自动生成
+try:
+    from poc_paths import cfg as _cfg_path
+except Exception:
+    def _cfg_path(name, create=True):
+        return os.path.join(HERE, name)
+
+ADJ_LEDGER = _cfg_path("poc_adjust_ledger.json")
+
+
+def _adj_key(date, kind, batch, grade=""):
+    import re
+    b = re.sub(r"\s+", "", str(batch or "")).upper()
+    g = re.sub(r"\s+", "", str(grade or "")).upper()
+    return f"{date}|{kind}|{b}|{g}"
+
+
+def adj_ledger_get(date, kind, batch, grade=""):
+    """查补平台账：命中返回 {doc_no, pieces, ts}。补平单独一份台账，
+    不能和录入台账混存——同批号同日期会被录入流程的记录覆盖掉。"""
+    try:
+        with open(ADJ_LEDGER, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return (data.get("rows") or {}).get(_adj_key(date, kind, batch, grade))
+    except Exception:
+        return None
+
+
+def adj_ledger_put(date, kind, batch, grade, doc_no, pieces, weight=0.0):
+    from datetime import datetime as _dt
+    try:
+        data = {}
+        if os.path.exists(ADJ_LEDGER):
+            try:
+                with open(ADJ_LEDGER, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data.setdefault("rows", {})[_adj_key(date, kind, batch, grade)] = {
+            "date": date, "kind": kind, "batch": str(batch or "").strip(),
+            "grade": str(grade or "").strip(), "doc_no": str(doc_no or "").strip(),
+            "pieces": float(pieces or 0), "weight": float(weight or 0),
+            "ts": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        tmp = ADJ_LEDGER + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, ADJ_LEDGER)
+    except Exception:
+        pass
+
+# 录入类型下拉 → (方向键, 该类型对应的行 kind)；顺序即下拉顺序，采购入库放最上面
+RECORD_TYPES = {
+    "采购+调拨入库": ("inbound_mixed", ("purchase", "transfer")),
+    "采购入库": ("inbound_purchase", ("purchase",)),
+    "领用出库": ("outbound", ("领用", "转出")),
+    "调拨入库(转入)": ("inbound_transfer", ("transfer",)),
+}
+
+
+class AssistantApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        root.title("POC 出入库助手")
+        root.geometry("1280x840")
+        root.minsize(1080, 720)
+        self.cfg = core.load_config()
+        self.rows = []
+        self.direction = tk.StringVar(value="inbound_mixed")
+        # 开始录入的“录入类型”下拉（采购+调拨入库 / 采购入库 / 领用出库 / 调拨入库），与单据方向单选联动
+        self.record_dir = tk.StringVar(value="采购+调拨入库")
+        # 清单块顺序：in_first 入库在上 / out_first 出库在上
+        self.order_var = tk.StringVar(value="in_first")
+        # 自动刷新：定时重读本地文件，文件被 WPS 同步更新后自动刷新界面
+        self.auto_var = tk.BooleanVar(value=True)
+        self.auto_interval = int(self.cfg.get("auto_refresh_sec", 30))
+        self._src_path = None
+        self._last_mtime = None
+        # 页签跟随：False=自动跟随报表最新日期；True=用户手动选了历史页签，本次会话保持
+        self.sheet_manual = False
+        self._sheet_seen = []          # 上次读到的页签列表，用于判断是否新增最新日期
+
+        # 对账状态
+        self.balance_rows = []
+        self.poc_stock = {}
+        # POC 已有单据明细缓存：优先复用当天本地落盘，启动不必重连 POC 逐条读取
+        self.poc_details = self._cached_details_for(__import__("datetime").date.today().isoformat())
+        self.poc_read_ok = bool(self.poc_details)   # 是否已从 POC / 缓存拿到可信明细
+        self.poc_read_error = ""
+        self.poc_state = "unknown"      # unknown / ok / fail（fail 时禁止录入）
+        self.poc_fail_msg = ""
+        self.auto_mark_var = tk.BooleanVar(value=True)  # 读表后自动比对 POC 已录
+        self.diff_rows = []
+        self.only_diff = tk.BooleanVar(value=True)
+        # 补平：当前计划 / 失败待重跑条目（两段式执行用）
+        self._adjust_plan = None
+        self._adjust_fail_plan = {"inbound": [], "outbound": []}
+        self.poc_export_var = tk.StringVar()
+        self.sort_col = None
+        self.sort_reverse = False
+
+        # ---- 增强能力 ----
+        self.enh_log = enh.OperationLog()
+        self.ckpt = enh.Checkpoint()
+        self.runner = enh.OneClickRunner()
+        self.speed_var = tk.StringVar(value="稳健（推荐）")
+        self.enh_busy = False
+        self.enh_status = tk.StringVar(value="就绪")
+        self.map_result = {}           # 智能表头识别结果
+        self.sess = None               # 当前操作日志会话
+
+        # 定重重量差方向：1 = 结存−应有；-1 = 应有−结存
+        self.fix_diff_sign = tk.IntVar(value=1)
+        # 表头按列筛选：{表标识: {列: 允许值集合}}，空集合=不过滤
+        self.bal_filters = {}
+        self.fix_filters = {}
+
+        # 申请单 × 库存报表 核对
+        self.req_data = []
+        self.req_var = tk.StringVar()
+        self.req_sheet_var = tk.StringVar()
+        self.req_filters = {}
+        self.req_sort_col = None
+        self.req_sort_reverse = False
+
+        self._build_ui()
+        self._load_path_default()
+        self._unpin_self()
+        self.root.after(200, self.read_list)
+        self.root.after(2000, self._auto_tick)
+
+    def _unpin_self(self):
+        """确保助手窗口不被置顶：正常叠放，可以被 POC/WPS 等其他窗口盖住。"""
+        try:
+            self.root.attributes("-topmost", False)
+        except Exception:
+            pass
+        try:
+            import ctypes
+            import win32con
+            import win32gui
+            self.root.update_idletasks()
+            hwnd = int(self.root.winfo_id())
+            # Tk 的 winfo_id 是内部窗口，置顶标记挂在顶层窗口上
+            try:
+                hwnd = ctypes.windll.user32.GetParent(hwnd) or hwnd
+            except Exception:
+                pass
+            win32gui.SetWindowPos(
+                hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0,
+                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW)
+        except Exception:
+            pass
+
+    # ---------- 界面 ----------
+    def _build_ui(self):
+        pad = {"padx": 6, "pady": 4}
+
+        # 数据源（两页共用）：可为单个表格文件，也可为 WPS 本地同步目录
+        filef = ttk.LabelFrame(self.root, text="数据源（库存报表 xlsx 或同步目录）")
+        filef.pack(fill="x", **pad)
+        self.path_var = tk.StringVar()
+        ttk.Entry(filef, textvariable=self.path_var).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(filef, text="选文件…", command=self._browse).pack(side="left", padx=(4, 2))
+        ttk.Button(filef, text="选目录…", command=self._browse_dir).pack(side="left", padx=2)
+        ttk.Button(filef, text="刷新最新表", command=self._pull_cloud).pack(side="left", padx=2)
+        self.sheet_var = tk.StringVar()
+        self.sheet_combo = ttk.Combobox(filef, textvariable=self.sheet_var, width=18, state="readonly")
+        self.sheet_combo.pack(side="left", padx=8)
+        self.sheet_combo.bind("<<ComboboxSelected>>", self._on_sheet_manual)
+
+        # 日志（共用，固定在底部，先打包以保住高度）
+        logf = ttk.LabelFrame(self.root, text="日志")
+        logf.pack(side="bottom", fill="x", **pad)
+        logrow = ttk.Frame(logf)
+        logrow.pack(fill="both", expand=True, padx=6, pady=4)
+        self.log = tk.Text(logrow, height=6, wrap="word", state="disabled", font=("Consolas", 9))
+        log_ysb = ttk.Scrollbar(logrow, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=log_ysb.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        log_ysb.pack(side="right", fill="y")
+
+        nb = ttk.Notebook(self.root)
+        nb.pack(fill="both", expand=True, **pad)
+        self.nb = nb
+        self.tab_list = ttk.Frame(nb)
+        self.tab_bal = ttk.Frame(nb)
+        self.tab_fix = ttk.Frame(nb)
+        self.tab_auto = ttk.Frame(nb)
+        self.tab_req = ttk.Frame(nb)
+        nb.add(self.tab_list, text="出入库清单")
+        nb.add(self.tab_bal, text="结存对账")
+        nb.add(self.tab_fix, text="定重校验")
+        nb.add(self.tab_req, text="申请单核对")
+        nb.add(self.tab_auto, text="⚡ 一键自动化")
+
+        self._build_list_tab(self.tab_list)
+        self._build_balance_tab(self.tab_bal)
+        self._build_fix_tab(self.tab_fix)
+        self._build_req_tab(self.tab_req)
+        self._build_auto_tab(self.tab_auto)
+
+    # ===== 页签一：出入库清单 =====
+    def _build_list_tab(self, parent):
+        pad = {"padx": 6, "pady": 4}
+        top = ttk.LabelFrame(parent, text="单据方向")
+        top.pack(fill="x", **pad)
+        for key, title in core.DIRECTIONS.items():
+            ttk.Radiobutton(top, text=title, value=key, variable=self.direction,
+                            command=self._on_dir_change).pack(side="left", padx=10, pady=6)
+
+        readf = ttk.Frame(parent)
+        readf.pack(anchor="w", padx=6, pady=2)
+        ttk.Button(readf, text="读取清单", command=self.read_list).pack(side="left", padx=(0, 6))
+        ttk.Button(readf, text="刷新（重读表）", command=self.read_list).pack(side="left")
+        self.order_btn = ttk.Button(readf, text="⇅ 出库在上", command=self._toggle_order)
+        self.order_btn.pack(side="left", padx=(10, 0))
+        ttk.Checkbutton(readf, text="自动刷新", variable=self.auto_var).pack(side="left", padx=(10, 0))
+        ttk.Label(readf, text="间隔(秒):").pack(side="left", padx=(10, 2))
+        self.interval_combo = ttk.Combobox(readf, values=["10", "15", "30"], width=4, state="readonly")
+        self.interval_combo.set(str(self.auto_interval))
+        self.interval_combo.pack(side="left")
+        self.interval_combo.bind("<<ComboboxSelected>>", self._on_interval_change)
+        ttk.Label(readf, text="筛选:").pack(side="left", padx=(16, 2))
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *a: self._render())
+        ttk.Entry(readf, textvariable=self.search_var, width=18).pack(side="left")
+
+        statf = ttk.Frame(parent)
+        statf.pack(fill="x", **pad)
+        self.stat_var = tk.StringVar(value="尚未读取")
+        ttk.Label(statf, textvariable=self.stat_var, font=("Microsoft YaHei", 10, "bold")).pack(side="left")
+        self.group_var = tk.StringVar()
+        ttk.Label(statf, textvariable=self.group_var, foreground="#555").pack(side="left", padx=20)
+        self.stale_var = tk.StringVar(value="")
+        self.stale_lbl = ttk.Label(statf, textvariable=self.stale_var, foreground="#b00000")
+        self.stale_lbl.pack(side="left", padx=12)
+
+        # 录入选项与按钮先在底部固定打包，避免清单树把它们挤出可视区
+        optf = ttk.LabelFrame(parent, text="录入选项（默认勾选：连接 POC · 保存 · 审核 · 比对已有单）")
+        optf.pack(side="bottom", fill="x", **pad)
+        self.apply_var = tk.BooleanVar(value=True)
+        self.save_var = tk.BooleanVar(value=True)
+        self.approve_var = tk.BooleanVar(value=True)
+        self.match_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(optf, text="连接 POC 录入", variable=self.apply_var).pack(side="left", padx=8)
+        ttk.Checkbutton(optf, text="保存草稿（待审核）", variable=self.save_var).pack(side="left", padx=8)
+        ttk.Checkbutton(optf, text="审核（高风险）", variable=self.approve_var).pack(side="left", padx=8)
+        ttk.Checkbutton(optf, text="比对已有单(不新建)", variable=self.match_var).pack(side="left", padx=8)
+        ttk.Label(optf, text="只录前 N 条(0=全部):").pack(side="left", padx=(16, 2))
+        self.limit_var = tk.StringVar(value="0")
+        ttk.Entry(optf, textvariable=self.limit_var, width=6).pack(side="left")
+
+        btns = ttk.Frame(parent)
+        btns.pack(side="bottom", fill="x", **pad)
+        ttk.Button(btns, text="导出核对 CSV", command=self.export_csv).pack(side="left", padx=6)
+        ttk.Label(btns, text="录入类型:").pack(side="left", padx=(10, 2))
+        self.record_combo = ttk.Combobox(btns, textvariable=self.record_dir, width=17,
+                                         state="readonly", values=list(RECORD_TYPES.keys()))
+        self.record_combo.pack(side="left")
+        self.record_combo.bind("<<ComboboxSelected>>", self._on_record_dir_change)
+        self.mark_btn = ttk.Button(btns, text="比对 POC 已录", command=self.annotate_poc_records)
+        self.mark_btn.pack(side="left", padx=6)
+        self.recon_btn = ttk.Button(btns, text="重连 POC", command=self.reconnect_poc)
+        self.recon_btn.pack(side="left", padx=6)
+        ttk.Checkbutton(btns, text="自动比对 POC", variable=self.auto_mark_var).pack(side="left", padx=6)
+        self.clean_btn = ttk.Button(btns, text="清理 POC 多余明细", command=self.start_clean)
+        self.clean_btn.pack(side="left", padx=6)
+        self.auto_clean_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(btns, text="比对后自动清理", variable=self.auto_clean_var).pack(side="left", padx=6)
+        self.run_btn = ttk.Button(btns, text="开始录入", command=self.start_run)
+        self.run_btn.pack(side="left", padx=6)
+
+        # 报表 vs POC 合计核对表（清单树下方通栏，不挤压清单列宽）
+        totf = ttk.LabelFrame(parent, text="报表 vs POC 合计核对（件数 / 重量）")
+        totf.pack(side="bottom", fill="x", **pad)
+        tcols = ("cat", "r_pcs", "p_pcs", "d_pcs", "r_wt", "p_wt", "d_wt", "status")
+        self.tot_tree = ttk.Treeview(totf, columns=tcols, show="headings", height=4)
+        theads = {"cat": "类别", "r_pcs": "报表件数", "p_pcs": "POC件数", "d_pcs": "件差",
+                  "r_wt": "报表重量", "p_wt": "POC重量", "d_wt": "重差", "status": "核对"}
+        twidths = {"cat": 110, "r_pcs": 90, "p_pcs": 90, "d_pcs": 80,
+                   "r_wt": 100, "p_wt": 100, "d_wt": 90, "status": 80}
+        for c in tcols:
+            self.tot_tree.heading(c, text=theads[c])
+            self.tot_tree.column(c, width=twidths[c], anchor="center")
+        self.tot_tree.tag_configure("ok", foreground="#1f6f3f")
+        self.tot_tree.tag_configure("bad", foreground="#b00000")
+        self.tot_tree.pack(side="left", fill="x", expand=True)
+
+        listf = ttk.Frame(parent)
+        cols = ("row", "brand", "spec", "grade", "batch", "pieces", "weight", "status", "remark", "owner")
+        self.tree = ttk.Treeview(listf, columns=cols, show="tree headings", height=12)
+        heads = {"row": "行", "brand": "品牌", "spec": "规格", "grade": "等级", "batch": "批号",
+                 "pieces": "件数", "weight": "重量", "status": "状态", "remark": "备注", "owner": "归属"}
+        defaults = {"row": 50, "brand": 85, "spec": 90, "grade": 50, "batch": 150,
+                    "pieces": 65, "weight": 90, "status": 75, "remark": 150, "owner": 130}
+        saved_w = self.cfg.get("col_widths", {}) or {}
+        widths = dict(defaults)
+        for k, v in saved_w.items():
+            try:
+                widths[k] = max(40, int(v))
+            except (TypeError, ValueError):
+                pass
+        for c in cols:
+            self.tree.heading(c, text=heads[c])
+            self.tree.column(c, width=widths[c], anchor="center" if c in ("row", "pieces", "weight") else "w")
+        self.tree.column("#0", width=220, minwidth=120, anchor="w")
+        self.tree.tag_configure("block", background="#eef2f7", foreground="#1f3a5f")
+        self.tree.tag_configure("rec_new", foreground="#1f6f3f")
+        self.tree.tag_configure("rec_ok", foreground="#777777")
+        self.tree.tag_configure("rec_warn", foreground="#b00000")
+        self.tree.tag_configure("rec_fail", foreground="#8b0000", background="#ffe0e0")
+        self.tree.tag_configure("rec_pend", foreground="#8a5a00", background="#fff4d6")
+        ttk.Style(self.root).configure("Treeview", rowheight=28)
+        ysb = ttk.Scrollbar(listf, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(listf, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscroll=ysb.set, xscroll=xsb.set)
+        xsb.pack(side="bottom", fill="x")
+        self.tree.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+        self.tree.bind("<ButtonRelease-1>", lambda e: self._save_col_widths())
+        self._enable_copy(self.tree)
+
+        listf.pack(fill="both", expand=True, **pad)
+
+    # ===== 页签四：一键自动化 =====
+    def _build_auto_tab(self, parent):
+        pad = {"padx": 8, "pady": 6}
+
+        intro = ttk.LabelFrame(parent, text="全流程一键闭环（读表 → 映射校验 → 清洗 → 录入 → 回读核对 → 报告）")
+        intro.pack(fill="x", **pad)
+        ttk.Label(intro, text="选择录入类型与速度后点「一键执行」，全程无需中途点击确认；"
+                              "随时可点「紧急停止」，已录入进度会保存为断点。",
+                  foreground="#444", wraplength=1040).pack(anchor="w", padx=8, pady=(6, 2))
+
+        row1 = ttk.Frame(intro)
+        row1.pack(fill="x", padx=8, pady=6)
+        ttk.Label(row1, text="录入类型:").pack(side="left", padx=(0, 4))
+        self.auto_dir = tk.StringVar(value="采购入库")
+        ttk.Combobox(row1, textvariable=self.auto_dir, state="readonly",
+                     values=list(RECORD_TYPES.keys()), width=18).pack(side="left", padx=4)
+        ttk.Label(row1, text="速度档位:").pack(side="left", padx=(16, 4))
+        ttk.Combobox(row1, textvariable=self.speed_var, state="readonly",
+                     values=list(enh.SPEED_PRESETS.keys()), width=14).pack(side="left", padx=4)
+        self.speed_desc = tk.StringVar(value=enh.SPEED_PRESETS["稳健（推荐）"]["desc"])
+        ttk.Label(row1, textvariable=self.speed_desc, foreground="#666", wraplength=380).pack(side="left", padx=10)
+        row1.bind("<<ComboboxSelected>>", lambda e: self._on_speed_change())
+
+        row2 = ttk.Frame(intro)
+        row2.pack(fill="x", padx=8, pady=(0, 8))
+        self.auto_run_btn = ttk.Button(row2, text="▶ 一键执行", command=self.one_click)
+        self.auto_run_btn.pack(side="left", padx=4)
+        self.auto_stop_btn = ttk.Button(row2, text="■ 紧急停止", command=self.stop_click, state="disabled")
+        self.auto_stop_btn.pack(side="left", padx=4)
+        ttk.Button(row2, text="仅刷新断点状态", command=self._refresh_ckpt).pack(side="left", padx=4)
+
+        prog = ttk.LabelFrame(parent, text="执行进度")
+        prog.pack(fill="x", **pad)
+        self.enh_status = tk.StringVar(value="就绪")
+        ttk.Label(prog, textvariable=self.enh_status, font=("Microsoft YaHei", 10, "bold")).pack(anchor="w", padx=8, pady=4)
+        self.pbar = ttk.Progressbar(prog, mode="determinate", maximum=100, value=0)
+        self.pbar.pack(fill="x", padx=8, pady=(0, 8))
+
+        mapf = ttk.LabelFrame(parent, text="字段智能映射（自动识别表头 ↔ 业务字段，可手工调整）")
+        mapf.pack(fill="x", **pad)
+        mrow = ttk.Frame(mapf)
+        mrow.pack(fill="x", padx=8, pady=6)
+        ttk.Button(mrow, text="自动识别表头", command=self.auto_detect_mapping).pack(side="left", padx=4)
+        ttk.Button(mrow, text="应用映射到配置", command=self.apply_mapping).pack(side="left", padx=4)
+        ttk.Button(mrow, text="恢复默认映射", command=self.reset_mapping).pack(side="left", padx=4)
+        self.map_info = tk.StringVar(value="尚未识别；点「自动识别表头」从当前表格第 1–12 行推断。")
+        ttk.Label(mapf, textvariable=self.map_info, wraplength=1040, foreground="#444",
+                  justify="left").pack(anchor="w", padx=8, pady=(0, 8))
+
+        files = ttk.LabelFrame(parent, text="断点 / 日志 / 报告")
+        files.pack(fill="x", **pad)
+        frow = ttk.Frame(files)
+        frow.pack(fill="x", padx=8, pady=8)
+        ttk.Button(frow, text="打开日志目录", command=lambda: self._open_dir(enh.LOG_DIR)).pack(side="left", padx=4)
+        ttk.Button(frow, text="打开校验报告目录", command=lambda: self._open_dir(enh.REPORT_DIR)).pack(side="left", padx=4)
+        ttk.Button(frow, text="打开断点目录", command=lambda: self._open_dir(enh.CKPT_DIR)).pack(side="left", padx=4)
+        self.ckpt_info = tk.StringVar(value="断点：无")
+        ttk.Label(frow, textvariable=self.ckpt_info, foreground="#666").pack(side="left", padx=12)
+        self._refresh_ckpt()
+
+    def _on_speed_change(self):
+        self.speed_desc.set(enh.SPEED_PRESETS.get(self.speed_var.get(), {}).get("desc", ""))
+
+    def _open_dir(self, path):
+        try:
+            os.makedirs(path, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(path)
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            messagebox.showinfo("提示", f"无法打开目录：{e}\n路径：{path}")
+
+    def _refresh_ckpt(self):
+        src = str(self.path_var.get() or "")
+        title = self.auto_dir.get()
+        ck = enh.Checkpoint().open(src, title)
+        self.ckpt_info.set("断点：" + ck.summary())
+
+    def auto_detect_mapping(self):
+        """从当前数据源的表格自动识别表头并给出映射建议。"""
+        try:
+            self._sync_cfg(save_path=False)
+            ws, wb = core._load_ws(self.cfg)
+            mapper = enh.HeaderMapper()
+            detected = mapper.detect(ws)
+            if wb is not None:
+                wb.close()
+            self.map_result = detected
+            hr = detected.get("header_row")
+            mp = detected.get("map", {})
+            lines = [f"识别表头行：第 {hr} 行，置信度 {detected.get('confidence', 0)}" if hr else "未识别到表头",
+                     "映射：" + "， ".join(f"{k}→{v}" for k, v in mp.items())]
+            warns = detected.get("warnings", [])
+            if warns:
+                lines.append("告警：" + "；".join(warns))
+            self.map_info.set("\n".join(lines))
+            self._log("[智能映射] " + " | ".join(lines))
+        except Exception as e:
+            self.map_info.set(f"识别失败：{e}")
+            self._log(f"[智能映射] 识别失败：{e}")
+
+    def apply_mapping(self):
+        """把识别/手工调整后的映射写回配置。"""
+        mp = (self.map_result or {}).get("map", {})
+        if not mp:
+            messagebox.showinfo("提示", "请先点「自动识别表头」。")
+            return
+        warns = enh.HeaderMapper.validate(mp)
+        if warns:
+            if not messagebox.askyesno("映射不完整", "\n".join(warns) + "\n仍要应用吗？"):
+                return
+        self.cfg.setdefault("column_map", {}).update(mp)
+        if (self.map_result or {}).get("header_row"):
+            # 表头行 h，数据从 h+2 开始（保留一行隔开），不覆盖已有配置时更保守：仅在识别成功时更新
+            self.cfg["header_row"] = self.map_result["header_row"]
+            self.cfg["data_start_row"] = self.map_result["header_row"] + 2
+        core.save_config(self.cfg)
+        self._log(f"[智能映射] 已应用：{mp}，header_row={self.cfg.get('header_row')}，"
+                  f"data_start_row={self.cfg.get('data_start_row')}")
+        messagebox.showinfo("完成", "映射已保存到配置，下次读表生效。")
+
+    def reset_mapping(self):
+        mp = dict(core.DEFAULT_COLUMN_MAP) if hasattr(core, "DEFAULT_COLUMN_MAP") else {
+            "brand": "A", "spec": "B", "grade": "C", "batch_no": "D",
+            "in_qty_pieces": "G", "in_weight": "H", "out_qty_pieces": "I", "out_weight": "J",
+            "balance_pieces": "K", "balance_weight": "L", "pack_weight": "S", "remark": "M"}
+        self.cfg["column_map"] = mp
+        core.save_config(self.cfg)
+        self.map_result = {}
+        self.map_info.set("已恢复默认列映射：" + "， ".join(f"{k}→{v}" for k, v in mp.items()))
+        self._log("[智能映射] 已恢复默认列映射")
+
+    def _entry_callback(self, rows, runner):
+        """一键流程的「录入 POC」阶段：复用既有三条写单流程，但改为直接调用、收集结果。"""
+        title = self.auto_dir.get()
+        key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
+        sess = runner.result.get("session") or {}
+        sess_id = sess.get("session", "")
+        success = failed = 0
+        errors = []
+        ck = enh.Checkpoint().open(str(self.path_var.get() or ""), title)
+        pending = [x for x in rows if not ck.is_done(x)]
+        self._log(f"[一键] 断点续传：共 {len(rows)} 条，已完成 {len(rows) - len(pending)} 条，"
+                  f"待录 {len(pending)} 条。")
+        if not pending:
+            return {"success": 0, "failed": 0, "errors": [], "skipped": len(rows)}
+
+        from poc_outbound import PocInboundClient, PocTransferClient, PocClient, ANCHORS
+        rt = enh.speed_runtime(self.speed_var.get(), self.cfg.get("runtime", {}))
+        rt["dry_run"] = False
+        rt["save_document"] = self.save_var.get()
+        rt["approve_document"] = self.approve_var.get()
+
+        def step(item, idx, total, client, fn):
+            nonlocal success, failed
+            if runner.cancelled():
+                raise KeyboardInterrupt("用户紧急停止")
+            runner.progress.update(stage="录入 POC", index=idx, total=total,
+                                   message=f"{idx}/{total} {item.get('batch_no','')}")
+            self.root.after(0, lambda: self.enh_status.set(f"录入中 {idx}/{total}：{item.get('batch_no','')}"))
+            self.root.after(0, lambda: self.pbar.configure(value=int(idx / max(1, total) * 100)))
+            # 每条录入前确认 POC 主窗是最大化，窗口被还原成窗口化时自动拉回
+            try:
+                ok_max, fixed = client._ensure_main_maximized()
+                if fixed:
+                    self._log("  [窗口] 检测到 POC 主窗不是最大化，已自动最大化后继续录入")
+            except Exception:
+                pass
+            try:
+                fn(item, idx)
+                ck.mark_done(item)
+                enh.OperationLog().write_item(sess_id, item, "成功")
+                success += 1
+            except Exception as e:
+                failed += 1
+                errors.append(f"{item.get('batch_no')}: {e}")
+                ck.mark_failed(item, str(e))
+                enh.OperationLog().write_item(sess_id, item, "失败", str(e))
+                self._log(f"  [失败] {item.get('batch_no')}: {e}")
+
+        if key == "inbound_purchase":
+            client = PocInboundClient(rt, ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            groups = {}
+            for x in pending:
+                sup = (x.get("supplier") or x.get("brand") or "").strip()
+                groups.setdefault(sup or "待核实", []).append(x)
+            total = len(pending)
+            idx = 0
+            for sup, grp in groups.items():
+                if runner.cancelled():
+                    ck.pause("用户紧急停止")
+                    break
+                ok = client.open_new_inbound(sup)
+                if not ok:
+                    client.close_doc()
+                    failed += len(grp)
+                    errors.append(f"供应商 {sup} 无法开单")
+                    continue
+                for item in grp:
+                    idx += 1
+                    step(item, idx, total, client, client.enter_one_inbound)
+                client.save()
+                client.approve()
+                client.close_doc()
+        elif key == "inbound_transfer":
+            client = PocTransferClient(rt, ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            wh = (pending[0].get("warehouse") or "").strip()
+            client.open_new_transfer(wh)
+            total = len(pending)
+            for idx, item in enumerate(pending, 1):
+                step(item, idx, total, client, client.enter_one_inbound)
+            client.save()
+            client.approve()
+            client.close_doc()
+        else:
+            client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            client.open_new_outbound()
+            total = len(pending)
+            for idx, item in enumerate(pending, 1):
+                step(item, idx, total, client, client.enter_one)
+            client.save()
+            client.approve()
+        if not runner.cancelled():
+            ck.complete()
+        return {"success": success, "failed": failed, "errors": errors, "skipped": len(rows) - len(pending)}
+
+    def _verify_callback(self, rows, entry, runner):
+        """回读核对：优先用 POC 明细缓存比对，生成校验报告。"""
+        results = []
+        for item in rows:
+            if runner.cancelled():
+                break
+            if not enh.Checkpoint().is_done(item):
+                continue
+            # 从 POC 明细缓存里按批号+等级找对应行
+            poc_row = None
+            for d in getattr(self, "poc_details", []) or []:
+                if str(d.get("batch_no", "")).strip() == str(item.get("batch_no", "")).strip():
+                    poc_row = d
+                    break
+            ok, reason = enh.VerifyReport.compare(item, poc_row)
+            results.append({"item": item, "poc_qty": (poc_row or {}).get("pieces", ""),
+                            "poc_weight": (poc_row or {}).get("weight", ""),
+                            "ok": ok, "reason": reason, "doc_no": (poc_row or {}).get("doc_no", "")})
+        return results
+
+    def _report_callback(self, direction, verify, runner):
+        path = enh.VerifyReport().build(direction, verify)
+        if path:
+            self._log(f"[一键] 校验报告已生成：{path}")
+        return path
+
+    def one_click(self):
+        """一键执行全流程（后台线程），阶段回调串接既有能力。"""
+        if self.enh_busy:
+            messagebox.showinfo("提示", "已有任务在执行中。")
+            return
+        if not self.rows:
+            messagebox.showinfo("提示", "请先读取清单，或确认数据源已配置。")
+            return
+        if not self.apply_var.get():
+            if not messagebox.askyesno("空跑模式", "当前未勾选「连接 POC 录入」，一键执行将只做读表/映射/校验，不写 POC。继续？"):
+                return
+        title = self.auto_dir.get()
+        _, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
+        use_rows = [x for x in self.rows if x.get("kind") in kinds and x.get("record_state") != "已录"]
+        if not use_rows:
+            messagebox.showinfo("提示", "所选类型没有待录入的明细。")
+            return
+        if not messagebox.askyesno("一键执行确认",
+                                   f"即将一键执行：{title} {len(use_rows)} 条明细。\n"
+                                   f"速度={self.speed_var.get()}，保存={self.save_var.get()}，审核={self.approve_var.get()}。\n"
+                                   f"中途可点「紧急停止」，进度自动保存为断点。\n是否开始？"):
+            return
+        self.enh_busy = True
+        self.auto_run_btn.configure(state="disabled")
+        self.auto_stop_btn.configure(state="normal")
+        self.pbar.configure(value=0)
+        self.runner.set_callbacks(
+            read=lambda: use_rows,
+            map=lambda rows: {"warnings": enh.HeaderMapper.validate(self.cfg.get("column_map", {}))},
+            entry=self._entry_callback,
+            verify=self._verify_callback,
+            report=self._report_callback,
+        )
+        self.sess = enh.OperationLog().start_session()
+        self.runner.set_session(self.sess)
+
+        def work():
+            result = self.runner.run(direction=title)
+            def done():
+                self.enh_busy = False
+                self.auto_run_btn.configure(state="normal")
+                self.auto_stop_btn.configure(state="disabled")
+                self.pbar.configure(value=100)
+                self.enh_status.set(result.get("summary", "完成"))
+                self._refresh_ckpt()
+                self._log("[一键] " + result.get("summary", ""))
+                if result.get("report"):
+                    messagebox.showinfo("一键流程完成",
+                                        result.get("summary", "") + f"\n\n校验报告：\n{result['report']}")
+                else:
+                    messagebox.showinfo("一键流程完成", result.get("summary", "完成"))
+            self.root.after(0, done)
+        threading.Thread(target=self._com_thread(work, "一键自动化"), daemon=True).start()
+
+    def stop_click(self):
+        if self.enh_busy:
+            self.runner.cancel()
+            self.enh_status.set("正在停止…（已录入条目会保留为断点）")
+            self._log("[一键] 已发出紧急停止请求")
+
+    # ===== 页签二：结存对账 =====
+    def _build_balance_tab(self, parent):
+        pad = {"padx": 6, "pady": 4}
+
+        # POC 导出表路径（常驻，类似数据源）
+        expf = ttk.Frame(parent)
+        expf.pack(fill="x", **pad)
+        ttk.Label(expf, text="POC 导出表:").pack(side="left", padx=(6, 4))
+        ttk.Entry(expf, textvariable=self.poc_export_var).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(expf, text="浏览…", command=self._browse_poc_export).pack(side="left", padx=4)
+
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", **pad)
+        ttk.Button(bar, text="刷新", command=self.refresh_all).pack(side="left", padx=6)
+        ttk.Button(bar, text="读取表格结存", command=self.read_balance).pack(side="left", padx=6)
+        ttk.Button(bar, text="从 POC 取库存", command=self.fetch_poc_stock).pack(side="left", padx=6)
+        ttk.Button(bar, text="导入 POC 导出表", command=self.import_poc_export).pack(side="left", padx=6)
+        ttk.Button(bar, text="重新比对", command=self.reconcile).pack(side="left", padx=6)
+        ttk.Button(bar, text="生成补平清单", command=self.build_adjust).pack(side="left", padx=6)
+        ttk.Button(bar, text="导出差异 CSV", command=self.export_diff).pack(side="left", padx=6)
+        ttk.Checkbutton(bar, text="只看差异", variable=self.only_diff,
+                        command=self._render_diff).pack(side="left", padx=12)
+        self.bal_stat = tk.StringVar(value="尚未读取表格结存")
+        ttk.Label(bar, textvariable=self.bal_stat, font=("Microsoft YaHei", 10, "bold")).pack(side="left", padx=16)
+
+        # 补平操作行
+        adjf = ttk.LabelFrame(parent, text="连接 POC 补平（默认空跑，不碰 POC）")
+        adjf.pack(fill="x", **pad)
+        self.adj_apply_var = tk.BooleanVar(value=False)
+        self.adj_save_var = tk.BooleanVar(value=False)
+        self.adj_approve_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(adjf, text="连接 POC 补平", variable=self.adj_apply_var).pack(side="left", padx=8)
+        ttk.Checkbutton(adjf, text="保存草稿(待审核)", variable=self.adj_save_var).pack(side="left", padx=8)
+        ttk.Checkbutton(adjf, text="审核(高风险)", variable=self.adj_approve_var).pack(side="left", padx=8)
+        self.adj_btn = ttk.Button(adjf, text="执行补平", command=self.start_adjust)
+        self.adj_btn.pack(side="left", padx=12)
+        self.retry_btn = ttk.Button(adjf, text="重跑失败条目", command=self.retry_failed_adjust,
+                                    state="disabled")
+        self.retry_btn.pack(side="left", padx=6)
+        self.adj_stat = tk.StringVar(value="")
+        ttk.Label(adjf, textvariable=self.adj_stat, foreground="#b00").pack(side="left", padx=10)
+
+        bf = ttk.Frame(parent)
+        bf.pack(fill="both", expand=True, **pad)
+        cols = ("brand", "spec", "batch", "grade", "t_pcs", "t_wt", "p_pcs", "p_wt",
+                "d_pcs", "d_wt", "direction", "note")
+        self.bal_tree = ttk.Treeview(bf, columns=cols, show="headings", height=14)
+        heads = {"batch": "批号", "brand": "品牌", "spec": "规格", "grade": "等级",
+                 "t_pcs": "表结存件", "t_wt": "表结存重", "p_pcs": "POC件", "p_wt": "POC重",
+                 "d_pcs": "件差", "d_wt": "重差", "direction": "调平建议", "note": "备注"}
+        widths = {"batch": 160, "brand": 90, "spec": 90, "grade": 60, "t_pcs": 80, "t_wt": 90,
+                  "p_pcs": 70, "p_wt": 80, "d_pcs": 70, "d_wt": 80, "direction": 120, "note": 150}
+        for c in cols:
+            self.bal_tree.heading(c, text=heads[c] + " ▼", command=lambda _c=c: self._sort_by(_c))
+            self.bal_tree.column(c, width=widths[c], anchor="center" if c not in ("batch", "brand", "spec", "direction", "note") else "w")
+        ysb = ttk.Scrollbar(bf, orient="vertical", command=self.bal_tree.yview)
+        self.bal_tree.configure(yscroll=ysb.set)
+        self.bal_tree.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+        self._enable_copy(self.bal_tree, "bal")
+
+    # ===== 页签三：定重校验（独立选日期页签） =====
+    def _build_fix_tab(self, parent):
+        pad = {"padx": 6, "pady": 4}
+
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", **pad)
+        ttk.Label(bar, text="报表日期页签:").pack(side="left", padx=(6, 4))
+        self.fix_sheet_var = tk.StringVar()
+        self.fix_sheet_combo = ttk.Combobox(bar, textvariable=self.fix_sheet_var,
+                                             width=16, state="readonly")
+        self.fix_sheet_combo.pack(side="left", padx=4)
+        ttk.Button(bar, text="刷新页签", command=self._fill_fix_sheets).pack(side="left", padx=4)
+        ttk.Button(bar, text="读取并校验", command=self.run_fix_check).pack(side="left", padx=6)
+        self.fix_stat = tk.StringVar(value="尚未读取")
+        ttk.Label(bar, textvariable=self.fix_stat,
+                  font=("Microsoft YaHei", 10, "bold")).pack(side="left", padx=16)
+
+        opt = ttk.Frame(parent)
+        opt.pack(fill="x", **pad)
+        self.fix_only_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="仅看可疑", variable=self.fix_only_var,
+                        command=self._render_fix).pack(side="left", padx=8)
+        self.fix_sign_btn = ttk.Button(opt, text="差方向: 结-应", command=self._toggle_fix_sign)
+        self.fix_sign_btn.pack(side="left", padx=6)
+        ttk.Button(opt, text="导出 CSV", command=self.export_fixed).pack(side="left", padx=6)
+        ttk.Button(opt, text="导出待改单包重", command=self.export_fix_pack).pack(side="left", padx=6)
+
+        bf = ttk.Frame(parent)
+        bf.pack(fill="both", expand=True, **pad)
+        cols = ("batch", "brand", "spec", "grade", "pieces", "weight",
+                "expected", "diff", "table_unit", "pack", "poc_unit", "status", "reason")
+        tree = ttk.Treeview(bf, columns=cols, show="headings", height=16)
+        heads = {"batch": "批号", "brand": "品牌", "spec": "规格", "grade": "等级",
+                 "pieces": "结存件", "weight": "结存重", "expected": "应有重",
+                 "diff": "重量差(结-应)", "table_unit": "重÷件",
+                 "pack": "表内单包重", "poc_unit": "档案单件重", "status": "状态", "reason": "说明"}
+        widths = {"batch": 150, "brand": 80, "spec": 80, "grade": 45, "pieces": 60,
+                  "weight": 80, "expected": 80, "diff": 80, "table_unit": 70,
+                  "pack": 80, "poc_unit": 80, "status": 110, "reason": 220}
+        for c in cols:
+            tree.heading(c, text=heads[c] + " ▼")
+            tree.column(c, width=widths[c],
+                        anchor="center" if c in ("pieces", "weight", "expected", "diff",
+                                                 "table_unit", "pack", "poc_unit") else "w")
+        tree.tag_configure("bad", foreground="#b00000")
+        tree.tag_configure("warn", foreground="#9a6a00")
+        ysb = ttk.Scrollbar(bf, orient="vertical", command=tree.yview)
+        xsb = ttk.Scrollbar(bf, orient="horizontal", command=tree.xview)
+        tree.configure(yscroll=ysb.set, xscroll=xsb.set)
+        xsb.pack(side="bottom", fill="x")
+        tree.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+        self.fix_tree = tree
+        self.fix_rows = []
+        self._enable_copy(tree, "fix")
+
+    # ===== 页签四：申请单 × 库存报表 核对 =====
+    REQ_STATUS_TEXT = {"matched": "库存有", "batch_mismatch": "批号待核",
+                        "grade_mismatch": "等级待核", "missing": "库存无",
+                        "unused": "库存闲置", "unused_alias": "疑似闲置"}
+
+    def _build_req_tab(self, parent):
+        pad = {"padx": 6, "pady": 4}
+
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", **pad)
+        ttk.Label(bar, text="领料申请单:").pack(side="left", padx=(6, 4))
+        req_entry = ttk.Entry(bar, textvariable=self.req_var)
+        req_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        req_entry.bind("<FocusOut>", self._on_req_entry_change)
+        req_entry.bind("<Return>", self._on_req_entry_change)
+        ttk.Button(bar, text="选文件…", command=self._browse_req).pack(side="left", padx=2)
+        ttk.Button(bar, text="最新申请单", command=self._pick_latest_req).pack(side="left", padx=2)
+        ttk.Label(bar, text="页签:").pack(side="left", padx=(10, 2))
+        self.req_sheet_combo = ttk.Combobox(bar, textvariable=self.req_sheet_var,
+                                            width=16, state="readonly")
+        self.req_sheet_combo.pack(side="left", padx=2)
+        self.req_sheet_combo.bind("<<ComboboxSelected>>", self._on_req_sheet_pick)
+        ttk.Button(bar, text="开始核对", command=self._run_req_compare).pack(side="left", padx=6)
+
+        opt = ttk.Frame(parent)
+        opt.pack(fill="x", **pad)
+        self.req_only_var = tk.BooleanVar(value=False)
+        self.req_only_unused_var = tk.BooleanVar(value=False)
+
+        def _pick_problem():
+            if self.req_only_var.get():
+                self.req_only_unused_var.set(False)
+            self._render_req()
+
+        def _pick_unused():
+            if self.req_only_unused_var.get():
+                self.req_only_var.set(False)
+            self._render_req()
+
+        ttk.Checkbutton(opt, text="只看库存无 / 待核", variable=self.req_only_var,
+                        command=_pick_problem).pack(side="left", padx=8)
+        ttk.Checkbutton(opt, text="只看库存闲置（申请单未领用）",
+                        variable=self.req_only_unused_var,
+                        command=_pick_unused).pack(side="left", padx=8)
+        ttk.Button(opt, text="导出核对 CSV", command=self._export_req_csv).pack(side="left", padx=6)
+        self.req_stat_var = tk.StringVar(value="尚未核对")
+        ttk.Label(opt, textvariable=self.req_stat_var,
+                  font=("Microsoft YaHei", 10, "bold")).pack(side="left", padx=16)
+
+        bf = ttk.Frame(parent)
+        bf.pack(fill="both", expand=True, **pad)
+        cols = ("side", "brand", "spec", "batch", "grade", "pieces", "status", "note")
+        tree = ttk.Treeview(bf, columns=cols, show="headings", height=16)
+        heads = {"side": "栏", "brand": "厂家", "spec": "规格", "batch": "批号",
+                 "grade": "等级", "pieces": "件数", "status": "状态", "note": "说明"}
+        widths = {"side": 45, "brand": 100, "spec": 90, "batch": 160, "grade": 55,
+                  "pieces": 60, "status": 80, "note": 220}
+        for c in cols:
+            tree.heading(c, text=heads[c] + " ▼")
+            tree.column(c, width=widths[c], anchor="center" if c in ("side", "pieces", "status") else "w")
+        tree.tag_configure("ok", foreground="#1f6f3f")
+        tree.tag_configure("warn", foreground="#9a6a00")
+        tree.tag_configure("bad", foreground="#b00000")
+        tree.tag_configure("idle", foreground="#1f4f9a")
+        tree.tag_configure("idle2", foreground="#8a4b00")
+        ysb = ttk.Scrollbar(bf, orient="vertical", command=tree.yview)
+        xsb = ttk.Scrollbar(bf, orient="horizontal", command=tree.xview)
+        tree.configure(yscroll=ysb.set, xscroll=xsb.set)
+        xsb.pack(side="bottom", fill="x")
+        tree.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+        self.req_tree = tree
+        self._enable_copy(tree, "req")
+        # 左键单击列头：排序；右键列头：筛选面板；双击数据行复制
+        tree.bind("<Button-1>", self._req_head_click)
+        tree.bind("<Button-3>", lambda e: self._popup_right(tree, e, "req"))
+        tree.bind("<Double-1>", self._req_double)
+
+    def _req_head_click(self, event):
+        """左键单击列头：升/降序切换。"""
+        col = self.req_tree.identify_column(event.x)
+        row = self.req_tree.identify_row(event.y)
+        if row or not col:
+            return
+        cols = self.req_tree["columns"]
+        idx = int(col.lstrip("#")) - 1
+        if 0 <= idx < len(cols):
+            self._sort_req_by(cols[idx])
+
+    def _req_double(self, event):
+        """双击数据行复制单元格；双击列头忽略（排序已由单击完成）。"""
+        row = self.req_tree.identify_row(event.y)
+        if row:
+            self._copy_cell(self.req_tree, event)
+
+    def _valid_req_path(self, p):
+        """申请单路径是否可用：文件存在、不是 WPS 的 ~$ 锁文件、扩展名是 Excel。"""
+        if not p or not os.path.isfile(p):
+            return False
+        if os.path.basename(p).startswith("~$"):
+            return False
+        return p.lower().endswith((".xlsx", ".xlsm", ".xls"))
+
+    def _default_req_path(self):
+        """取配置里保存的申请单；否则在常见桌面目录找最新的「*领料申请单*.xlsx」。"""
+        saved = (self.cfg.get("req_path") or "").strip()
+        if self._valid_req_path(saved):
+            return saved
+        dirs = [r"E:\桌面", os.path.expanduser("~/Desktop"), os.path.expanduser("~/桌面")]
+        best, bt = None, 0
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
+            for f in glob.glob(os.path.join(d, "*领料申请单*.xlsx")):
+                # 排除 WPS 打开时生成的 ~$ 临时锁文件（不是真实表格，读它会 Permission denied）
+                if os.path.basename(f).startswith("~$"):
+                    continue
+                mt = os.path.getmtime(f)
+                if mt > bt:
+                    bt, best = mt, f
+        return best
+
+    def _browse_req(self):
+        p = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx *.xlsm"), ("所有文件", "*.*")])
+        if p:
+            self.req_var.set(p)
+            self._fill_req_sheets(p)
+            self.cfg["req_path"] = p
+            self._sync_cfg(save_path=False)
+
+    def _pick_latest_req(self):
+        p = self._default_req_path()
+        if p:
+            self.req_var.set(p)
+            self.cfg["req_path"] = p
+            self._fill_req_sheets(p)
+            self._sync_cfg(save_path=False)
+        else:
+            messagebox.showinfo("提示", "未在桌面找到领料申请单 .xlsx，请手动选文件")
+
+    def _on_req_entry_change(self, *_a):
+        """手输/粘贴申请单路径后校验：是 ~$ 锁文件或不存在就自动换回真实文件。"""
+        p = self.req_var.get().strip()
+        if self._valid_req_path(p):
+            self.cfg["req_path"] = p
+            self._fill_req_sheets(p)
+        else:
+            fixed = self._default_req_path()
+            if fixed:
+                self.req_var.set(fixed)
+                self.cfg["req_path"] = fixed
+                self._fill_req_sheets(fixed)
+
+    def _on_req_sheet_pick(self, *_a):
+        self.req_stat_var.set(f"已选页签：{self.req_sheet_var.get()}，点「开始核对」")
+
+    def _fill_req_sheets(self, path):
+        # 路径是 WPS 锁文件 / 已不存在 / 非 Excel：自动回退到桌面真实的最新申请单
+        if not self._valid_req_path(path):
+            fixed = self._default_req_path()
+            if fixed and fixed != path:
+                path = fixed
+                self.req_var.set(path)
+                self.cfg["req_path"] = path
+            else:
+                self.req_sheet_combo["values"] = []
+                self.req_sheet_var.set("")
+                self.req_stat_var.set("申请单路径无效，请点「最新申请单」或「选文件…」")
+                self._log(f"申请单路径无效: {path}")
+                return
+        try:
+            names = core.list_request_sheets(path)
+        except Exception as e:
+            self.req_sheet_combo["values"] = []
+            self.req_sheet_var.set("")
+            self.req_stat_var.set("读取页签失败，请重新选文件")
+            self._log(f"读取申请单页签失败: {e}")
+            return
+        self.req_sheet_combo["values"] = names
+        if names:
+            # 页签顺序不保证最新在首，默认选日期最大的那个（最新申请单日期）
+            latest = core.latest_request_sheet(names)
+            self.req_sheet_var.set(latest or names[0])
+            self.req_stat_var.set(f"已载入 {len(names)} 个页签，默认最新 {latest}，点「开始核对」")
+        else:
+            self.req_sheet_var.set("")
+            self.req_stat_var.set("该文件没有页签")
+
+    def _run_req_compare(self):
+        p = self.req_var.get().strip()
+        if not self._valid_req_path(p):
+            p = self._default_req_path()
+            if p:
+                self.req_var.set(p)
+                self.cfg["req_path"] = p
+        if not self._valid_req_path(p):
+            messagebox.showinfo("提示", "请先选择领料申请单文件（桌面上的 ~$ 临时文件不是表格，不能选）")
+            return
+        # 页签下拉为空（刚换文件 / 启动没载入）时，先补填页签
+        if not self.req_sheet_combo["values"]:
+            self._fill_req_sheets(p)
+        sheet = self.req_sheet_var.get().strip()
+        if not sheet:
+            messagebox.showinfo("提示", "请先在「页签」下拉里选择申请单日期页签")
+            return
+        try:
+            rows = core.read_request_rows(p, sheet)
+            res = core.compare_request_stock(rows, self.cfg)
+            self.req_data = res["rows"]
+            s = res["summary"]
+            self.req_stat_var.set(
+                f"[{sheet}] 申请单 {s['total']} 条｜库存有 {s['matched']}｜"
+                f"待核 {s['batch_mismatch'] + s['grade_mismatch']}｜库存无 {s['missing']}｜"
+                f"库存闲置 {s.get('unused', 0)}（疑似厂家名差异 {s.get('unused_alias', 0)}）")
+            self._render_req()
+            self._log(f"申请单核对完成（{os.path.basename(p)} / {sheet}）："
+                      f"申请单 {s['total']} 条 → 库存有 {s['matched']}、"
+                      f"待核 {s['batch_mismatch'] + s['grade_mismatch']}、库存无 {s['missing']}；"
+                      f"另有库存闲置 {s.get('unused', 0)} 条、"
+                      f"疑似厂家名填写差异 {s.get('unused_alias', 0)} 条（需人工核对）")
+        except Exception as e:
+            self._log(f"申请单核对失败: {e}")
+            messagebox.showerror("错误", f"申请单核对失败:\n{e}")
+
+    _REQ_FIELD = {
+        "side": "side", "brand": "brand", "spec": "spec", "batch": "batch",
+        "grade": "grade", "pieces": "pieces", "status": "status", "note": "note",
+    }
+    _REQ_NUM = {"pieces"}
+
+    def _sort_req_by(self, col):
+        if self.req_sort_col == col:
+            self.req_sort_reverse = not self.req_sort_reverse
+        else:
+            self.req_sort_col = col
+            self.req_sort_reverse = False
+        self._render_req()
+
+    def _req_sort_key(self, col, d):
+        val = d.get(self._REQ_FIELD[col])
+        if col in self._REQ_NUM:
+            try:
+                return float(val) if val is not None else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+        return str(val or "")
+
+    def _render_req(self):
+        for i in self.req_tree.get_children():
+            self.req_tree.delete(i)
+        only_problem = self.req_only_var.get()
+        only_unused = getattr(self, "req_only_unused_var", None)
+        only_unused = only_unused.get() if only_unused is not None else False
+        rows = []
+        problem = ("missing", "batch_mismatch", "grade_mismatch")
+        for x in self.req_data:
+            if only_unused:
+                if x["status"] not in ("unused", "unused_alias"):
+                    continue
+            elif only_problem and x["status"] not in problem:
+                continue
+            if not self._pass_filters("req", x):
+                continue
+            rows.append(x)
+        if self.req_sort_col:
+            rows.sort(key=lambda d: self._req_sort_key(self.req_sort_col, d),
+                      reverse=self.req_sort_reverse)
+        for x in rows:
+            tag = {"matched": "ok", "batch_mismatch": "warn",
+                   "grade_mismatch": "warn", "missing": "bad",
+                   "unused": "idle", "unused_alias": "idle2"}[x["status"]]
+            pieces = "" if x.get("pieces") is None else x["pieces"]
+            self.req_tree.insert(
+                "", "end",
+                values=(x["side"], x["brand"], x["spec"], x["batch"], x["grade"],
+                        pieces, self.REQ_STATUS_TEXT[x["status"]], x["note"]),
+                tag=tag)
+        # 列头箭头：当前排序列标 ▲/▼，其余恢复普通文字
+        heads = {"side": "栏", "brand": "厂家", "spec": "规格", "batch": "批号",
+                 "grade": "等级", "pieces": "件数", "status": "状态", "note": "说明"}
+        for c, txt in heads.items():
+            arrow = ""
+            if self.req_sort_col == c:
+                arrow = " ▲" if not self.req_sort_reverse else " ▼"
+            self.req_tree.heading(c, text=txt + arrow)
+
+    def _export_req_csv(self):
+        if not self.req_data:
+            messagebox.showinfo("提示", "还没有核对结果，请先点「开始核对」")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["栏", "厂家", "规格", "批号", "等级", "件数", "状态", "说明"])
+            for x in self.req_data:
+                w.writerow([x["side"], x["brand"], x["spec"], x["batch"], x["grade"],
+                            "" if x.get("pieces") is None else x["pieces"],
+                            self.REQ_STATUS_TEXT[x["status"]], x["note"]])
+        self._log(f"申请单核对结果已导出: {path}")
+
+    def _fill_fix_sheets(self):
+        """把报表里的日期页签填到独立校验页下拉，默认选第一个（最新日期）。"""
+        p = self.path_var.get().strip()
+        if not p or not os.path.exists(p):
+            return
+        try:
+            names = core.list_sheets_for(dict(self.cfg, excel_path=p))
+            self.fix_sheet_combo["values"] = names
+            if names and not self.fix_sheet_var.get():
+                self.fix_sheet_var.set(names[0])
+        except Exception as e:
+            self._log(f"读取页签失败: {e}")
+
+    def run_fix_check(self):
+        """按所选日期页签读取结存，跑定重单件重/单包重校验。"""
+        p = self.path_var.get().strip()
+        if not p or not os.path.exists(p):
+            messagebox.showinfo("提示", "请先在顶部选择库存报表")
+            return
+        sheet = self.fix_sheet_var.get().strip()
+        cfg2 = dict(self.cfg)
+        cfg2["excel_path"] = p
+        try:
+            balance = core.read_balance(cfg2, sheet or None)
+        except Exception as e:
+            self._log(f"读取结存失败: {e}")
+            messagebox.showerror("错误", f"读取结存失败:\n{e}")
+            return
+        if not self.poc_stock:
+            self._log("未导入 POC 导出表：档案单件重一列留空，校验仍以表内单包重为准。")
+        self.fix_rows = core.check_fixed_weight(balance, self.poc_stock, cfg2)
+        bad = [r for r in self.fix_rows if r["status"] not in ("正常", "正常(无POC基准)")]
+        self.fix_stat.set(f"页签 {sheet or cfg2.get('sheet_name', '')}：定重档 {len(self.fix_rows)} 条；可疑 {len(bad)} 条")
+        self._log(f"定重校验（{sheet or cfg2.get('sheet_name', '')}）：{len(self.fix_rows)} 条，可疑 {len(bad)} 条。")
+        self._render_fix()
+
+    def _render_fix(self):
+        tree = self.fix_tree
+        for i in tree.get_children():
+            tree.delete(i)
+        only = self.fix_only_var.get()
+        sign = self.fix_diff_sign.get()
+        for r in self.fix_rows:
+            if only and r["status"] in ("正常", "正常(无POC基准)"):
+                continue
+            if not self._pass_filters("fix", r):
+                continue
+            if r["status"] in ("单包重量错误值", "单包重量不符"):
+                tag = "bad"
+            elif r["status"] in ("单包重量缺失", "结存重不符") or "待核" in r["status"]:
+                tag = "warn"
+            else:
+                tag = ""
+            poc_unit = "" if r["poc_unit"] is None else f"{r['poc_unit']:.2f}"
+            pack = r["pack_weight"] if r["pack_weight"] is not None else (r["pack_raw"] or "")
+            table_unit = "" if r["table_unit"] is None else f"{r['table_unit']:.2f}"
+            expected = "" if r["expected_weight"] is None else f"{r['expected_weight']:.2f}"
+            diff = "" if r["weight_diff"] is None else f"{r['weight_diff'] * sign:+.2f}"
+            tree.insert("", "end", values=(
+                r["batch_no"], r["brand"], r["spec"], r["grade"],
+                r["pieces"], r["weight"], expected, diff, table_unit, pack, poc_unit,
+                r["status"], r["reason"]), tags=(tag,))
+
+    # ---------- 共用 ----------
+    def _enable_copy(self, tree, kind=None):
+        """表格可直接复制：双击复制单元格，右键菜单复制单元格/选中行，Ctrl+C 复制选中行。
+        kind=bal/fix 时，右键点到表头弹出该列筛选菜单。"""
+        tree.bind("<Double-1>", lambda e: self._copy_cell(tree, e))
+        tree.bind("<Button-3>", lambda e: self._popup_right(tree, e, kind))
+        tree.bind("<Control-c>", lambda e: self._copy_selected_rows(tree))
+
+    def _cell_value(self, tree, event):
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        if not row or not col:
+            return None
+        vals = tree.item(row, "values")
+        idx = int(col.lstrip("#")) - 1
+        if idx < 0 or idx >= len(vals):
+            return None
+        return "" if vals[idx] is None else str(vals[idx])
+
+    def _copy_text(self, text):
+        if text is None or text == "":
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    def _copy_cell(self, tree, event):
+        v = self._cell_value(tree, event)
+        if v is not None:
+            self._copy_text(v)
+            col = tree.identify_column(event.x)
+            title = ""
+            try:
+                title = tree.heading(col, "text") or ""
+            except Exception:
+                title = ""
+            self._log(f"已复制{('「' + title + '」') if title else '单元格'}: {v}")
+
+    def _selected_rows_text(self, tree):
+        rows = tree.selection()
+        if not rows:
+            return ""
+        lines = []
+        for r in rows:
+            vals = tree.item(r, "values")
+            lines.append("\t".join("" if v is None else str(v) for v in vals))
+        return "\n".join(lines)
+
+    def _copy_selected_rows(self, tree):
+        txt = self._selected_rows_text(tree)
+        if txt:
+            self._copy_text(txt)
+            self._log(f"已复制 {len(tree.selection())} 行（Tab 分隔，可直接粘到 Excel）")
+
+    def _popup_right(self, tree, event, kind):
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        if not row and col and kind:
+            self._open_filter(tree, kind, col, event.x_root, event.y_root)
+            return
+        self._popup_copy(tree, event)
+
+    def _popup_copy(self, tree, event):
+        row = tree.identify_row(event.y)
+        if row:
+            tree.selection_set(row)
+        menu = tk.Menu(tree, tearoff=0)
+        menu.add_command(label="复制单元格", command=lambda: self._copy_cell(tree, event))
+        menu.add_command(label="复制选中行（可粘到 Excel）",
+                         command=lambda: self._copy_selected_rows(tree))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    # ---------- 表头筛选 ----------
+    def _filter_source(self, kind):
+        if kind == "bal":
+            return self.diff_rows, self._DIFF_FIELD, self.bal_filters
+        if kind == "fix":
+            return self.fix_rows, self._FIX_FIELD, self.fix_filters
+        if kind == "req":
+            return self.req_data, self._REQ_FIELD, self.req_filters
+        return [], {}, {}
+
+    @staticmethod
+    def _cell_text(val):
+        if val is None:
+            return ""
+        if isinstance(val, float):
+            return f"{val:.2f}".rstrip("0").rstrip(".")
+        return str(val)
+
+    def _disp(self, kind, field, row):
+        """筛选面板/比对用的展示文本；req 状态列把内部 key 映射成中文。"""
+        if kind == "req" and field == "status":
+            return self.REQ_STATUS_TEXT.get(row.get("status"), row.get("status") or "")
+        return self._cell_text(row.get(field))
+
+    def _open_filter(self, tree, kind, col, x, y):
+        rows, fmap, filters = self._filter_source(kind)
+        # identify_column 返回 "#n"，这里映射成列字段名，再查筛选字段
+        if col and col.startswith("#"):
+            cols = tree["columns"]
+            idx = int(col.lstrip("#")) - 1
+            col = cols[idx] if 0 <= idx < len(cols) else None
+        field = fmap.get(col)
+        if field is None:
+            return
+        vals = sorted({self._disp(kind, field, r) for r in rows})
+        sel = filters.get(col)
+
+        # 关闭已打开的筛选面板，避免叠层
+        old = getattr(self, "_filter_pop", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+
+        pop = tk.Toplevel(self.root)
+        self._filter_pop = pop
+        pop.title("筛选")
+        pop.transient(self.root)
+        pop.resizable(False, False)
+        pop.geometry(f"260x300+{x}+{y}")
+
+        search_var = tk.StringVar()
+        search = ttk.Entry(pop, textvariable=search_var)
+        search.pack(fill="x", padx=10, pady=(10, 6))
+
+        body = ttk.Frame(pop)
+        body.pack(fill="both", expand=True, padx=10)
+        canvas = tk.Canvas(body, highlightthickness=0, height=180)
+        vsb = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        all_var = tk.BooleanVar(value=(sel is None or set(vals) == sel))
+        check_vars = {}
+
+        def _apply():
+            chosen = {v for v, var in check_vars.items() if var.get()}
+            if not chosen or chosen == set(vals):
+                filters.pop(col, None)
+            else:
+                filters[col] = chosen
+            self._rerender(kind)
+
+        def _toggle_all():
+            for var in check_vars.values():
+                var.set(all_var.get())
+            _apply()
+
+        def _toggle_one():
+            states = [var.get() for var in check_vars.values()]
+            all_var.set(bool(states) and all(states))
+            _apply()
+
+        def _refresh_list(*_):
+            for w in inner.winfo_children():
+                w.destroy()
+            check_vars.clear()
+            kw = search_var.get().strip()
+            ttk.Checkbutton(inner, text="全部", variable=all_var,
+                            command=_toggle_all).pack(anchor="w", pady=2)
+            for v in vals:
+                if kw and kw not in v:
+                    continue
+                var = tk.BooleanVar(value=(sel is None or v in sel))
+                check_vars[v] = var
+                ttk.Checkbutton(inner, text=v, variable=var,
+                                command=_toggle_one).pack(anchor="w", pady=1)
+
+        search_var.trace_add("write", _refresh_list)
+        _refresh_list()
+
+        btns = ttk.Frame(pop)
+        btns.pack(fill="x", padx=10, pady=8)
+        ttk.Button(btns, text="Clear Filter",
+                   command=lambda: (filters.pop(col, None), self._rerender(kind),
+                                    pop.destroy())).pack(side="left")
+        ttk.Button(btns, text="关闭", command=pop.destroy).pack(side="right")
+        pop.protocol("WM_DELETE_WINDOW", pop.destroy)
+        pop.focus_set()
+
+    def _toggle_filter_value(self, kind, col, v):
+        rows, fmap, filters = self._filter_source(kind)
+        field = fmap[col]
+        vals = {self._cell_text(r.get(field)) for r in rows}
+        sel = filters.get(col)
+        if sel is None:
+            sel = set(vals)
+        if v in sel:
+            sel.discard(v)
+        else:
+            sel.add(v)
+        if not sel or sel == vals:
+            filters.pop(col, None)
+        else:
+            filters[col] = sel
+        self._rerender(kind)
+
+    def _clear_filter(self, kind, col):
+        _, _, filters = self._filter_source(kind)
+        filters.pop(col, None)
+        self._rerender(kind)
+
+    def _pass_filters(self, kind, row):
+        _, fmap, filters = self._filter_source(kind)
+        if not filters:
+            return True
+        for col, sel in filters.items():
+            field = fmap.get(col)
+            if field is None:
+                continue
+            if self._disp(kind, field, row) not in sel:
+                return False
+        return True
+
+    def _rerender(self, kind):
+        if kind == "bal":
+            self._render_diff()
+        elif kind == "fix":
+            self._render_fix()
+        elif kind == "req":
+            self._render_req()
+
+    # ---------- 定重差方向切换 ----------
+    def _toggle_fix_sign(self):
+        self.fix_diff_sign.set(-self.fix_diff_sign.get())
+        sign = self.fix_diff_sign.get()
+        self.fix_sign_btn.configure(
+            text="差方向: 应-结" if sign == -1 else "差方向: 结-应")
+        self.fix_tree.heading(
+            "diff", text=("重量差(应-结) ▼" if sign == -1 else "重量差(结-应) ▼"))
+        self._render_fix()
+
+    def _load_path_default(self):
+        p = self.cfg.get("excel_path", "")
+        if os.path.exists(p):
+            self.path_var.set(p)
+            self._fill_sheets(p)
+            # 启动始终跟随最新日期页签；不恢复历史页签，避免跨天锁死旧日期
+            self._fill_fix_sheets()
+        ep = self.cfg.get("poc_export_path", "")
+        if ep and os.path.exists(ep):
+            self.poc_export_var.set(ep)
+        rp = self._default_req_path()
+        if rp:
+            self.req_var.set(rp)
+            self._fill_req_sheets(rp)
+
+    def _real_path(self, p: str) -> str:
+        """文件直读；目录则解析出目录内最新匹配表格。"""
+        return core.resolve_source_path(dict(self.cfg, excel_path=p))
+
+    def _fill_sheets(self, path):
+        try:
+            names = core.list_sheets_for(dict(self.cfg, excel_path=path))
+            self.sheet_combo["values"] = names
+            self._sheet_seen = list(names)
+            # 未手动选页签时始终跟随首个（报表首个即最新日期）
+            if names and (not self.sheet_var.get().strip() or not self.sheet_manual):
+                self.sheet_var.set(names[0])
+        except Exception as e:
+            self._log(f"读取页签失败: {e}")
+
+    def _on_sheet_manual(self, *_a):
+        """用户手动选日期页签：本次会话锁定所选，不被自动刷新拉回最新。"""
+        self.sheet_manual = True
+        self._sync_cfg(save_path=False)
+
+    def _follow_latest_sheet(self) -> bool:
+        """重算页签并让下拉跟随最新日期（用户手动选过历史页签时不动）。返回是否切到了新日期。
+        页签直接取本地报表文件（与读表口径一致），避免 WPS 里开着的旧簿把页签带偏。"""
+        try:
+            names = core.list_sheets(core.resolve_source_path(self.cfg))
+        except Exception as e:
+            self._log(f"页签重算失败: {e}")
+            return False
+        if not names:
+            return False
+        self.sheet_combo["values"] = names
+        latest = names[0].strip()
+        old = self.sheet_var.get().strip()
+        self._sheet_seen = list(names)
+        if self.sheet_manual:
+            return False
+        if old != latest:
+            self.sheet_var.set(names[0])
+            self._log(f"报表日期页签已更新：{old or '空'} → {latest}")
+            return True
+        return False
+
+    def _browse(self):
+        p = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx *.xlsm"), ("所有文件", "*.*")])
+        if p:
+            self.path_var.set(p)
+            self.sheet_manual = False      # 换数据源 = 跟最新日期
+            self._fill_sheets(p)
+            self.fix_sheet_var.set("")
+            self._fill_fix_sheets()
+            self._sync_cfg()
+
+    def _browse_dir(self):
+        d = filedialog.askdirectory(title="选择 WPS 本地同步目录")
+        if d:
+            self.path_var.set(d)
+            self.sheet_manual = False
+            self._fill_sheets(d)
+            self.fix_sheet_var.set("")
+            self._fill_fix_sheets()
+            self._sync_cfg()
+
+    def _pull_cloud(self):
+        """重新扫描本地同步目录，取最新可读报表并重读清单。
+
+        前置：云端表由 WPS 客户端同步到本地同步文件夹（E 盘 / WPSDrive / 下载目录）。
+        纯脚本无法直连金山文档取最新（需浏览器登录票据，接口 403），因此这里只做
+        本地目录扫描 + 重读，不强制打开浏览器、不要求手动下载。
+        """
+        try:
+            f = core.latest_downloaded(self.cfg)
+        except Exception as e:
+            self._log(f"未在同步目录找到可读报表: {e}")
+            messagebox.showerror("错误", f"未在同步目录找到可读报表:\n{e}")
+            return
+        self.path_var.set(f)
+        # 页签填充失败不阻断重读：刷新后必须自动读表并刷新表格，无需再点读取清单
+        try:
+            self.sheet_manual = False      # 点「刷新最新表」= 明确要跟最新日期
+            self._fill_sheets(f)
+            # 新表页签刷新后，默认取第一个（报表首个即最新日期），不沿用旧日期页签
+            names = list(self.sheet_combo["values"])
+            if names:
+                self.sheet_var.set(names[0])
+            self.fix_sheet_var.set("")
+            self._fill_fix_sheets()
+        except Exception as e:
+            self._log(f"页签刷新提示: {e}")
+        self._sync_cfg(save_path=False)
+        self.read_list()
+        try:
+            mt_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(f)))
+            self._log(f"已读取最新同步表: {f}（更新于 {mt_s}，页签 {self.cfg.get('_resolved_sheet', '')}）")
+        except Exception:
+            self._log(f"已读取最新同步表: {f}（页签 {self.cfg.get('_resolved_sheet', '')}）")
+
+    def _sync_cfg(self, save_path: bool = True):
+        path = self.path_var.get().strip()
+        # 自动读取（read_list）触发时不覆盖数据源目录/文件配置：否则解析出的
+        # 具体文件路径会被写回，把目录扫描固化成某个旧副本。仅浏览/拉取时更新。
+        if save_path and path and os.path.exists(path):
+            self.cfg["excel_path"] = path
+        want = self.sheet_var.get().strip()
+        if want:
+            try:
+                names = core.list_sheets_for(dict(self.cfg, excel_path=path))
+                if any(s.strip() == want for s in names):
+                    self.cfg["sheet_name"] = want
+                else:
+                    # 旧日期页签已不在最新表内：不落盘过期日期，避免下次按旧页签找错副本
+                    self.cfg["sheet_name"] = ""
+            except Exception:
+                self.cfg["sheet_name"] = want
+        else:
+            self.cfg["sheet_name"] = ""
+        ep = self.poc_export_var.get().strip()
+        if ep and os.path.exists(ep):
+            self.cfg["poc_export_path"] = ep
+        rp = self.req_var.get().strip()
+        if self._valid_req_path(rp):
+            self.cfg["req_path"] = rp
+        self._save_cfg()
+
+    def _save_cfg(self):
+        """路径/页签选择持久化到配置文件；保存失败只记日志，不影响读取。
+
+        页签不持久化：落盘时 sheet_name 强制置空，重启后默认最新日期页签，
+        避免把当前历史页签写回配置、下次启动锁死旧日期。会话内存里仍保留
+        当前下拉选择，供本次读取使用。
+        """
+        try:
+            c = dict(self.cfg)
+            c["sheet_name"] = ""
+            core.save_config(c)
+        except Exception as e:
+            self._log(f"配置保存失败: {e}")
+
+    def _save_col_widths(self):
+        """记录清单各列宽到配置，下次打开沿用；拖动列宽松开后触发。"""
+        try:
+            w = {c: int(self.tree.column(c, "width")) for c in self.tree["columns"]}
+            self.cfg["col_widths"] = w
+            core.save_config(dict(self.cfg, sheet_name=""))
+        except Exception:
+            pass
+
+    def _on_dir_change(self):
+        # 单据方向单选是“看哪类清单”，切到具体方向时把录入类型一起带过去
+        d = self.direction.get()
+        for title, (key, _kinds) in RECORD_TYPES.items():
+            if key == d:
+                self.record_dir.set(title)
+                break
+        if self.rows:
+            self.read_list()
+
+    def _on_record_dir_change(self, _event=None):
+        """录入类型下拉变化：同步单据方向，让清单显示与要录的类型一致。"""
+        key = RECORD_TYPES.get(self.record_dir.get(), ("outbound",))[0]
+        if self.direction.get() != key:
+            self.direction.set(key)
+            self._on_dir_change()
+
+    # ---------- 清单读取 ----------
+    def _log_source(self):
+        com = core._com_match_workbook(self.cfg)
+        if com is not None:
+            self._log(f"数据源：WPS 客户端已打开的表「{com[1].Name}」（直读，无需下载）")
+            return
+        try:
+            p = core.resolve_source_path(self.cfg)
+            self._log(f"数据源：本地副本「{p}」（WPS 表格客户端未打开该表；"
+                      "在 WPS 表格客户端打开库存表后可直读、免下载）")
+        except Exception:
+            self._log("数据源：WPS 客户端未找到库存表，本地副本也未定位到")
+
+    def read_list(self, check_cloud: bool = True):
+        # 读表前校准日期页签：没手动选历史页签时跟到最新（60 秒节流，避免频繁开簿）
+        try:
+            import time as _t
+            now = _t.time()
+            if now - getattr(self, "_sheet_check_ts", 0) > 60:
+                self._sheet_check_ts = now
+                self._follow_latest_sheet()
+        except Exception:
+            pass
+        self._sync_cfg(save_path=False)
+        try:
+            self._log_source()
+            d = self.direction.get()
+            self.rows = core.read_all_rows(self.cfg) if d == "all" else core.read_rows(self.cfg, d)
+        except Exception as e:
+            self._log(f"读表失败: {e}")
+            messagebox.showerror("错误", f"读表失败:\n{e}")
+            return
+        self._ensure_poc_stock()
+        self._backfill_supplier()
+        self._render()
+        self.auto_annotate()
+        self._cache_src_mtime()
+        if check_cloud:
+            self._check_cloud_freshness()
+
+    @staticmethod
+    def _nb(v):
+        return re.sub(r"\s+", "", str(v or "")).upper()
+
+    def _grade_eq_local(self, g1, g2):
+        a, b = self._nb(g1), self._nb(g2)
+        if a == b:
+            return True
+        return a.lstrip("试") == b.lstrip("试") or a.rstrip("过") == b.rstrip("过")
+
+    def _fetch_poc_details(self, date=""):
+        """连接 POC 只读遍历采购/调拨已有单据明细，返回明细列表（含 kind 标记）。
+        传了 date 就只保留单号日期等于该业务日期的单据，避免把前一天的单据当今天核对。
+        整段跑在已初始化 COM 的线程里；任何异常都判「POC 未连通」，由调用方熔断。"""
+        import poc_com
+        details = []
+        ok_read = True
+        self.poc_read_error = ""
+
+        def _work():
+            from poc_outbound import PocInboundClient, PocTransferClient, ANCHORS
+            kind_map = {PocInboundClient: "purchase", PocTransferClient: "transfer"}
+            for cls in (PocInboundClient, PocTransferClient):
+                rt = dict(self.cfg["runtime"]); rt["dry_run"] = True
+                cl = cls(rt, ANCHORS, full_cfg=self.cfg)
+                cl.attach()
+                det = cl.read_existing_details()
+                for d in det:
+                    d["kind"] = kind_map[cls]
+                details.extend(det)
+
+        try:
+            poc_com.run_with_com(_work, self._log, "比对/回读")
+        except Exception as e:
+            ok_read = False
+            self.poc_read_error = poc_com.describe(e)
+            self._log(f"连接 POC 失败: {self.poc_read_error}（{type(e).__name__}: {e}）")
+        self.poc_read_ok = ok_read
+        self.poc_state = "ok" if ok_read else "fail"
+        if date:
+            import poc_preflight as pf
+            keep, drop = [], 0
+            for d in details:
+                dd = pf.doc_date_of(d.get("doc_no"))
+                if dd and dd != date:
+                    drop += 1
+                    continue
+                keep.append(d)
+            if drop:
+                self._log(f"[按业务日期过滤] 掉 {drop} 条非 {date} 的历史明细，留 {len(keep)} 条")
+            details = keep
+        return details
+
+    # ---------- POC 连通熔断 ----------
+    def _set_stale(self, text, bad=False):
+        try:
+            self.stale_var.set(text)
+            self.stale_lbl.configure(foreground=("#b00000" if bad else "#1f6f3f"))
+        except Exception:
+            pass
+
+    def _set_poc_fence(self, ok, msg=""):
+        """POC 没连通就熔断：禁录入、行标「核对失败」、顶部红色告警。"""
+        self.poc_state = "ok" if ok else "fail"
+        self.poc_fail_msg = "" if ok else (msg or self.poc_read_error or "未知原因")
+        try:
+            self.run_btn.configure(state="normal" if ok else "disabled")
+        except Exception:
+            pass
+        if ok:
+            self._log("[POC 连通] 核对有效，可以开始录入")
+            return
+        for x in getattr(self, "rows", []):
+            if x.get("kind") in ("purchase", "transfer"):
+                x["record_state"] = "核对失败"
+                x.pop("doc_no", None)
+        self._set_stale(f"POC连接失败，本次核对无效：{self.poc_fail_msg}", bad=True)
+        self._render()
+        self._log(f"[熔断] POC 未连通（{self.poc_fail_msg}）：已禁用「开始录入」，"
+                  f"入库行状态改为「核对失败」，请点『重连 POC』后重新比对")
+
+    def promote_recorded(self, items, kind):
+        """录入成功的行只在界面上回填为「已录」；合计表的 POC 数一律来自 POC 真实单据，
+        不把报表行伪装成 POC 明细（否则件差算不准、还会被当缓存带到第二天）。"""
+        if items:
+            self._apply_record_marks(self.poc_details)
+
+    def _apply_record_marks(self, details):
+        """按已有明细回填每行 record_state：已录 / 新增 / 待核对。"""
+        if getattr(self, "poc_state", "") == "fail":
+            self._log("[跳过标记] POC 未连通，不把任何行标成「新增」")
+            return
+        idx = {}
+        for d in details:
+            idx.setdefault(d["batch"], []).append(d)
+        for x in self.rows:
+            if x["kind"] not in ("purchase", "transfer"):
+                x["record_state"] = "—"
+                continue
+            kb = self._nb(x["batch_no"])
+            kg = str(x.get("grade") or "").strip()
+            hits = [d for d in idx.get(kb, []) if self._grade_eq_local(d["grade"], kg)]
+            if not hits:
+                x["record_state"] = "新增"
+                continue
+            wp = core.to_number(x.get("pieces"))
+            ww = core.to_number(x.get("weight"))
+            ok = any(
+                (h["pieces"] is not None and (wp is None or abs(h["pieces"] - wp) < 1e-6))
+                and (ww is None or ww <= 0 or (h["weight"] is not None and
+                     abs(h["weight"] - ww) <= max(0.02 * ww, 0.01)))
+                for h in hits)
+            x["record_state"] = "已录" if ok else "待核对"
+            if ok:
+                # 比对确认已录的，顺手写进当日台账，下次开程序不连 POC 也知道这条已入账
+                try:
+                    import poc_ledger
+                    hit = next((h for h in hits if str(h.get("doc_no") or "").strip()), None)
+                    if hit:
+                        poc_ledger.put(self._target_date(), x.get("batch_no"), x.get("grade"),
+                                       hit.get("doc_no"), x.get("pieces"), x.get("weight"),
+                                       x.get("kind"))
+                        x["doc_no"] = str(hit.get("doc_no"))
+                except Exception:
+                    pass
+        # 反向清理：POC 明细里有、报表里已经没有的批号（表格删了但单子还留着）
+        stale = []
+        for d in details:
+            if d.get("kind") not in ("purchase", "transfer"):
+                continue
+            hit = any(
+                self._nb(x["batch_no"]) == self._nb(d.get("batch"))
+                and self._grade_eq_local(d.get("grade"), str(x.get("grade") or ""))
+                for x in self.rows if x["kind"] == d.get("kind"))
+            if not hit:
+                stale.append(d)
+        self.stale_details = stale
+        self._render()
+        n_new = sum(1 for x in self.rows if x.get("record_state") == "新增")
+        n_ok = sum(1 for x in self.rows if x.get("record_state") == "已录")
+        n_warn = sum(1 for x in self.rows if x.get("record_state") == "待核对")
+        self._log(f"比对完成：已录 {n_ok}、新增 {n_new}、待核对 {n_warn}"
+                  f"（已读取已有明细 {len(details)} 行）")
+        if stale:
+            self._log("⚠ 发现 POC 已录但报表已删的批号 " + str(len(stale)) + " 条："
+                      + "、".join(sorted({str(d.get("batch") or "") for d in stale}))
+                      + "（报表已删，单子里还留着，建议清理）")
+            self._set_stale("⚠ POC 多余明细 %d 条待清理（报表已删）" % len(stale), bad=True)
+            if getattr(self, "auto_clean_var", None) is not None and self.auto_clean_var.get():
+                self._ui(lambda: self.start_clean(auto=True))
+        else:
+            self._set_stale("POC 与报表批号一致，无多余明细", bad=False)
+
+    def start_clean(self, auto: bool = False):
+        """反向清理：把「POC 已录、报表已删」的批号从单据里删掉（弃审→删行→保存→审核）。"""
+        stale = list(getattr(self, "stale_details", []) or [])
+        if not stale:
+            if not auto:
+                messagebox.showinfo("提示", "没有需要清理的批号（POC 与报表一致）")
+            return
+        if not auto:
+            names = "、".join(sorted({str(d.get("batch") or "") for d in stale}))
+            if not messagebox.askyesno(
+                    "确认清理",
+                    f"将把以下 {len(stale)} 条「报表已删、POC 还留着」的批号从单据里删除：\n\n"
+                    f"{names}\n\n流程：打开单据 → 弃审 → 删该行明细 → 保存 → 重新审核。\n确定执行吗？"):
+                return
+        self.clean_btn.configure(state="disabled")
+        self._log(f"开始反向清理 {len(stale)} 条…")
+
+        def work():
+            import traceback
+            ok, bad = [], []
+            try:
+                from poc_outbound import PocInboundClient, PocTransferClient, ANCHORS
+                cls_map = {"purchase": PocInboundClient, "transfer": PocTransferClient}
+                for kind, cls in cls_map.items():
+                    todo = [d for d in stale if d.get("kind") == kind]
+                    if not todo:
+                        continue
+                    rt = dict(self.cfg["runtime"])
+                    rt["dry_run"] = False
+                    rt["save_document"] = True
+                    rt["approve_document"] = True
+                    cl = cls(rt, ANCHORS, full_cfg=self.cfg)
+                    cl.attach()
+                    for d in todo:
+                        b = str(d.get("batch") or "")
+                        self._log(f"  清理 {b}（{d.get('kind')}）…")
+                        try:
+                            res = cl.remove_batch_from_doc(b, str(d.get("grade") or ""),
+                                                           approve_after=True)
+                        except Exception as e:
+                            res = {"ok": False, "doc_no": "", "msg": f"{type(e).__name__}: {e!r}"}
+                            self._log("   " + traceback.format_exc())
+                        if res.get("ok"):
+                            ok.append(b)
+                            self._log(f"   ✔ {b} 已从单据 {res.get('doc_no')} 删除并重新审核")
+                        else:
+                            bad.append((b, res.get("msg")))
+                            self._log(f"   ✘ {b}：{res.get('msg')}")
+
+                # 回读核对：重新读 POC 明细，确认这些批号确实没了
+                det = self._fetch_poc_details()
+                still = sorted({str(d.get("batch") or "") for d in det
+                                if self._nb(d.get("batch")) in {self._nb(b) for b in ok}})
+                msg = f"反向清理完成：成功 {len(ok)} 条"
+                if bad:
+                    msg += f"，失败 {len(bad)} 条"
+                if still:
+                    msg += "\n回读仍存在：" + "、".join(still) + "（需人工核查）"
+                if bad:
+                    msg += "\n" + "\n".join(f"  · {b}：{m}" for b, m in bad)
+                self._log(msg)
+                self.poc_details = det
+                core.save_details_cache(det, date=self._target_date())
+                self._ui(lambda: self._apply_record_marks(det))
+                self._ui(lambda: messagebox.showinfo("清理完成", msg))
+            except Exception as e:
+                self._log(f"反向清理出错: {type(e).__name__}: {e!r}\n{traceback.format_exc()}")
+            finally:
+                self._ui(lambda: self.clean_btn.configure(state="normal"))
+
+        threading.Thread(target=self._com_thread(work, "反向清理"), daemon=True).start()
+
+    def reconnect_poc(self):
+        """重连 POC：本线程重新初始化 COM → 试着 attach → 成功后自动重跑比对。
+        明确区分「POC 程序未启动」和「COM 初始化失败」两种原因。"""
+        import poc_com
+        if not self.rows:
+            messagebox.showinfo("提示", "请先读取清单")
+            return
+        self.recon_btn.configure(state="disabled")
+        self._log("开始重连 POC（重新初始化 COM）…")
+
+        def work():
+            msg = ""
+            try:
+                with poc_com.ComSession(self._log, "重连POC") as sess:
+                    if sess.error:
+                        msg = f"COM 初始化失败：{sess.error}"
+                        raise RuntimeError(msg)
+                    from poc_outbound import PocClient, ANCHORS
+                    rt = dict(self.cfg["runtime"]); rt["dry_run"] = True
+                    cl = PocClient(rt, ANCHORS, full_cfg=self.cfg)
+                    cl.attach()
+                self._log("[重连成功] POC 已连上，开始重新比对…")
+                date = self._target_date()
+                det = self._fetch_poc_details(date)
+                self.poc_details = det
+                if not getattr(self, "poc_read_ok", False):
+                    self.root.after(0, lambda: self._set_poc_fence(False))
+                    self._ui(lambda: messagebox.showerror(
+                        "重连失败", "连上了 POC，但读取已录明细仍失败：\n"
+                                    f"{getattr(self, 'poc_read_error', '')}"))
+                    return
+                core.save_details_cache(det, date=date)
+                self.root.after(0, lambda: self._set_poc_fence(True))
+                self.root.after(0, lambda: self._apply_record_marks(det))
+            except Exception as e:
+                reason = poc_com.describe(e)
+                self._log(f"[重连失败] {reason}（{type(e).__name__}: {e}）")
+                self.root.after(0, lambda: self._set_poc_fence(False, reason))
+                self._ui(lambda: messagebox.showerror("重连失败", reason))
+            finally:
+                self.root.after(0, lambda: self.recon_btn.configure(state="normal"))
+
+        threading.Thread(target=self._com_thread(work, "重连POC"), daemon=True).start()
+
+    def annotate_poc_records(self):
+        """手动按钮：后台连接 POC 读取已有明细并回填标记。"""
+        if not self.rows:
+            messagebox.showinfo("提示", "请先读取清单")
+            return
+        self.mark_btn.configure(state="disabled")
+        self._log("开始比对 POC 已有入库单据…")
+
+        def work():
+            try:
+                date = self._target_date()
+                self._log(f"比对口径：业务日期 {date}（其余日期的单据不计入）")
+                det = self._fetch_poc_details(date)
+                self.poc_details = det
+                if not getattr(self, "poc_read_ok", False):
+                    self.root.after(0, lambda: self._set_poc_fence(False))
+                    return
+                core.save_details_cache(det, date=date)
+                self.root.after(0, lambda: self._set_poc_fence(True))
+                self.root.after(0, lambda: self._apply_record_marks(det))
+            except Exception as e:
+                self._log(f"比对失败: {e}")
+                self.root.after(0, lambda: self._set_poc_fence(False, str(e)))
+            finally:
+                self.root.after(0, lambda: self.mark_btn.configure(state="normal"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def auto_annotate(self):
+        """读表后自动比对：有当天本地缓存直接复用标记，无缓存才后台连 POC 读取。"""
+        if not self.auto_mark_var.get() or not self.rows:
+            return
+        if self.poc_details:
+            tdate = self._target_date()
+            cdate, _s0 = core.details_cache_meta()
+            if cdate and cdate[:10] != tdate[:10]:
+                # 页面切到了另一天：旧明细一律作废，避免拿前一天的单据当今天
+                self.poc_details = []
+                self._log(f"本地明细缓存是 {cdate} 的，与当前业务日期 {tdate} 不一致，已弃用并按 {tdate} 重新比对。")
+                self.annotate_poc_records()
+                return
+            self._apply_record_marks(self.poc_details)
+            self._set_poc_fence(True)
+            _, saved = core.details_cache_meta()
+            if saved:
+                self._log(f"已载入当天本地明细缓存 {len(self.poc_details)} 条（保存于 {saved}），"
+                          f"本次未重连 POC；若 POC 有变动，点「比对 POC 已录」强制刷新。")
+        else:
+            self.annotate_poc_records()
+
+    def _ensure_poc_stock(self):
+        """POC 库存为空时，按配置/界面里的导出表路径加载一次，供批号反查厂家。"""
+        if self.poc_stock:
+            return
+        ep = self.poc_export_var.get().strip() or self.cfg.get("poc_export_path", "")
+        if ep and os.path.exists(ep):
+            try:
+                self.poc_stock = core.read_poc_export(ep)
+                self.cfg["poc_export_path"] = ep
+            except Exception as e:
+                self._log(f"读取 POC 导出表失败（厂家反查跳过）: {e}")
+
+    def _backfill_supplier(self):
+        """按 POC 库存批号反查历史厂家，回填当前仍待核实的采购入库行；已识别的不覆盖。"""
+        if not self.poc_stock:
+            return
+        filled = []
+        for x in self.rows:
+            if x.get("kind") != "purchase" or x.get("supplier"):
+                continue
+            brand = core.lookup_poc_brand(self.poc_stock, x["batch_no"])
+            if brand:
+                x["supplier"] = brand
+                x["supplier_pending"] = False
+                x["supplier_src"] = "POC历史"
+                filled.append(f"{x['batch_no']}→{brand}")
+        if filled:
+            self._log(f"按 POC 历史批号回填厂家 {len(filled)} 条：{'; '.join(filled)}")
+
+    def _cache_src_mtime(self):
+        """记录当前源文件路径与修改时间，供自动轮询判断本地是否被更新。"""
+        try:
+            p = self._src_path
+            if not p or not os.path.exists(p):
+                p = core.resolve_source_path(self.cfg)
+            self._src_path = p
+            self._last_mtime = os.path.getmtime(p)
+        except Exception:
+            pass
+
+    def _auto_tick(self):
+        """定时跨目录取最新可读副本；路径或修改时间变了就自动重读刷新，无需手动点刷新。"""
+        if self.auto_var.get():
+            try:
+                p = core.resolve_source_path(self.cfg)
+                mt = os.path.getmtime(p)
+                if p != self._src_path or mt != self._last_mtime:
+                    self._src_path = p
+                    self._last_mtime = mt
+                    self._log("检测到本地报表更新，已自动刷新")
+                    # 表更新后重算日期页签：没手动选历史页签时自动跟到最新日期
+                    self._follow_latest_sheet()
+                    self.read_list(check_cloud=False)
+            except Exception:
+                pass
+        self.root.after(max(10, self.auto_interval) * 1000, self._auto_tick)
+
+    def _on_interval_change(self, *a):
+        try:
+            self.auto_interval = max(10, int(self.interval_combo.get()))
+            self.cfg["auto_refresh_sec"] = self.auto_interval
+            self._save_cfg()
+        except ValueError:
+            pass
+
+    def _check_cloud_freshness(self):
+        """比对本地副本大小与云端版本，本地滞后时明确告警，避免把旧数据当最新。"""
+        try:
+            p = core.resolve_source_path(self.cfg)
+            local_size = os.path.getsize(p)
+        except Exception:
+            return
+        cv = core.cloud_version(self.cfg)
+        if not cv or not cv.get("fsize"):
+            return
+        if cv["fsize"] != local_size:
+            self._log(f"⚠ 本地副本滞后：云端 fver {cv.get('fver')} / {cv['fsize']} 字节，"
+                      f"本地 {local_size} 字节；当前显示的不是最新，请在 WPS 客户端打开"
+                      f"表格触发同步后再点刷新。")
+
+    def _owner_text(self, x):
+        d = self.direction.get()
+        kind = x["kind"]
+        # 合并/全部方向下要按行给归属：采购看供应商，调拨转入看来源仓
+        if kind == "purchase" and d in ("all", "inbound_purchase", "inbound_mixed"):
+            sup = (x.get("supplier") or "").strip()
+            if sup:
+                return sup + ("（待核实）" if x.get("supplier_pending") else "")
+            return f"⚠待核实：{x.get('brand') or '未知品牌'}"
+        if kind == "transfer" and d in ("all", "inbound_transfer", "inbound_mixed"):
+            wh = (x.get("warehouse") or "").strip()
+            if wh:
+                return wh + ("（待核实）" if x.get("warehouse_pending") else "")
+            return "⚠待核实：备注未写转入仓"
+        if d == "all":
+            return {"领用": "领用出库", "转出": "调拨转出",
+                    "purchase": "采购入库", "transfer": "调拨转入"}.get(kind, kind)
+        if d == "outbound":
+            return "领用出库" + ("（转出）" if kind == "转出" else "")
+        if d == "inbound_purchase":
+            return x.get("supplier") or "⚠待核实"
+        return x.get("warehouse") or "⚠待核实"
+
+    @staticmethod
+    def _block_key(kind):
+        # 出库块（领用/转出）排前面，入库块（采购/转入）排后面
+        return 0 if kind in ("领用", "转出") else 1
+
+    def _display_rows(self):
+        return sorted((x for x in self.rows if self._match_search(x)),
+                      key=lambda x: (self._block_key(x["kind"]), x["row"]))
+
+    def _insert_block(self, title, rows):
+        if not rows:
+            return
+        n, pcs, wt = core.summarize(rows)
+        parent = self.tree.insert(
+            "", "end", open=True, tags=("block",),
+            text=f"{title}　·　{n} 条")
+        for x in rows:
+            state = x.get("record_state", "") or ""
+            tag = {"新增": "rec_new", "已录": "rec_ok", "待核对": "rec_warn",
+                   "核对失败": "rec_fail", "录入待确认": "rec_pend"}.get(state, "")
+            tags = (tag,) if tag else ()
+            self.tree.insert(parent, "end", tags=tags, values=(
+                x["row"], x["brand"], x["spec"], x["grade"], x["batch_no"],
+                x["pieces"], x["weight"], state, x["remark"], self._owner_text(x)))
+
+    def _toggle_order(self):
+        self.order_var.set("out_first" if self.order_var.get() == "in_first" else "in_first")
+        self._sync_order_btn()
+        self._render()
+
+    def _sync_order_btn(self):
+        self.order_btn.configure(
+            text="⇅ 出库在上" if self.order_var.get() == "in_first" else "⇅ 入库在上")
+
+    def _match_search(self, x):
+        kw = self.search_var.get().strip().lower()
+        if not kw:
+            return True
+        hay = " ".join([
+            str(x.get("brand", "")), str(x.get("spec", "")), str(x.get("grade", "")),
+            str(x.get("batch_no", "")), str(x.get("remark", "")), self._owner_text(x),
+        ]).lower()
+        return kw in hay
+
+    def _render(self):
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        out_rows = sorted((x for x in self.rows
+                           if self._block_key(x["kind"]) == 0 and self._match_search(x)),
+                          key=lambda x: x["row"])
+        in_rows = sorted((x for x in self.rows
+                          if self._block_key(x["kind"]) == 1 and self._match_search(x)),
+                         key=lambda x: x["row"])
+        if self.order_var.get() == "in_first":
+            self._insert_block("入库（采购 / 转入）", in_rows)
+            self._insert_block("出库（领用 / 转出）", out_rows)
+        else:
+            self._insert_block("出库（领用 / 转出）", out_rows)
+            self._insert_block("入库（采购 / 转入）", in_rows)
+        shown = out_rows + in_rows
+        n, pcs, wt = core.summarize(shown)
+        sheet = self.cfg.get("_resolved_sheet", "")
+        hit = self.cfg.get("_sheet_hit", True)
+        warn = "" if hit else f"（指定页签未找到，已回退最新页签「{sheet}」）"
+        self.stat_var.set(f"{core.DIRECTIONS[self.direction.get()]}：{n} 条 / {pcs:.2f} 件 / {wt}")
+        in_rows = [x for x in shown if x["kind"] in ("purchase", "transfer")]
+        out_rows = [x for x in shown if x["kind"] in ("领用", "转出")]
+        _, ip, iw = core.summarize(in_rows)
+        _, op, ow = core.summarize(out_rows)
+        self.group_var.set(f"入库 {len(in_rows)} 条 {ip:.2f}件 / {iw}；出库 {len(out_rows)} 条 {op:.2f}件 / {ow}")
+        self._log(f"读取到 {n} 条，合计 {pcs:.2f} 件 / {wt}（页签 {sheet}）{warn}")
+        self._render_totals()
+
+    def _render_totals(self):
+        """报表合计 vs POC 已录合计，按采购/调拨/出库分组核对，差异标红。"""
+        for i in self.tot_tree.get_children():
+            self.tot_tree.delete(i)
+
+        def agg(rows):
+            pcs = round(sum(x["pieces"] or 0 for x in rows), 2)
+            wt = round(sum(x["weight"] or 0 for x in rows), 2)
+            return pcs, wt
+
+        poc = {}
+        for d in self.poc_details:
+            k = d.get("kind")
+            a = poc.setdefault(k, [0.0, 0.0])
+            a[0] += d["pieces"] or 0
+            a[1] += d["weight"] or 0
+
+        def poc_agg(kinds):
+            p = w = 0.0
+            have = False
+            for k in kinds:
+                if k in poc:
+                    have = True
+                    p += poc[k][0]; w += poc[k][1]
+            return (round(p, 2), round(w, 2)) if have else None
+
+        groups = [
+            ("采购入库", ("purchase",)),
+            ("调拨入库", ("transfer",)),
+            ("总入库", ("purchase", "transfer")),
+            ("领用出库", ("领用",)),
+            ("调拨出库", ("转出",)),
+            ("总出库", ("领用", "转出")),
+        ]
+        for label, kinds in groups:
+            rrows = [x for x in self.rows if x["kind"] in kinds]
+            rp, rw = agg(rrows)
+            pv = poc_agg(kinds)
+            if pv is None and getattr(self, "poc_read_ok", False):
+                pv = (0.0, 0.0)   # 回读成功但当天该类别确实没有单据：按 0 算，并如实显示件差
+            if pv is None:
+                err = getattr(self, "poc_read_error", "") or ""
+                text = "回读失败" if err else "未回读"
+                self.tot_tree.insert("", "end", values=(label, rp, "—", "—", rw, "—", "—", text), tag="bad")
+                continue
+            pp, pw = pv
+            dp = round(rp - pp, 2)
+            dw = round(rw - pw, 2)
+            ok = abs(dp) < 1e-6 and abs(dw) <= max(0.02 * rw, 0.01)
+            tag = "ok" if ok else "bad"
+            self.tot_tree.insert("", "end",
+                                 values=(label, rp, pp, dp, rw, pw, dw, "一致" if ok else "不符"),
+                                 tag=tag)
+
+
+    # ---------- 结存对账 ----------
+    def read_balance(self):
+        self._sync_cfg(save_path=False)
+        try:
+            self._log_source()
+            self.balance_rows = core.read_balance(self.cfg)
+        except Exception as e:
+            self._log(f"读结存失败: {e}")
+            messagebox.showerror("错误", f"读结存失败:\n{e}")
+            return
+        self.reconcile()
+
+    def refresh_all(self):
+        """按已记住的路径一键重读：库存报表结存 + POC 导出表，再重新比对。"""
+        self._sync_cfg(save_path=False)
+        # 1) 重读库存报表结存
+        try:
+            self.balance_rows = core.read_balance(self.cfg)
+            self._log(f"已重读库存报表结存：{len(self.balance_rows)} 批号")
+        except Exception as e:
+            self._log(f"重读库存报表失败: {e}")
+            messagebox.showerror("错误", f"重读库存报表失败:\n{e}")
+            return
+        # 2) 重读 POC 导出表（若已选）
+        ep = self.poc_export_var.get().strip()
+        if ep and os.path.exists(ep):
+            try:
+                self.poc_stock = core.read_poc_export(ep)
+                self.cfg["poc_export_path"] = ep
+                self._save_cfg()
+                self._log(f"已重读 POC 导出表：{len(self.poc_stock)} 批号")
+                if self.rows:
+                    self._backfill_supplier()
+                    self._render()
+            except Exception as e:
+                self._log(f"重读 POC 导出表失败: {e}")
+        else:
+            self._log("未选 POC 导出表，仅按库存报表结存比对。")
+        # 3) 重新比对
+        self.reconcile()
+
+    def fetch_poc_stock(self):
+        """从 POC 原料库存查询读取结存。POC 读取方法待接入实测。"""
+        if not self.balance_rows:
+            messagebox.showinfo("提示", "请先读取表格结存")
+            return
+        try:
+            from poc_outbound import PocClient, ANCHORS
+            client = PocClient(self.cfg["runtime"], ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            if not hasattr(client, "read_stock"):
+                raise RuntimeError("PocClient 尚未实现 read_stock()（待接入库存查询列表读取）")
+            self.poc_stock = client.read_stock()
+            self._log(f"从 POC 读取到 {len(self.poc_stock)} 条库存")
+            self.reconcile()
+        except Exception as e:
+            self._log(f"读取 POC 库存失败: {e}")
+            messagebox.showwarning("待接入", f"POC 库存读取尚未打通:\n{e}")
+
+    def _browse_poc_export(self):
+        p = filedialog.askopenfilename(
+            title="选择 POC 导出的库存表",
+            filetypes=[("表格文件", "*.xls *.xlsx *.csv"), ("所有文件", "*.*")])
+        if p:
+            self.poc_export_var.set(p)
+            self._sync_cfg(save_path=False)
+
+    def import_poc_export(self):
+        """导入 POC 库存查询导出的 Excel/CSV 作为 POC 结存来源（比逐行读取快且全）。"""
+        path = self.poc_export_var.get().strip()
+        if not path:
+            path = filedialog.askopenfilename(
+                title="选择 POC 导出的库存表",
+                filetypes=[("表格文件", "*.xls *.xlsx *.csv"), ("所有文件", "*.*")])
+            if not path:
+                return
+            self.poc_export_var.set(path)
+        if not os.path.exists(path):
+            messagebox.showerror("错误", f"文件不存在:\n{path}")
+            return
+        try:
+            self.poc_stock = core.read_poc_export(path)
+            self.cfg["poc_export_path"] = path
+            self._log(f"已导入 POC 导出表：{os.path.basename(path)}，共 {len(self.poc_stock)} 个批号")
+            if self.rows:
+                self._backfill_supplier()
+                self._render()
+            if not self.balance_rows:
+                messagebox.showinfo("提示", "已导入 POC 库存；请先点『读取表格结存』再比对。")
+                return
+            self.reconcile()
+        except Exception as e:
+            self._log(f"导入 POC 导出表失败: {e}")
+            messagebox.showerror("导入失败", f"无法解析该文件:\n{e}")
+
+    def reconcile(self):
+        if not self.balance_rows:
+            return
+        self.diff_rows = core.diff_balance(self.balance_rows, self.poc_stock)
+        self._render_diff()
+        diffs = [d for d in self.diff_rows if d["direction"] != "一致"]
+        self.bal_stat.set(f"结存 {len(self.balance_rows)} 批号；差异 {len(diffs)} 条")
+
+    # 差异表列 → 数据字段，及哪些列按数值排序
+    _DIFF_FIELD = {
+        "batch": "batch_no", "brand": "brand", "spec": "spec", "grade": "grade",
+        "t_pcs": "table_pieces", "t_wt": "table_weight", "p_pcs": "poc_pieces",
+        "p_wt": "poc_weight", "d_pcs": "diff_pieces", "d_wt": "diff_weight",
+        "direction": "direction", "note": "note",
+    }
+    _DIFF_NUM = {"t_pcs", "t_wt", "p_pcs", "p_wt", "d_pcs", "d_wt"}
+
+    # 定重校验列 → 数据字段
+    _FIX_FIELD = {
+        "batch": "batch_no", "brand": "brand", "spec": "spec", "grade": "grade",
+        "pieces": "pieces", "weight": "weight", "expected": "expected_weight",
+        "diff": "weight_diff", "table_unit": "table_unit", "pack": "pack_weight",
+        "poc_unit": "poc_unit", "status": "status", "reason": "reason",
+    }
+
+    def _sort_by(self, col):
+        if self.sort_col == col:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_col = col
+            self.sort_reverse = False
+        self._render_diff()
+
+    def _sort_key(self, col, d):
+        field = self._DIFF_FIELD[col]
+        val = d.get(field)
+        if col in self._DIFF_NUM:
+            try:
+                return float(val) if val is not None else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+        return str(val or "")
+
+    def _render_diff(self):
+        for i in self.bal_tree.get_children():
+            self.bal_tree.delete(i)
+        rows = [d for d in self.diff_rows
+                if not (self.only_diff.get() and d["direction"] == "一致")
+                and self._pass_filters("bal", d)]
+        if self.sort_col:
+            rows.sort(key=lambda d: self._sort_key(self.sort_col, d),
+                      reverse=self.sort_reverse)
+        for d in rows:
+            self.bal_tree.insert("", "end", values=(
+                d["brand"], d["spec"], d["batch_no"], d["grade"],
+                d["table_pieces"], d["table_weight"],
+                d["poc_pieces"], d["poc_weight"],
+                d["diff_pieces"], d["diff_weight"], d["direction"], d["note"]))
+
+    def export_diff(self):
+        if not self.diff_rows:
+            messagebox.showinfo("提示", "请先读取结存并比对")
+            return
+        path = filedialog.asksaveasfilename(initialdir=HERE, initialfile="结存差异清单.csv",
+                                            defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["批号", "品牌", "规格", "等级", "表结存件数", "表结存重量",
+                         "POC件数", "POC重量", "件差(表-POC)", "重差(表-POC)", "调平建议", "备注"])
+            for d in self.diff_rows:
+                w.writerow([d["batch_no"], d["brand"], d["spec"], d["grade"],
+                            d["table_pieces"], d["table_weight"], d["poc_pieces"], d["poc_weight"],
+                            d["diff_pieces"], d["diff_weight"], d["direction"], d["note"]])
+        self._log(f"差异清单已导出: {path}")
+        messagebox.showinfo("完成", f"差异清单已导出:\n{path}")
+
+    # ---------- 定重校验导出 ----------
+    def export_fixed(self):
+        rows = getattr(self, "fix_rows", None)
+        if not rows:
+            messagebox.showinfo("提示", "请先在定重校验页读取并校验")
+            return
+        path = filedialog.asksaveasfilename(
+            initialdir=HERE, initialfile="定重校验清单.csv",
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        import csv
+        sign = self.fix_diff_sign.get()
+        diff_head = "重量差(结-应)" if sign == 1 else "重量差(应-结)"
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["批号", "品牌", "规格", "等级", "结存件数", "结存重量",
+                         "应有重", diff_head, "重÷件", "表内单包重", "档案单件重", "状态", "说明"])
+            for r in rows:
+                poc_unit = "" if r["poc_unit"] is None else round(r["poc_unit"], 2)
+                pack = r["pack_weight"] if r["pack_weight"] is not None else (r["pack_raw"] or "")
+                table_unit = "" if r["table_unit"] is None else round(r["table_unit"], 2)
+                expected = "" if r["expected_weight"] is None else round(r["expected_weight"], 2)
+                diff = "" if r["weight_diff"] is None else round(r["weight_diff"] * sign, 2)
+                w.writerow([r["batch_no"], r["brand"], r["spec"], r["grade"],
+                            r["pieces"], r["weight"], expected, diff, table_unit, pack, poc_unit,
+                            r["status"], r["reason"]])
+        self._log(f"定重校验清单已导出: {path}")
+        messagebox.showinfo("完成", f"定重校验清单已导出:\n{path}")
+
+    def export_fix_pack(self):
+        """只导出需要改单包重量的批号：当前单包 + 应填档案单件重，方便回表改正。"""
+        rows = getattr(self, "fix_rows", None)
+        if not rows:
+            messagebox.showinfo("提示", "请先在定重校验页读取并校验")
+            return
+        fix = [r for r in rows if r["status"] in
+               ("单包重量错误值", "单包重量不符", "单包重量缺失")]
+        if not fix:
+            messagebox.showinfo("提示", "没有需要改单包重量的批号。")
+            return
+        path = filedialog.asksaveasfilename(
+            initialdir=HERE, initialfile="待改单包重清单.csv",
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["批号", "品牌", "规格", "等级", "当前单包重", "应填单包重", "状态", "说明"])
+            for r in fix:
+                pack = r["pack_weight"] if r["pack_weight"] is not None else (r["pack_raw"] or "")
+                suggest = "" if r["poc_unit"] is None else round(r["poc_unit"], 2)
+                w.writerow([r["batch_no"], r["brand"], r["spec"], r["grade"],
+                            pack, suggest, r["status"], r["reason"]])
+        self._log(f"待改单包重清单已导出: {path}（{len(fix)} 条）")
+        messagebox.showinfo("完成", f"待改单包重清单已导出 {len(fix)} 条:\n{path}")
+
+    def build_adjust(self):
+        """按差额生成补平清单（只出清单 + 可导出 CSV，不连 POC、不建单）。
+
+        与「执行补平」共用同一份计划：件差≠0 → 其他入库(补入)/其他出库(调减)；
+        件差=0 只有重量尾差 → 单独的『重量尾差-人工处理清单』，禁止自动建单。
+        """
+        if not self.diff_rows:
+            messagebox.showinfo("提示", "请先读取结存并比对")
+            return
+        plan = self._build_adjust_plan()
+        ins, outs, tail = plan["inbound"], plan["outbound"], plan["weight_tail"]
+        ins_pcs = round(sum(x["pieces"] for x in ins), 2)
+        outs_pcs = round(sum(x["pieces"] for x in outs), 2)
+        self._log(f"补平清单：其他入库(补入) {len(ins)} 条 / {ins_pcs} 件；"
+                  f"其他出库(调减) {len(outs)} 条 / {outs_pcs} 件；"
+                  f"重量尾差(只导出不建单) {len(tail)} 条；待人工 {len(plan['manual'])} 条")
+        if not ins and not outs and not tail:
+            messagebox.showinfo("补平", "没有需要调平的差额。")
+            return
+        self._adjust_plan = plan
+        self._show_adjust_plan(plan, can_execute=False)
+
+    # ---------- 补平：计划 / 预览 / 执行 ----------
+    @staticmethod
+    def _adjust_need_manual(x: dict, direction: str) -> bool:
+        """判断是否跳过、交人工核实。
+
+        - 无批号：无法定位，跳过。
+        - 补入(inbound)：品牌/规格/等级全缺时，参照里定位不到，跳过。
+        - 调减(outbound)：POC 独有批号（表格无此批号）按批号在 POC 参照出清，
+          信息不全也允许；同批号多档歧义时由匹配环节交人工。
+        """
+        if not x.get("batch_no"):
+            return True
+        if direction == "inbound":
+            return not (x.get("brand") or x.get("spec") or x.get("grade"))
+        return False
+
+    def _build_adjust_plan(self) -> dict:
+        """把差异行分成四类：补入 / 调减 / 重量尾差(只导出) / 待人工。
+
+        硬规则：件差绝对值 ≤0.01 的行一律不建单（POC 不收 0 件单），只进尾差清单。
+        """
+        adj = core.build_adjust_list(self.diff_rows)
+        tol = 0.01
+        ins, outs, manual, tail, done = [], [], [], [], []
+        tail_batch = set()
+        try:
+            biz_date = self._target_date()
+        except Exception:
+            biz_date = ""
+
+        for kind, items in (("inbound", adj["inbound"]), ("outbound", adj["outbound"])):
+            adj_kind = "in" if kind == "inbound" else "out"
+            for x in items:
+                pcs = abs(float(x.get("pieces") or 0))
+                if pcs <= tol:
+                    if x["batch_no"] not in tail_batch:
+                        tail_batch.add(x["batch_no"])
+                        tail.append({
+                            "batch_no": x["batch_no"], "brand": x.get("brand", ""),
+                            "spec": x.get("spec", ""), "grade": x.get("grade", ""),
+                            "direction": "其他入库(补入)" if kind == "inbound" else "其他出库(调减)",
+                            "pieces": 0.0, "weight": abs(float(x.get("weight") or 0)),
+                            "reason": "件差=0，仅重量尾差，POC 不允许 0 件单",
+                        })
+                    continue
+                if self._adjust_need_manual(x, kind):
+                    manual.append({**x, "direction": "其他入库(补入)" if kind == "inbound"
+                                   else "其他出库(调减)"})
+                    continue
+                # 先查本地补平台账：今天已经建过同样件数的单就不再重复提
+                prev = adj_ledger_get(biz_date, adj_kind, x["batch_no"], x.get("grade", "")) \
+                    if biz_date else None
+                if prev and abs(float(prev.get("pieces") or 0) - pcs) <= tol:
+                    done.append({**x, "doc_no": prev.get("doc_no", ""),
+                                 "direction": "其他入库" if kind == "inbound" else "其他出库"})
+                    continue
+                (ins if kind == "inbound" else outs).append(x)
+
+        # 日报里直接判成「重量尾差」的行也一并列出（可能不含在上面两个方向里）
+        for d in self.diff_rows:
+            if d.get("direction") != "重量尾差":
+                continue
+            b = d["batch_no"]
+            if b in tail_batch:
+                continue
+            tail_batch.add(b)
+            tail.append({
+                "batch_no": b, "brand": d.get("brand", ""), "spec": d.get("spec", ""),
+                "grade": d.get("grade", ""), "direction": "重量尾差",
+                "pieces": 0.0, "weight": abs(float(d.get("diff_weight") or 0)),
+                "reason": f"件差 {d.get('diff_pieces')}，重差 {d.get('diff_weight')}",
+            })
+        return {"inbound": ins, "outbound": outs, "manual": manual,
+                "weight_tail": tail, "done": done}
+
+    def _write_adjust_csv(self, path: str, plan: dict, tail_only: bool = False):
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            if tail_only:
+                w.writerow(["批号", "品牌", "规格", "等级", "原方向", "件差", "重差", "说明"])
+                for x in plan["weight_tail"]:
+                    w.writerow([x["batch_no"], x["brand"], x["spec"], x["grade"],
+                                x["direction"], x["pieces"], x["weight"], x["reason"]])
+            else:
+                w.writerow(["方向", "批号", "品牌", "规格", "等级", "补平件数", "补平重量", "备注"])
+                for x in plan["inbound"]:
+                    w.writerow(["其他入库(补入)", x["batch_no"], x["brand"], x["spec"],
+                                x["grade"], x["pieces"], x["weight"], x["note"]])
+                for x in plan["outbound"]:
+                    w.writerow(["其他出库(调减)", x["batch_no"], x["brand"], x["spec"],
+                                x["grade"], x["pieces"], x["weight"], x["note"]])
+        self._log(f"已导出: {path}")
+
+    def _show_adjust_plan(self, plan: dict, can_execute: bool = True):
+        """补平计划预览窗：逐条列出将做什么（件数/重量），确认后才执行。"""
+        ins, outs, tail, manual = (plan["inbound"], plan["outbound"],
+                                   plan["weight_tail"], plan["manual"])
+        done = plan.get("done", [])
+        ins_pcs = round(sum(x["pieces"] for x in ins), 2)
+        outs_pcs = round(sum(x["pieces"] for x in outs), 2)
+        ins_wt = round(sum(float(x.get("weight") or 0) for x in ins), 2)
+        outs_wt = round(sum(float(x.get("weight") or 0) for x in outs), 2)
+
+        win = tk.Toplevel(self.root)
+        win.title("补平计划（确认后才执行）")
+        win.geometry("1080x600")
+        win.transient(self.root)
+
+        summary = (f"将新增：其他入库(补入) {len(ins)} 张 共 {ins_pcs} 件 / {ins_wt} kg；"
+                   f"其他出库(调减) {len(outs)} 张 共 {outs_pcs} 件 / {outs_wt} kg\n"
+                   f"重量尾差 {len(tail)} 条【只导出，不建单】；待人工 {len(manual)} 条【跳过】"
+                   + (f"；本日台账已录 {len(done)} 条【自动跳过】" if done else ""))
+        tk.Label(win, text=summary, justify="left", anchor="w",
+                 font=("Microsoft YaHei", 10, "bold"), fg="#0a5").pack(fill="x", padx=10, pady=8)
+
+        # 按钮区先按 bottom 打包，保证窗口再矮也不会被表格挤没
+        btns = ttk.Frame(win)
+        btns.pack(side="bottom", fill="x", padx=10, pady=8)
+        if not can_execute or not self.adj_apply_var.get():
+            tk.Label(btns, text="空跑模式：只出计划/可导出 CSV，不会在 POC 建单。",
+                     fg="#b00").pack(side="bottom", anchor="w", pady=(4, 0))
+
+        cols = ("direction", "batch", "brand", "spec", "grade", "pieces", "weight", "note")
+        tv = ttk.Treeview(win, columns=cols, show="headings", height=16)
+        heads = {"direction": "动作", "batch": "批号", "brand": "品牌", "spec": "规格",
+                 "grade": "等级", "pieces": "件数", "weight": "重量", "note": "说明"}
+        widths = {"direction": 130, "batch": 190, "brand": 100, "spec": 100,
+                  "grade": 60, "pieces": 80, "weight": 100, "note": 300}
+        for c in cols:
+            tv.heading(c, text=heads[c])
+            tv.column(c, width=widths[c], anchor="center" if c in ("grade", "pieces", "weight") else "w")
+        tv.tag_configure("in", foreground="#0a5")
+        tv.tag_configure("out", foreground="#b00")
+        tv.tag_configure("tail", foreground="#9a6a00")
+        for x in ins:
+            tv.insert("", "end", values=("其他入库(补入)", x["batch_no"], x["brand"], x["spec"],
+                                         x["grade"], x["pieces"], x["weight"], x.get("note", "")),
+                      tags=("in",))
+        for x in outs:
+            tv.insert("", "end", values=("其他出库(调减)", x["batch_no"], x["brand"], x["spec"],
+                                         x["grade"], x["pieces"], x["weight"], x.get("note", "")),
+                      tags=("out",))
+        for x in tail:
+            tv.insert("", "end", values=("重量尾差·不建单", x["batch_no"], x["brand"], x["spec"],
+                                         x["grade"], "-", x["weight"], x["reason"]), tags=("tail",))
+        for x in manual:
+            tv.insert("", "end", values=("待人工·跳过", x["batch_no"], x.get("brand", ""),
+                                         x.get("spec", ""), x.get("grade", ""),
+                                         x.get("pieces", ""), x.get("weight", ""),
+                                         "信息不全，需人工核实"), tags=("tail",))
+        for x in done:
+            tv.insert("", "end", values=(f"{x['direction']}·已录", x["batch_no"],
+                                         x.get("brand", ""), x.get("spec", ""),
+                                         x.get("grade", ""), x.get("pieces", ""),
+                                         x.get("weight", ""),
+                                         f"台账已有单号 {x.get('doc_no', '')}，跳过"),
+                      tags=("in",))
+        tv.pack(fill="both", expand=True, padx=10)
+
+        def _save(tail_only):
+            name = "重量尾差清单.csv" if tail_only else "结存补平清单.csv"
+            p = filedialog.asksaveasfilename(initialdir=HERE, initialfile=name,
+                                             defaultextension=".csv",
+                                             filetypes=[("CSV", "*.csv")])
+            if p:
+                self._write_adjust_csv(p, plan, tail_only=tail_only)
+                messagebox.showinfo("完成", f"已导出:\n{p}", parent=win)
+
+        ttk.Button(btns, text="导出补平清单 CSV",
+                   command=lambda: _save(False)).pack(side="left", padx=4)
+        ttk.Button(btns, text="导出重量尾差 CSV",
+                   command=lambda: _save(True)).pack(side="left", padx=4)
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side="right", padx=4)
+
+        def _execute():
+            if not self.adj_apply_var.get():
+                messagebox.showwarning(
+                    "空跑模式",
+                    "未勾选「连接 POC 补平」，本次只出计划、不会在 POC 建单。\n"
+                    "确实要连 POC 执行请先勾上该复选框。", parent=win)
+                return
+            if not messagebox.askyesno(
+                    "确认执行补平",
+                    f"即将连 POC 建单：\n其他入库(补入) {len(ins)} 张 / {ins_pcs} 件\n"
+                    f"其他出库(调减) {len(outs)} 张 / {outs_pcs} 件\n"
+                    f"保存草稿={self.adj_save_var.get()}，审核={self.adj_approve_var.get()}\n"
+                    f"重量尾差 {len(tail)} 条不建单。\n\n确认执行？", parent=win):
+                return
+            win.destroy()
+            self._do_adjust(plan)
+
+        if can_execute:
+            self._exec_btn = ttk.Button(btns, text="确认执行（连 POC 建单）", command=_execute)
+            self._exec_btn.pack(side="left", padx=12)
+            if not self.adj_apply_var.get():
+                self._exec_btn.configure(state="disabled")
+
+    def start_adjust(self):
+        """第一段：只生成补平计划（不落单），弹预览窗；确认后才进入第二段执行。"""
+        if not self.diff_rows:
+            messagebox.showinfo("提示", "请先读取结存并比对")
+            return
+        self._log("生成补平计划（不建单）…")
+        plan = self._build_adjust_plan()
+        ins, outs, tail, manual = (plan["inbound"], plan["outbound"],
+                                   plan["weight_tail"], plan["manual"])
+        if not ins and not outs and not tail and not manual:
+            self._log("补平计划：没有需要调平的差额。")
+            messagebox.showinfo("补平", "没有需要调平的差额。")
+            return
+        ins_pcs = round(sum(x["pieces"] for x in ins), 2)
+        outs_pcs = round(sum(x["pieces"] for x in outs), 2)
+        self._log(f"补平计划：补入 {len(ins)} 条/{ins_pcs} 件，调减 {len(outs)} 条/{outs_pcs} 件，"
+                  f"重量尾差 {len(tail)} 条（只导出不建单），待人工 {len(manual)} 条")
+        self._adjust_plan = plan
+        self._show_adjust_plan(plan, can_execute=True)
+
+    def _do_adjust(self, plan: dict):
+        """第二段：按钮置灰 + 进度反馈，后台线程里连 POC 建单（线程内做 COM 初始化）。"""
+        self.adj_btn.configure(state="disabled", text="补平中…")
+        self.adj_stat.set("补平中… 正在连接 POC")
+        self._adjust_fail_plan = {"inbound": [], "outbound": []}
+        try:
+            self.retry_btn.configure(state="disabled")
+        except Exception:
+            pass
+        threading.Thread(target=self._com_thread(self._run_adjust, "补平"),
+                         args=(plan,), daemon=True).start()
+
+    def _run_adjust(self, plan: dict):
+        import traceback, datetime
+        ins, outs = plan["inbound"], plan["outbound"]
+        done, failed, checks, skipped = [], [], [], []
+        doc_nos = []
+        no = ""
+        ledger_ok = []
+        client = None
+        total = len(ins) + len(outs)
+        seq = 0
+        biz_date = self._target_date()
+        try:
+            from poc_outbound import PocClient, ANCHORS
+            rt = dict(self.cfg["runtime"])
+            rt["dry_run"] = False
+            rt["save_document"] = self.adj_save_var.get()
+            rt["approve_document"] = self.adj_approve_var.get()
+            client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            client.doc_date = biz_date
+            self._log(f"[补平] POC 连接成功，业务日期={client.doc_date}，"
+                      f"保存={rt['save_document']} 审核={rt['approve_document']}")
+
+            def _check_one(it, got):
+                wb = client._norm_batch(it["batch_no"])
+                match = [g for g in got if g["batch"] == wb]
+                if not match:
+                    return "未核到：列表里无此批号，可能未保存成功"
+                g = match[0]
+                prob = []
+                try:
+                    if g["pieces"] is None or abs(g["pieces"] - float(it["pieces"])) > 0.01:
+                        prob.append(f"件数不符(录{it['pieces']}/回读{g['pieces']})")
+                except Exception:
+                    prob.append(f"件数回读异常(录{it['pieces']}/回读{g['pieces']})")
+                if not it.get("fixed_weight"):
+                    try:
+                        want_w = float(it.get("weight") or 0)
+                        tol = max(1.0, want_w * 0.02)
+                        if g["weight"] is None or abs(g["weight"] - want_w) > tol:
+                            prob.append(f"重量不符(录{it['weight']}/回读{g['weight']})")
+                    except Exception:
+                        prob.append(f"重量回读异常(录{it['weight']}/回读{g['weight']})")
+                st = (g.get("status") or "").strip()
+                tail = f"[{st}]" if st else ""
+                if prob:
+                    return "；".join(prob) + f" {tail}".rstrip()
+                return f"已核对 {g['pieces']}件/{g['weight']}kg {tail}".strip()
+
+            def _process(kind, items):
+                nonlocal seq, no
+                if not items:
+                    return
+                tag = "补入" if kind == "inbound" else "调减"
+                # 台账去重：今天已经补平过的批号（同方向同件数）不再重复建单
+                keep = []
+                adj_kind = "in" if kind == "inbound" else "out"
+                for it in items:
+                    prev = adj_ledger_get(biz_date, adj_kind, it["batch_no"], it.get("grade", ""))
+                    if (prev and abs(float(prev.get("pieces") or 0) - float(it["pieces"])) <= 0.01):
+                        self._log(f"  [补平台账已存在] {it['batch_no']} {it['pieces']}件 已于 "
+                                  f"{prev.get('ts')} 补平（单号 {prev.get('doc_no')}），跳过不重复建单")
+                        skipped.append((it["batch_no"], f"台账已有单号 {prev.get('doc_no')}"))
+                        continue
+                    keep.append(it)
+                items = keep
+                if not items:
+                    self._log(f"  {tag}条目全部已在台账里，跳过建单。")
+                    return
+                self._log(f"开{'其他入库' if kind == 'inbound' else '其他出库'}单，录 {len(items)} 条…")
+                client.warnings = []
+                client.open_adjust_doc(kind)     # 内含：开单后立刻写日期并回读断言
+                ok_items = []
+                for i, item in enumerate(items, 1):
+                    seq += 1
+                    msg_i = f"补平中… {seq}/{total}  {tag} {item['batch_no']} {item['pieces']}件"
+                    self._ui(lambda s=msg_i: self.adj_stat.set(s))
+                    self._log(f"  {tag} {i}/{len(items)}（总 {seq}/{total}）："
+                              f"{item['batch_no']} {item['pieces']} 件 / {item['weight']} kg")
+                    try:
+                        if client.add_adjust_detail(item):   # 内含 件数>0 重量>0 断言
+                            ok_items.append(item)
+                            done.append(item["batch_no"])
+                        else:
+                            failed.append((item["batch_no"], "参照未唯一匹配，已跳过"))
+                            self._adjust_fail_plan[kind].append(item)
+                    except Exception as e:
+                        tb = traceback.format_exc()
+                        self._log(f"  单条失败 {item['batch_no']}: {type(e).__name__}: {e!r}\n{tb}")
+                        failed.append((item["batch_no"], f"{type(e).__name__}: {e!r}"))
+                        self._adjust_fail_plan[kind].append(item)
+                if ok_items:
+                    try:
+                        client.save_adjust()        # 保存前断言日期
+                        no = client.read_adjust_doc_no()
+                        doc_nos.append(no)
+                        self._log(f"  {tag}单已保存，单号={no or '(未读到)'}")
+                        client.approve_adjust()     # 审核前断言日期
+                        ledger_ok = list(ok_items)  # 关单后补单号再落台账
+                    except Exception as e:
+                        tb = traceback.format_exc()
+                        self._log(f"  保存/审核失败: {type(e).__name__}: {e!r}\n{tb}")
+                        failed.extend([(x["batch_no"], "保存/审核未完成") for x in ok_items])
+                        self._adjust_fail_plan[kind].extend(ok_items)
+                        ok_items = []
+                client.close_adjust_doc()
+                # 单据窗读不到单号时，用列表（批号+件数）兜底，台账里必须留下单号
+                if ledger_ok and not no:
+                    try:
+                        det = client.read_adjust_details(kind)
+                        for x in ledger_ok:
+                            hit = next((d for d in det
+                                        if str(d.get("doc_no") or "").strip()
+                                        and str(d.get("batch") or "").strip().upper()
+                                        == str(x["batch_no"]).strip().upper()), None)
+                            if hit:
+                                no = str(hit["doc_no"]).strip()
+                                self._log(f"  [单号兜底] 从列表取到单号 {no}")
+                                break
+                    except Exception as e:
+                        self._log(f"  [单号兜底] 列表读取失败: {type(e).__name__}: {e}")
+                if ledger_ok:
+                    try:
+                        ak = "in" if kind == "inbound" else "out"
+                        for x in ledger_ok:
+                            adj_ledger_put(biz_date, ak, x["batch_no"], x.get("grade", ""),
+                                           no, x.get("pieces"), x.get("weight"))
+                    except Exception as e:
+                        self._log(f"  [台账] 写入失败: {type(e).__name__}: {e}")
+                for w in client.warnings:
+                    self._log(f"  [提示] {w}")
+
+                if not ok_items:
+                    return
+                if not client.cfg["save_document"]:
+                    self._log("  未勾选保存草稿，单据为草稿，未做列表回读核对。")
+                    return
+                time.sleep(1.0)
+                try:
+                    got = client.read_adjust_details(kind)
+                except Exception as e:
+                    self._log(f"  回读核对失败: {type(e).__name__}: {e!r}")
+                    got = []
+                self._log(f"  回读核对：列表共 {len(got)} 条明细，核对 {len(ok_items)} 条…")
+                for it in ok_items:
+                    res = _check_one(it, got)
+                    checks.append((it["batch_no"], res))
+                    self._log(f"    · {it['batch_no']}：{res}")
+
+            _process("inbound", ins)
+            _process("outbound", outs)
+
+            msg = (f"补平结束：成功 {len(done)} 条，失败 {len(failed)} 条，"
+                   f"台账已存在跳过 {len(skipped)} 条，"
+                   f"重量尾差 {len(plan['weight_tail'])} 条未处理。")
+            if doc_nos:
+                msg += "\n单号：" + "、".join(n or "(未读到)" for n in doc_nos)
+            if skipped:
+                msg += "\n跳过：" + "、".join(f"{b}（{r}）" for b, r in skipped)
+            if failed:
+                msg += "\n" + "\n".join(f"  · {b}：{r}" for b, r in failed)
+            if checks:
+                bad = [c for c in checks if not c[1].startswith("已核对")]
+                msg += f"\n回读核对 {len(checks)} 条，相符 {len(checks) - len(bad)} 条，待查 {len(bad)} 条。"
+                if bad:
+                    msg += "\n" + "\n".join(f"  · {b}：{r}" for b, r in bad)
+            self._log(msg)
+            self._ui(lambda: messagebox.showinfo("补平完成", msg))
+        except Exception as e:
+            tb = traceback.format_exc()
+            why = ""
+            try:
+                import poc_com
+                why = poc_com.describe(e)
+            except Exception:
+                why = f"{type(e).__name__}: {e!r}"
+            self._log(f"[补平失败] {why}\n{type(e).__name__}: {e!r}\n{tb}")
+            try:
+                with open(os.path.join(HERE, "adjust_error.log"), "a", encoding="utf-8") as f:
+                    f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n" + tb + "\n\n")
+            except Exception:
+                pass
+            self._ui(lambda: messagebox.showerror(
+                "补平出错",
+                f"补平任务失败，未完成的条目请重跑：\n{why}\n\n详细堆栈已写入日志与 adjust_error.log"))
+        finally:
+            has_fail = any(self._adjust_fail_plan.values())
+            self._ui(lambda: self._finish_adjust(has_fail))
+
+    def _finish_adjust(self, has_fail: bool):
+        """收尾（UI 线程）：按钮恢复、失败条目可重跑、自动重新取库存比对。"""
+        self.adj_btn.configure(state="normal", text="执行补平")
+        self.adj_stat.set("")
+        try:
+            self.retry_btn.configure(state="normal" if has_fail else "disabled")
+        except Exception:
+            pass
+        if has_fail:
+            n = sum(len(v) for v in self._adjust_fail_plan.values())
+            self._log(f"有 {n} 条失败/待重跑，可点『重跑失败条目』再补一次。")
+        self._refresh_after_adjust()
+
+    def retry_failed_adjust(self):
+        plan = getattr(self, "_adjust_fail_plan", None) or {}
+        ins, outs = plan.get("inbound", []), plan.get("outbound", [])
+        if not ins and not outs:
+            messagebox.showinfo("提示", "没有失败条目需要重跑。")
+            return
+        if not self.adj_apply_var.get():
+            messagebox.showwarning("空跑模式", "未勾选「连接 POC 补平」，不能重跑。")
+            return
+        if not messagebox.askyesno("重跑失败条目",
+                                   f"重跑 补入 {len(ins)} 条 / 调减 {len(outs)} 条？"):
+            return
+        self._do_adjust({"inbound": ins, "outbound": outs,
+                         "weight_tail": [], "manual": []})
+
+    def _refresh_after_adjust(self):
+        """补平后自动从 POC 重取库存并重新比对；新库存明显不完整时拒绝替换，避免造出假差额。"""
+        def job():
+            old_n = len(self.poc_stock or {})
+            try:
+                from poc_outbound import PocClient, ANCHORS
+                rt = dict(self.cfg["runtime"])
+                rt["dry_run"] = False
+                client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
+                client.attach()
+                stock = client.read_stock()
+                new_n = len(stock)
+                # 『原料库存查询』默认只列有库存的批次，和 POC 导出表口径不同（今天实测 15 vs 77）。
+                # 数量掉太多就说明只是读到一部分，绝不能拿它替换现有比对基准。
+                if old_n and new_n < max(5, int(old_n * 0.6)):
+                    self._log(f"[警告] 补平后从 POC 库存查询只读到 {new_n} 个批次，"
+                              f"远少于现有 {old_n} 个，判定为读取不完整：保留原基准不替换。"
+                              f"请重新「导入 POC 导出表」再刷新，差异才是准的。")
+                else:
+                    self.poc_stock = stock
+                    self._log(f"补平后已重新从 POC 取库存：{new_n} 批号")
+            except Exception as e:
+                self._log(f"补平后重取 POC 库存失败（请手动点『从 POC 取库存』）: {type(e).__name__}: {e}")
+            self._ui(self.reconcile)
+        threading.Thread(target=self._com_thread(job, "补平后重取库存"), daemon=True).start()
+
+    # ---------- 清单导出 ----------
+    def export_csv(self):
+        if not self.rows:
+            messagebox.showinfo("提示", "请先读取清单")
+            return
+        d = self.direction.get()
+        default_name = {"all": "全部出入库核对清单.csv",
+                        "outbound": "出库核对清单.csv",
+                        "inbound_purchase": "采购入库核对清单.csv",
+                        "inbound_transfer": "调拨入库核对清单.csv"}[d]
+        path = filedialog.asksaveasfilename(initialdir=HERE, initialfile=default_name,
+                                            defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        core.export_checklist(self._display_rows(), path, d)
+        self._log(f"已导出: {path}")
+        messagebox.showinfo("完成", f"核对清单已导出:\n{path}")
+
+    # ---------- 录入 ----------
+    def start_run(self):
+        if not self.rows:
+            messagebox.showinfo("提示", "请先读取清单")
+            return
+        title = self.record_dir.get()
+        key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
+        limit = 0
+        try:
+            limit = int(self.limit_var.get() or 0)
+        except ValueError:
+            limit = 0
+
+        # 按下拉选的类型，从已读清单里挑对应行
+        use_rows = [x for x in self.rows if x.get("kind") in kinds]
+
+        # 入库类：POC 没连通就熔断，禁止建单（否则会把已录的全当新增，重复录一遍）
+        if key in ("inbound_purchase", "inbound_transfer", "inbound_mixed"):
+            st = getattr(self, "poc_state", "")
+            if st == "fail":
+                messagebox.showerror(
+                    "POC 未连通",
+                    "POC 未连通，核对结果无效，禁止录入。\n\n"
+                    f"原因：{getattr(self, 'poc_fail_msg', '') or '未知'}\n\n"
+                    "请先点『重连 POC』，连通并比对成功后再录入。")
+                return
+            if st != "ok":
+                messagebox.showwarning(
+                    "请先比对 POC",
+                    "为避免重复录入，入库类方向必须先完成『比对 POC 已录』。\n\n"
+                    "点一下『比对 POC 已录』（会自动连 POC 并核对），成功后再开始录入。")
+                return
+
+        # 本地台账二次去重：同一天同一批号已经入过账的，直接标已录，不再建单
+        try:
+            import poc_ledger
+            tdate = self._target_date()
+            booked = []
+            for x in use_rows:
+                rec = poc_ledger.get(tdate, x.get("batch_no"), x.get("grade"))
+                if rec and rec.get("doc_no"):
+                    x["record_state"] = "已录"
+                    x["doc_no"] = rec["doc_no"]
+                    booked.append(x)
+            if booked:
+                self._log(f"台账已有 {len(booked)} 条（{tdate}），不重复录入：" +
+                          "、".join(f"{x['batch_no']}→{x.get('doc_no', '')}" for x in booked))
+                use_rows = [x for x in use_rows if x not in booked]
+        except Exception as e:
+            self._log(f"[台账检查跳过] {e}")
+
+        # 已比对标记为「已录」的行跳过，不重复录入；未比对（无标记）的照常处理
+        already = [x for x in use_rows if x.get("record_state") == "已录"]
+        if already:
+            self._log(f"跳过 {len(already)} 条 POC 已录明细（不重复录入）：" +
+                      "、".join(f"{x['batch_no']}" for x in already))
+        use_rows = [x for x in use_rows if x.get("record_state") != "已录"]
+        if not use_rows:
+            messagebox.showinfo("提示", "所选明细都已在 POC 录入，无需重复补录。")
+            return
+
+        # 按类型分派：出库 / 采购入库 / 调拨入库 / 采购+调拨合并 各自一套写单流程
+        if key not in ("outbound", "inbound_purchase", "inbound_transfer", "inbound_mixed"):
+            messagebox.showinfo("流程未接入", f"「{title}」的 POC 写单流程尚未接入。")
+            return
+
+        if limit > 0:
+            use_rows = use_rows[:limit]
+
+        # 空跑：未勾选「连接 POC 录入」，任何方向都只出清单，不碰 POC
+        if not self.apply_var.get():
+            messagebox.showinfo("空跑", "当前未勾选「连接 POC 录入」，只读取/导出清单，不操作 POC。")
+            return
+
+        # 采购入库：POC 一张单只能挂一个供应商，按供应商分组，每组开一张单
+        groups = None
+        no_sup = []
+        transfer_rows = []
+        if key in ("inbound_purchase", "inbound_mixed"):
+            groups = {}
+            guessed = []
+            src = use_rows if key == "inbound_purchase" else [x for x in use_rows if x.get("kind") == "purchase"]
+            for x in src:
+                sup = (x.get("supplier") or "").strip()
+                if not sup or x.get("supplier_pending"):
+                    # 映射表里没配品牌→供应商：退回用品牌名当参照去搜，搜不到就跳过
+                    sup = (x.get("brand") or "").strip()
+                    guessed.append(x)
+                if not sup:
+                    no_sup.append(x)
+                    continue
+                groups.setdefault(sup, []).append(x)
+            if key == "inbound_mixed":
+                transfer_rows = [x for x in use_rows if x.get("kind") == "transfer"]
+            tip = (f"即将连接 POC 录入「{title}」{len(use_rows)} 条明细："
+                   f"采购 {len(src)} 条（按供应商分 {len(groups)} 张单）"
+                   + (f"，调拨转入 {len(transfer_rows)} 条（1 张调拨单）。\n" if key == "inbound_mixed" else "。\n"))
+            if guessed:
+                tip += (f"其中 {len(guessed)} 条的品牌在映射表里没配供应商，会用品牌名去 POC 里试搜，"
+                        f"搜不到就跳过留给人工。\n")
+            tip += f"保存草稿={self.save_var.get()}，审核={self.approve_var.get()}。\n是否继续？"
+            if not groups and not transfer_rows:
+                messagebox.showinfo("提示", "这些行都取不到供应商，没法定供应商开单。\n"
+                                            "请先在映射表里配上品牌→供应商再试。")
+                return
+        else:
+            tip = (f"即将连接 POC 录入「{title}」{len(use_rows)} 条明细。\n"
+                   f"保存草稿={self.save_var.get()}，审核={self.approve_var.get()}。\n是否继续？")
+        if not messagebox.askyesno("确认", tip):
+            return
+
+        self.run_btn.configure(state="disabled")
+        target_date = self._target_date()
+        self._log(f"本次业务日期（按界面所选页签）：{target_date}")
+        if key == "inbound_mixed":
+            threading.Thread(target=self._com_thread(self._run_mixed, "合并录入"),
+                             args=(groups, no_sup, transfer_rows, target_date),
+                             daemon=True).start()
+        elif key == "inbound_purchase":
+            threading.Thread(target=self._com_thread(self._run_inbound, "采购录入"),
+                             args=(groups, no_sup, target_date),
+                             daemon=True).start()
+        elif key == "inbound_transfer":
+            threading.Thread(target=self._com_thread(self._run_transfer, "调拨录入"),
+                             args=(use_rows, target_date), daemon=True).start()
+        else:
+            threading.Thread(target=self._com_thread(self._run_outbound, "出库录入"),
+                             args=(use_rows,), daemon=True).start()
+
+    # ---------- 业务日期 / 录入前复位 ----------
+    def _com_thread(self, fn, tag):
+        """把线程要跑的方法包一层 COM 初始化（每个线程独立 Init/Uninit）。"""
+        def runner(*a, **kw):
+            import poc_com
+            with poc_com.ComSession(self._log, tag):
+                return fn(*a, **kw)
+        return runner
+
+    def _cached_details_for(self, date):
+        """只复用「同一业务日期」的 POC 明细缓存；跨天一律视为空，避免用前一天的数当今天。"""
+        try:
+            cdate, _saved = core.details_cache_meta()
+        except Exception:
+            cdate = ""
+        if not cdate or (date and cdate[:10] != date[:10]):
+            return []
+        det = core.load_details_cache(date)
+        # 只认有单号的真实 POC 明细；没有单号的是历史遗留的“报表行”，不能当 POC 数据算合计
+        return [d for d in (det or []) if str(d.get("doc_no") or "").strip()]
+
+    def _target_date(self):
+        """一律以界面顶部选定的日期页签为准（如「12月15日」→ 2026-12-15），缺失才退回今天。"""
+        from datetime import date as _date
+        import poc_preflight as pf
+        for text in (self.sheet_var.get(), self.cfg.get("_resolved_sheet", ""),
+                     self.cfg.get("sheet_name", "")):
+            d = pf.parse_date(text)
+            if d:
+                return d
+        return _date.today().isoformat()
+
+    def _preflight(self, client, lists, date):
+        """关残留单据窗 + 把列表查询日期对齐到 date；返回是否通过（False 表示不要继续录入）。"""
+        import poc_preflight as pf
+
+        def ask(title, text):
+            box = {}
+            self._ui(lambda: box.setdefault(
+                "v", messagebox.askyesno(title, text)))
+            for _ in range(120):
+                if "v" in box:
+                    return box["v"]
+                time.sleep(0.5)
+            return False
+
+        unattended = bool(getattr(self, "unattended_var", None) and self.unattended_var.get())
+        pre = pf.Preflight(client, self.cfg, self._log, date, ask=None if unattended else ask)
+        ok = pre.run(lists)
+        self.pf_closed = list(pre.closed)
+        self.pf_residues = [r["desc"] for r in pre.residues]
+        self.pf_lists = dict(pre.list_dates)
+        return ok
+
+    def _refresh_poc_details_for(self, date):
+        """列表日期已对齐后重新比对 POC 已录，避免拿前一天的单据做核对。"""
+        try:
+            self._log(f"按业务日期 {date} 重新读取 POC 已录明细（比对用）…")
+            det = self._fetch_poc_details(date)
+            self.poc_details = det
+            core.save_details_cache(det, date=date)
+            self._apply_record_marks(det)
+            self._log(f"POC 已录明细重新读取完成：{len(det)} 条")
+        except Exception as e:
+            self._log(f"[重新比对失败] {type(e).__name__}: {e}")
+
+    # ---------- 采购 + 调拨 合并 ----------
+    def _dedupe_against_poc(self, rows, date):
+        """开单前当场去重：台账 + 刚读到的 POC 明细，命中就把行标「已录」并剔除。"""
+        import poc_ledger
+        keep = []
+        for x in rows or []:
+            rec = poc_ledger.get(date, x.get("batch_no"), x.get("grade"))
+            if rec and rec.get("doc_no"):
+                x["record_state"] = "已录"
+                x["doc_no"] = rec["doc_no"]
+                self._log(f"  · 批号 {x.get('batch_no')}：台账已存在，跳过（单号 {rec['doc_no']}）")
+                continue
+            hit = None
+            for d in getattr(self, "poc_details", []) or []:
+                if d.get("kind") != x.get("kind"):
+                    continue
+                if self._nb(d.get("batch")) != self._nb(x.get("batch_no")):
+                    continue
+                if not self._grade_eq_local(d.get("grade"), str(x.get("grade") or "")):
+                    continue
+                hit = d
+                break
+            if hit:
+                x["record_state"] = "已录"
+                x["doc_no"] = str(hit.get("doc_no") or "")
+                self._log(f"  · 批号 {x.get('batch_no')}：POC 已存在，跳过（单号 {hit.get('doc_no') or '—'}）")
+                continue
+            keep.append(x)
+        return keep
+
+    def _settle_readback(self, runner, date, kind):
+        """按单号回读结果给行定终态：成功→已录+单号+写台账；失败→录入待确认。"""
+        import poc_ledger
+        ok_n = bad_n = 0
+        for chk in getattr(runner, "row_checks", []) or []:
+            o = chk.get("outcome")
+            row = getattr(o, "row", None) or {}
+            if chk.get("ok"):
+                row["record_state"] = "已录"
+                row["doc_no"] = getattr(o, "doc_no", "") or ""
+                poc_ledger.put(date, row.get("batch_no"), row.get("grade"),
+                               getattr(o, "doc_no", ""), row.get("pieces"),
+                               row.get("weight"), kind)
+                ok_n += 1
+            else:
+                row["record_state"] = "录入待确认"
+                bad_n += 1
+        if ok_n or bad_n:
+            self._log(f"按回读定终态：已录 {ok_n}、录入待确认 {bad_n}（同日台账已更新）")
+            self._ui(lambda: self._render())
+
+    def _run_mixed(self, groups, no_sup, transfer_rows, date=""):
+        """一张清单里既有采购入库又有调拨转入：先按供应商录采购单，再录调拨单。"""
+        try:
+            date = date or self._target_date()
+            if groups or no_sup:
+                self._log("—— 第 1 步：采购入库 ——")
+                self._run_inbound(groups, no_sup, date)
+            if transfer_rows:
+                self._log("—— 第 2 步：调拨入库(转入) ——")
+                self._run_transfer(transfer_rows, date)
+            self._log("—— 采购+调拨合并录入结束 ——")
+        except Exception as e:
+            import traceback
+            self._log(f"合并录入出错: {type(e).__name__}: {e!r}\n{traceback.format_exc()}")
+        finally:
+            self.root.after(0, lambda: self.run_btn.configure(state="normal"))
+
+    # ---------- 采购入库 ----------
+    def _run_inbound(self, groups, no_sup, date=""):
+        runner = None
+        try:
+            from poc_outbound import PocInboundClient, ANCHORS
+            from poc_inbound_v2 import InboundV2
+            date = date or self._target_date()
+            rt = dict(self.cfg["runtime"])
+            rt["dry_run"] = False
+            rt["save_document"] = self.save_var.get()
+            rt["approve_document"] = self.approve_var.get()
+            client = PocInboundClient(rt, ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            self._log("已连接 POC：采购入库 v2（按字段名录入 → 逐格回读 → 保存前强校验）")
+            if not self._preflight(client, ["原料采购入库列表"], date):
+                self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
+                return
+            if self.match_var.get():
+                self._refresh_poc_details_for(date)
+            if not getattr(self, "poc_read_ok", False):
+                self._log("[熔断] POC 未连通，本次不建单")
+                self._ui(lambda: self._set_poc_fence(False))
+                return
+
+            # 当场去重：台账 + 刚读到的 POC 明细
+            groups = {k: self._dedupe_against_poc(v, date) for k, v in (groups or {}).items()}
+            groups = {k: v for k, v in groups.items() if v}
+            no_sup = self._dedupe_against_poc(no_sup, date)
+            if not groups and not no_sup:
+                self._log("所有采购行在 POC/台账里都已存在，本次 0 新建")
+                return
+
+            runner = InboundV2(client, self.cfg, self._log)
+            counts, total = runner.run(groups, no_sup,
+                                       save=self.save_var.get(),
+                                       approve=self.approve_var.get(),
+                                       doc_date=date)
+            ok_rows = [o.row for o in runner.outcomes
+                       if o.state in ("成功", "已存草稿")]
+            self.root.after(0, lambda: self.promote_recorded(ok_rows, "purchase"))
+            self._log("开始按单号+批号回查 POC 实际件数/重量…")
+            runner.readback_check()
+            rr = runner.reconcile_rows()
+            self._settle_readback(runner, date, "purchase")
+            self.root.after(0, lambda: self._apply_inbound_readback(runner, rr))
+            self.root.after(0, lambda: self._apply_record_marks(self.poc_details))
+            self._log(f"采购入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
+                      f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
+            self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
+        except Exception as e:
+            import traceback
+            self._log(f"录入出错: {type(e).__name__}: {e!r}\n{traceback.format_exc()}")
+            self._ui(lambda: messagebox.showerror("错误", f"录入出错:\n{type(e).__name__}: {e!r}"))
+        finally:
+            self.root.after(0, lambda: self.run_btn.configure(state="normal"))
+
+    def _apply_inbound_readback(self, runner, rr):
+        """把回读到的 POC 实际件数/重量灌进「报表 vs POC 合计核对」表。"""
+        self.poc_read_error = getattr(runner, "readback_error", "") or ""
+        rows = []
+        for x in rr:
+            if x.get("pieces") is None or x.get("weight") is None:
+                continue
+            rows.append({"kind": "purchase",
+                         "pieces": float(x.get("pieces") or 0),
+                         "weight": float(x.get("weight") or 0)})
+        self.poc_details = [r for r in getattr(self, "poc_details", []) if r.get("kind") != "purchase"] + rows
+        self.reconcile()
+
+    def _apply_transfer_readback_rows(self, rr):
+        """把 v2 回读到的调拨明细件数/重量灌进「报表 vs POC 合计核对」的调拨入库行。"""
+        rows = []
+        for x in rr or []:
+            if x.get("pieces") is None or x.get("weight") is None:
+                continue
+            rows.append({"kind": "transfer",
+                         "pieces": float(x.get("pieces") or 0),
+                         "weight": float(x.get("weight") or 0)})
+        self.poc_details = [r for r in getattr(self, "poc_details", []) if r.get("kind") != "transfer"] + rows
+        self.reconcile()
+
+    def _apply_transfer_readback(self, audit):
+        """把调拨单回读到的件数/重量灌进「报表 vs POC 合计核对」的调拨入库行。"""
+        rows = []
+        for d in (audit or {}).get("doc", []):
+            if d.get("pieces") is None or d.get("weight") is None:
+                continue
+            rows.append({"kind": "transfer",
+                         "pieces": float(d.get("pieces") or 0),
+                         "weight": float(d.get("weight") or 0)})
+        self.poc_details = [r for r in getattr(self, "poc_details", []) if r.get("kind") != "transfer"] + rows
+        self.reconcile()
+
+
+    # ---------- 调拨入库（转入） ----------
+    def _run_transfer(self, rows, date=""):
+        """调拨入库 v2：按控件 AutomationId 填头部，按明细列名写件数/重量，逐格回读，
+        保存前强校验（操作人/出库仓/目的仓/货位非空、件数>0、重量>0），保存审核后按单号回查。"""
+        try:
+            from poc_outbound import PocTransferClient, ANCHORS
+            from poc_transfer_v2 import TransferV2
+            date = date or self._target_date()
+            rt = dict(self.cfg["runtime"])
+            rt["dry_run"] = False
+            rt["save_document"] = self.save_var.get()
+            rt["approve_document"] = self.approve_var.get()
+            client = PocTransferClient(rt, ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            self._log("已连接 POC：调拨入库 v2（按控件名/列名录入 → 逐格回读 → 保存前强校验）")
+            if not self._preflight(client, ["原料其它入库列表"], date):
+                self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
+                return
+            if self.match_var.get():
+                self._refresh_poc_details_for(date)
+            if not getattr(self, "poc_read_ok", False):
+                self._log("[熔断] POC 未连通，本次不建单")
+                self._ui(lambda: self._set_poc_fence(False))
+                return
+
+            rows = self._dedupe_against_poc(rows, date)
+            if not rows:
+                self._log("所有调拨行在 POC/台账里都已存在，本次 0 新建")
+                return
+
+            runner = TransferV2(client, self.cfg, self._log)
+            counts, total = runner.run(rows,
+                                       save=self.save_var.get(),
+                                       approve=self.approve_var.get(),
+                                       doc_date=date)
+            ok_rows = [o.row for o in runner.outcomes
+                       if o.state in ("成功", "已存草稿")]
+            self.root.after(0, lambda: self.promote_recorded(ok_rows, "transfer"))
+            if ok_rows:
+                self._log("开始按单号+批号回查 POC 实际件数/重量…")
+                runner.readback_check()
+                rr = runner.reconcile_rows()
+                self._settle_readback(runner, date, "transfer")
+                self.root.after(0, lambda: self._apply_transfer_readback_rows(rr))
+                self.root.after(0, lambda: self._apply_record_marks(self.poc_details))
+            self._log(f"调拨入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
+                      f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
+            self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
+        except Exception as e:
+            import traceback
+            self._log(f"录入出错: {type(e).__name__}: {e!r}\n{traceback.format_exc()}")
+            self._ui(lambda: messagebox.showerror("错误", f"录入出错:\n{type(e).__name__}: {e!r}"))
+        finally:
+            self.root.after(0, lambda: self.run_btn.configure(state="normal"))
+
+    def _run_outbound(self, rows):
+        try:
+            from poc_outbound import PocClient, ANCHORS
+            rt = dict(self.cfg["runtime"])
+            rt["dry_run"] = False
+            rt["save_document"] = self.save_var.get()
+            rt["approve_document"] = self.approve_var.get()
+            client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
+            client.attach()
+            self._log("已连接 POC，导航到出库列表并开单…")
+            client.open_new_outbound()
+            for w in getattr(client, "warnings", []):
+                self._log("  [需人工补] " + w)
+            for i, item in enumerate(rows, 1):
+                self._log(f"录入第 {i}/{len(rows)} 条：{item['batch_no']} {item['pieces']} 件")
+                client.enter_one(item, i)
+            # 录后自审：回读单据明细与清单逐条核对
+            self._log("录入完成，开始自审回读核对…")
+            audit = client.audit_outbound(rows)
+            self._log(f"自审：回读 {len(audit['doc'])} 行，一致 {len(audit['ok'])}，"
+                      f"件数不符 {len(audit['mismatch'])}，单据缺 {len(audit['missing'])}，"
+                      f"单据多 {len(audit['extra'])}")
+            for m in audit["mismatch"]:
+                self._log(f"  [不符] {m['batch']} 单据 {m['doc_pieces']} 件 / 应 {m['want_pieces']} 件")
+            for m in audit["missing"]:
+                self._log(f"  [缺失] {m['batch']} {m.get('grade','')} 应 {m['pieces']} 件，单据未录到")
+            for m in audit["extra"]:
+                self._log(f"  [多余] row {m['row']} {m['batch']} {m['pieces']} 件，清单无对应")
+            # 件数不符的行自动改填清单件数；批号缺/多属行错位，需人工删行重录
+            if audit["mismatch"]:
+                self._log("正在自动修正件数不符的行…")
+                fixed = client.apply_mismatch_fix(audit["mismatch"])
+                self._log(f"已修正 {fixed} 条；复核中…")
+                audit2 = client.audit_outbound(rows)
+                self._log(f"复核：件数不符 {len(audit2['mismatch'])}，"
+                          f"单据缺 {len(audit2['missing'])}，单据多 {len(audit2['extra'])}")
+                for m in audit2["mismatch"]:
+                    self._log(f"  [仍不符] {m['batch']} 单据 {m['doc_pieces']} / 应 {m['want_pieces']}")
+            client.save()
+            client.approve()
+            self._log("出库流程结束。")
+        except Exception as e:
+            self._log(f"录入出错: {e}")
+            self._ui(lambda: messagebox.showerror("错误", f"录入出错:\n{e}"))
+        finally:
+            self.root.after(0, lambda: self.run_btn.configure(state="normal"))
+
+    # ---------- 日志 ----------
+    def _log(self, msg: str):
+        """线程安全写日志：界面文本框 + 本地文件永久保存（按天分片）。"""
+        # 永久落盘：每次写入都带时间戳，关闭软件后仍可回溯
+        try:
+            lg_path = os.path.join(enh.LOG_DIR, f"运行日志_{datetime.now().strftime('%Y%m%d')}.txt")
+            os.makedirs(enh.LOG_DIR, exist_ok=True)
+            with open(lg_path, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+        except OSError:
+            pass
+        def _append():
+            self.log.configure(state="normal")
+            self.log.insert("end", msg + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+        try:
+            self.root.after(0, _append)
+        except Exception:
+            try:
+                _append()
+            except Exception:
+                print(msg)      # 界面不可用时至少留在控制台，绝不因写日志把线程带崩
+
+    def _ui(self, fn):
+        """把需要操作界面/弹窗的回调抛回主线程执行（供后台线程调用）。"""
+        try:
+            self.root.after(0, fn)
+        except Exception:
+            try:
+                fn()
+            except Exception as e:
+                print(f"[界面回调失败] {type(e).__name__}: {e}")
+
+    def _log_audit(self, audit: dict):
+        """录入后自检结果汇总到日志；返回是否全部一致（件数/重量/货位）。"""
+        for m in audit["mismatch"]:
+            self._log(f"  [不符] {m['batch']} {m['grade']} 单据 {m['doc_pieces']}件/{m['doc_weight']} "
+                      f"应 {m['want_pieces']}件/{m['want_weight']}")
+            if not m.get("slot_ok", True):
+                self._log(f"    [货位] 当前 {m.get('doc_slot') or '空'}，应选 {m.get('want_slot')}")
+        for m in audit["missing"]:
+            self._log(f"  [缺失] {m['batch']} {m['grade']} 应 {m['pieces']}件/{m['weight']}")
+        for m in audit["extra"]:
+            self._log(f"  [多余] {m['batch']} {m['grade']} {m['pieces']}件/{m['weight']}")
+        if not audit["mismatch"] and not audit["missing"] and not audit["extra"]:
+            self._log("  [自检] 本单件数/重量/货位全部一致。")
+        return not (audit["mismatch"] or audit["missing"] or audit["extra"])
+
+
+def main():
+    root = tk.Tk()
+    AssistantApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,600 @@
+# -*- coding: utf-8 -*-
+"""调拨入库（原料入库-其他）2.0：按控件 AutomationId + 明细列名录入，逐格回读。
+
+与采购入库（poc_inbound_v2.InboundV2）的关键差异，全部按实测控件名定位，不用屏幕坐标：
+* 单据窗标题「原料入库-其他」，头部字段：tUser 操作人 / tOutWare 调拨出库仓库 / tWare 仓库(目的仓)
+  / tBusType 入库类型(调拨入库) / tRelCode 关联单号 / tRemark 备注；
+* 明细新增是 tAdd（不是列表里的「新增」），弹出「查询」模态窗：teFind 输入 + btFind 搜索，
+  勾「选择」格后点窗内 tAdd「确认」带回；
+* 明细网格列：货位/类别/存货名称/规格/批号/生产日期/等级/品牌/特征值/件数/重量（**没有备注列**）；
+* 保存前强校验：操作人 / 调拨出库仓库 / 目的仓 / 货位 非空，件数>0、重量>0、存货名称非空；
+* 保存、审核后按单号+批号回查列表，件差/重差必须为 0。
+"""
+import os
+import re
+import time
+
+import pyautogui
+import uiautomation as ua
+
+import poc_ui as u
+from poc_inbound_v2 import InboundV2, RowOutcome
+
+# 头部控件 AutomationId（1268×733 未最大化窗口实测）
+HEAD_IDS = {
+    "code": "tCode",
+    "ware": "tWare",          # 仓库 = 目的仓（入库仓）
+    "user": "tUser",          # 操作人
+    "outware": "tOutWare",    # 调拨出库仓库
+    "bustype": "tBusType",
+    "print": "tPrint",
+    "remark": "tRemark",
+    "relcode": "tRelCode",
+}
+
+
+class TransferV2(InboundV2):
+    """调拨入库写单：一张单一个调拨出库仓库，逐行按列名写件数/重量并回读。"""
+
+    def __init__(self, client, cfg, log):
+        super().__init__(client, cfg, log)
+        self.head = {}
+
+    # ==================== 单据窗 / 控件定位 ====================
+    def _by_id(self, aid, timeout=0.4):
+        doc = self._doc()
+        ctl = doc.Control(searchDepth=14, AutomationId=aid)
+        if ctl.Exists(timeout):
+            return ctl
+        return None
+
+    def read_id(self, aid):
+        ctl = self._by_id(aid)
+        return (u.read_value(ctl) or "").strip() if ctl is not None else ""
+
+    def click_id(self, aid):
+        ctl = self._by_id(aid)
+        if ctl is None:
+            raise RuntimeError(f"单据窗里找不到控件 {aid}")
+        r = ctl.BoundingRectangle
+        pyautogui.click(r.xcenter(), r.ycenter())
+        time.sleep(0.4)
+        return ctl
+
+    # ---------- 参照弹窗（操作人 / 调拨出库仓库 / 目的仓）----------
+    def _open_ref(self, aid, label):
+        ctl = self._by_id(aid)
+        if ctl is None:
+            raise RuntimeError(f"单据窗里找不到「{label}」控件 {aid}")
+        btn = None
+        for ch in ctl.GetChildren():
+            if ch.ControlTypeName == "ButtonControl":
+                btn = ch
+                break
+        if btn is not None:
+            r = btn.BoundingRectangle
+            pyautogui.click(r.xcenter(), r.ycenter())
+        else:
+            r = ctl.BoundingRectangle
+            pyautogui.click(r.right - 8, r.ycenter())
+        for _ in range(8):
+            pops = u._popup_windows(self.c.main)
+            if pops:
+                time.sleep(0.3)
+                return pops[0]
+            time.sleep(0.5)
+        return None
+
+    def _names_of(self, pop):
+        return [str((r.get("名称") or {}).get("value") or "").strip() for r in self.c._popup_rows(pop)]
+
+    def _close_popup(self, pop):
+        try:
+            for nm in ("取消", "关闭"):
+                b = pop.ButtonControl(searchDepth=8, Name=nm)
+                if b.Exists(0.3):
+                    r = b.BoundingRectangle
+                    pyautogui.click(r.xcenter(), r.ycenter())
+                    time.sleep(0.4)
+                    return
+            pyautogui.press("escape")
+            time.sleep(0.4)
+        except Exception:
+            pass
+
+    def pick_ref(self, aid, matcher, label, required=True):
+        """打开参照 → 按 matcher(名称) 选一行 → 回读断言。返回选中的名称（失败返回 ""）。"""
+        pop = self._open_ref(aid, label)
+        if pop is None:
+            if required:
+                raise RuntimeError(f"「{label}」参照弹窗没打开，无法自动填写")
+            return ""
+        rows = self.c._popup_rows(pop)
+        names = [str((r.get("名称") or {}).get("value") or "").strip() for r in rows]
+        self.log(f"    [{label}] 参照 {len(names)} 项：{'、'.join(names[:20])}")
+        picked = None
+        for r0 in rows:
+            nm = str((r0.get("名称") or {}).get("value") or "").strip()
+            if not nm:
+                continue
+            if matcher(nm):
+                picked = nm
+                rr = r0["名称"]["rect"]
+                pyautogui.doubleClick((rr[0] + rr[2]) // 2, (rr[1] + rr[3]) // 2)
+                time.sleep(1.0)
+                break
+        if picked is None:
+            self._close_popup(pop)
+            if required:
+                raise RuntimeError(f"「{label}」参照里没有匹配项（可见：{'、'.join(names[:20])}）")
+            return ""
+        got = self.read_id(aid)
+        ok = u.norm_name(got) == u.norm_name(picked)
+        self.log(f"    [{label}] 选中「{picked}」→ 回读「{got}」→ {'一致' if ok else '不一致'}")
+        if not ok:
+            raise RuntimeError(f"「{label}」写入后回读不符：期望 {picked!r}，实际 {got!r}")
+        return got
+
+    # ---------- 头部三字段 ----------
+    def set_operator(self):
+        want = ((self.cfg.get("fixed_inbound") or {}).get("operator")
+                or (self.cfg.get("fixed_outbound") or {}).get("operator")
+                or "玻璃厂生产公用")
+        got = self.pick_ref(HEAD_IDS["user"], lambda n: u.norm_name(n) == u.norm_name(want), "操作人")
+        self.head["operator"] = got
+        return got
+
+    def set_out_warehouse(self, want):
+        if not want:
+            raise RuntimeError("备注解析不出调拨来源（三西厂/新厂），本单挂起为「待人工」，不保存")
+        suffix = want.split("-")[-1] if "-" in want else want
+        got = self.pick_ref(
+            HEAD_IDS["outware"],
+            lambda n: (u.norm_name(n) == u.norm_name(want))
+            or (("原料仓库" in n or "原料" in n) and suffix in n),
+            "调拨出库仓库")
+        self.head["out_warehouse"] = got
+        return got
+
+    def set_target_warehouse(self, remark):
+        """目的仓：备注里写了「转入 XXX」就按它；没写就沿用单据默认（玻璃厂）。
+        POC 该单据类型只放一个目的仓时，明确记日志，绝不静默改成登录默认仓。"""
+        cur = self.read_id(HEAD_IDS["ware"])
+        m = re.search(r"转入\s*([^）)】\s、，,。]+)", remark or "")
+        want = m.group(1).strip() if m else ""
+        if not want:
+            self.head["warehouse"] = cur
+            self.log(f"    [目的仓] 备注未写「转入 XXX」，沿用单据默认「{cur}」")
+            return cur
+        if u.norm_name(want) == u.norm_name(cur):
+            self.head["warehouse"] = cur
+            self.log(f"    [目的仓] 备注解析「{want}」，与当前值一致")
+            return cur
+        pop = self._open_ref(HEAD_IDS["ware"], "目的仓")
+        if pop is None:
+            raise RuntimeError("「目的仓」参照弹窗没打开")
+        names = self._names_of(pop)
+        rows = self.c._popup_rows(pop)
+        self.log(f"    [目的仓] 备注解析「{want}」，参照可见：{'、'.join(names[:20])}")
+        hit = None
+        for r0 in rows:
+            nm = str((r0.get("名称") or {}).get("value") or "").strip()
+            if u.norm_name(nm) == u.norm_name(want):
+                hit = (nm, r0)
+                break
+        if hit:
+            rr = hit[1]["名称"]["rect"]
+            pyautogui.doubleClick((rr[0] + rr[2]) // 2, (rr[1] + rr[3]) // 2)
+            time.sleep(1.0)
+            got = self.read_id(HEAD_IDS["ware"])
+            if u.norm_name(got) != u.norm_name(hit[0]):
+                raise RuntimeError(f"目的仓写入后回读不符：期望 {hit[0]!r}，实际 {got!r}")
+            self.head["warehouse"] = got
+            self.log(f"    [目的仓] 已改为「{got}」")
+            return got
+        self._close_popup(pop)
+        if len(names) == 1 and u.norm_name(names[0]) == u.norm_name(cur):
+            self.log(f"    [目的仓] POC 该单据类型只允许「{cur}」（参照仅 {len(names)} 项），"
+                     f"备注里的「{want}」选不上 → 目的仓保持「{cur}」，来源仓由「调拨出库仓库」承载")
+            self.head["warehouse"] = cur
+            return cur
+        raise RuntimeError(f"目的仓「{want}」在 POC 参照里选不到，本单挂起为「待人工」")
+
+    # ==================== 开单 ====================
+    def open_doc(self):
+        c = self.c
+        c._close_doc_windows()
+        c._force_front(c.main.NativeWindowHandle, maximize=True)
+        time.sleep(0.4)
+        c.navigate_to(c.LIST_NAME)
+        child = c._find_mdi_child(c.LIST_NAME)
+        if child is None:
+            raise RuntimeError(f"未打开『{c.LIST_NAME}』列表页")
+        c._force_front(child.NativeWindowHandle, maximize=False)
+        time.sleep(0.4)
+        c.doc_hwnd = None
+        for _ in range(3):
+            c._click_btn_in(c._find_mdi_child(c.LIST_NAME) or child, "新增")
+            time.sleep(2.0)
+            c.doc_hwnd = c._wait_win(c.DOC_TITLE, 4.0)
+            if c.doc_hwnd:
+                break
+            c._force_front(c.main.NativeWindowHandle, maximize=True)
+            time.sleep(0.4)
+        if not c.doc_hwnd:
+            raise RuntimeError("点【新增】后没弹出『原料入库-其他』调拨单据窗")
+        c._force_front(c.doc_hwnd, maximize=True)
+        time.sleep(0.6)
+        self.log(f"  已开调拨单据窗：入库类型「{self.read_id('tBusType')}」"
+                 f"入库打印「{self.read_id('tPrint')}」")
+
+    # ==================== 明细 ====================
+    def _filter_query(self, q, keyword):
+        c = self.c
+        fe = q.Control(searchDepth=12, AutomationId="teFind")
+        if not fe.Exists(1.0):
+            raise RuntimeError("查询窗里找不到搜索框 teFind")
+        r = fe.BoundingRectangle
+        pyautogui.click(r.xcenter(), r.ycenter())
+        time.sleep(0.25)
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.1)
+        c._set_clipboard(str(keyword))
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.25)
+        bt = q.Control(searchDepth=12, AutomationId="btFind")
+        if bt.Exists(0.5):
+            rr = bt.BoundingRectangle
+            pyautogui.click(rr.xcenter(), rr.ycenter())
+        else:
+            pyautogui.press("enter")
+        time.sleep(1.5)
+
+    def enter_row(self, item, idx):
+        c = self.c
+        batch = (item.get("batch_no") or "").strip()
+        grade = (item.get("grade") or "").strip()
+        c._force_front(c.doc_hwnd, maximize=True)
+        time.sleep(0.4)
+
+        dlg = None
+        for _ in range(2):
+            self.click_id("tAdd")
+            time.sleep(1.5)
+            dlg = u.find_descendant_window(c.main, "查询", timeout=2.5)
+            if dlg is not None:
+                break
+            c._force_front(c.doc_hwnd, maximize=True)
+            time.sleep(0.4)
+        if dlg is None:
+            raise RuntimeError("点明细【新增】(tAdd) 没弹出存货『查询』窗")
+
+        c._force_front(dlg.NativeWindowHandle, maximize=False)
+        time.sleep(0.4)
+        self._filter_query(dlg, batch)
+        rows = c._popup_rows(dlg)
+        self.log(f"    查询「{batch}」命中 {len(rows)} 行")
+        hit = None
+        for r0 in rows:
+            b = str((r0.get("批次") or {}).get("value") or "").strip()
+            g = str((r0.get("等级") or {}).get("value") or "").strip()
+            if u.norm_name(b) == u.norm_name(batch) and (not grade or u.norm_name(g) == u.norm_name(grade)):
+                hit = r0
+                break
+        if hit is None:
+            try:
+                self._close_popup(dlg)
+            except Exception:
+                pass
+            raise RuntimeError(f"POC 存货档案里查不到批号 {batch}（等级 {grade}），本行挂起为「待建档/待人工」")
+
+        self.log("    勾选行：" + "、".join(
+            f"{k}={v.get('value')}" for k, v in hit.items() if k in ("存货名称", "批次", "规格", "等级", "品牌")))
+        sel = None
+        for col, cell in hit.items():
+            if "选择" in (col or ""):
+                sel = cell
+                break
+        if sel and sel.get("rect"):
+            l, t, r, b = u.as_box(sel["rect"])
+            pyautogui.click((l + r) // 2, (t + b) // 2)
+        else:
+            first = next(iter(hit.values()))
+            l, t, r, b = u.as_box(first["rect"])
+            pyautogui.click((l + r) // 2 - 250, (t + b) // 2)
+        time.sleep(0.5)
+
+        ok_btn = dlg.Control(searchDepth=6, AutomationId="tAdd")
+        if not ok_btn.Exists(0.5):
+            raise RuntimeError("查询窗里找不到『确认』按钮 tAdd")
+        rr = ok_btn.BoundingRectangle
+        pyautogui.click(rr.xcenter(), rr.ycenter())
+        time.sleep(2.2)
+
+        # 建档/切窗返回后：重新激活单据窗，按列名重新定位（不吃旧焦点）
+        c._force_front(c.doc_hwnd, maximize=False)
+        time.sleep(0.5)
+        row_no = None
+        for _ in range(8):
+            cells = c._detail_cells()
+            for no, cols in cells.items():
+                b = (cols.get("批号") or {}).get("value")
+                if u.norm_name(b) == u.norm_name(batch):
+                    row_no = no
+            if row_no is not None:
+                break
+            time.sleep(0.5)
+        if row_no is None:
+            raise RuntimeError(f"确认后单据里找不到批号 {batch} 的明细行")
+        self.log(f"  第{row_no + 1}行定位成功：批号「{batch}」等级「{grade}」，开始按列名写件数/重量")
+
+        self.verify_auto(row_no, item)
+        self._fill_cell(row_no, "件数", item.get("pieces"), numeric=True)
+        self._fill_cell(row_no, "重量", item.get("weight"), numeric=True)
+        # 备注：调拨明细没有备注列，按口径一律不填；单据头备注也不写
+        self.ensure_location(row_no)
+        self.commit_grid_edit()
+        self.recheck_numbers(row_no, item)
+        return True
+
+    def verify_auto(self, row_no, item):
+        """选存货后系统自动带出的类别/规格/等级/品牌/存货名称，与报表逐一比对。"""
+        cols = (self.c._detail_cells().get(row_no) or {})
+        problems = []
+
+        def val(col):
+            return str((cols.get(col) or {}).get("value") or "").strip()
+
+        name = val("存货名称")
+        spec = val("规格")
+        grade = val("等级")
+        brand = val("品牌")
+        alias = (self.cfg.get("brand_alias") or {})
+        want_brand = alias.get((item.get("brand") or "").strip(), (item.get("brand") or "").strip())
+        self.log(f"    自动带出：存货 {name!r} 规格 {spec!r} 等级 {grade!r} 品牌 {brand!r}")
+        if not name:
+            problems.append("存货名称为空")
+        if item.get("spec") and u.norm_name(spec) != u.norm_name(item.get("spec")):
+            problems.append(f"规格不一致：报表 {item.get('spec')} / POC {spec}")
+        if item.get("grade") and not self.c._grade_eq(item.get("grade"), grade):
+            problems.append(f"等级不一致：报表 {item.get('grade')} / POC {grade}")
+        if want_brand and not (u.norm_name(want_brand) in u.norm_name(brand)
+                               or u.norm_name(brand) in u.norm_name(want_brand)):
+            problems.append(f"品牌不一致：报表 {item.get('brand')} / POC {brand}")
+        if problems:
+            raise RuntimeError("自动带出字段与报表不符（" + "；".join(problems) + "），本行中止")
+
+    def recheck_numbers(self, row_no, item):
+        """提交编辑器后再回读一次件数/重量，防止保存时被 POC 重算掉。"""
+        cols = (self.c._detail_cells().get(row_no) or {})
+        pcs = self._num((cols.get("件数") or {}).get("value"))
+        wgt = self._num((cols.get("重量") or {}).get("value"))
+        want_p = float(item.get("pieces") or 0)
+        want_w = float(item.get("weight") or 0)
+        ok = (pcs is not None and abs(pcs - want_p) < 0.01
+              and wgt is not None and abs(wgt - want_w) <= max(want_w * 0.001, 0.01))
+        self.log(f"    [复核] 件数 {pcs} / 重量 {wgt}（报表 {want_p:g} / {want_w:g}）→ {'一致' if ok else '不一致'}")
+        if not ok:
+            raise RuntimeError(f"提交后件数/重量被改动：POC {pcs}/{wgt}，报表 {want_p}/{want_w}")
+
+    # ==================== 保存前强校验 ====================
+    def audit_doc(self):
+        c = self.c
+        user = self.read_id(HEAD_IDS["user"])
+        out_wh = self.read_id(HEAD_IDS["outware"])
+        ware = self.read_id(HEAD_IDS["ware"])
+        problems = []
+        if not user:
+            problems.append("操作人为空")
+        if not out_wh:
+            problems.append("调拨出库仓库为空")
+        if not ware:
+            problems.append("目的仓(仓库)为空")
+        cells = c._detail_cells()
+        rows = []
+        for no, cols in cells.items():
+            batch = (cols.get("批号") or {}).get("value")
+            if not batch:
+                continue
+            name = str((cols.get("存货名称") or {}).get("value") or "").strip()
+            loc = str((cols.get("货位") or {}).get("value") or "").strip()
+            pieces = self._num((cols.get("件数") or {}).get("value"))
+            weight = self._num((cols.get("重量") or {}).get("value"))
+            rows.append({"row": no, "batch": batch, "name": name, "pieces": pieces,
+                         "weight": weight, "location": loc})
+            if not loc:
+                problems.append(f"批号 {batch} 货位为空（必须先选货位再保存/审核）")
+            if pieces is None or pieces <= 0:
+                problems.append(f"批号 {batch} 件数={pieces}（应>0）")
+            if weight is None or weight <= 0:
+                problems.append(f"批号 {batch} 重量={weight}（应>0）")
+            if not name:
+                problems.append(f"批号 {batch} 存货名称为空")
+        if not rows:
+            problems.append("单据里没有任何有效明细行")
+        self.head.update({"operator": user, "out_warehouse": out_wh, "warehouse": ware})
+        return {"ok": not problems, "problems": problems, "rows": rows,
+                "operator": user, "out_warehouse": out_wh, "warehouse": ware}
+
+    def _read_doc_no(self):
+        return self.read_id(HEAD_IDS["code"])
+
+    # ---------- 回读核对（只读列表，不开详情，避免误触报表设计器）----------
+    def readback_check(self):
+        self.readback_rows = []
+        self.row_checks = []
+        self.readback_error = ""
+        try:
+            self.c.navigate_to(self.c.LIST_NAME)
+            time.sleep(1.0)
+            child = self.c._find_mdi_child(self.c.LIST_NAME)
+            if child is not None:
+                self.c._force_front(child.NativeWindowHandle, maximize=False)
+                time.sleep(0.4)
+            rows = self.c._list_doc_rows()
+        except Exception as e:
+            self.readback_error = f"{type(e).__name__}: {e}"
+            self.log(f"  [回读失败] 读不到调拨入库列表：{self.readback_error}")
+            return [], self.readback_error
+        for r in rows or []:
+            self.readback_rows.append({
+                "doc_no": str(r.get("doc_no") or "").strip(),
+                "batch": str(r.get("batch") or "").strip(),
+                "pieces": r.get("pieces"),
+                "weight": r.get("weight"),
+                "status": r.get("status") or "",
+            })
+        index = {(u.norm_name(x["doc_no"]), u.norm_name(x["batch"])): x for x in self.readback_rows}
+        for o in self.outcomes:
+            if o.state not in (RowOutcome.SUCCESS, RowOutcome.DRAFT):
+                continue
+            got = index.get((u.norm_name(o.doc_no), u.norm_name(o.batch)))
+            if not got:
+                self.row_checks.append({"outcome": o, "ok": False, "msg": "回读失败：列表里按单号+批号查不到该行"})
+                self.log(f"    · {o.batch}：回读失败（单号 {o.doc_no} 查无此行）")
+                continue
+            want_p = float(o.row.get("pieces") or 0)
+            want_w = float(o.row.get("weight") or 0)
+            try:
+                got_p = float(got["pieces"] or 0)
+                got_w = float(got["weight"] or 0)
+            except Exception:
+                self.row_checks.append({"outcome": o, "ok": False, "msg": "回读失败：件数/重量不可解析"})
+                continue
+            ok = abs(got_p - want_p) <= 0.01 and abs(got_w - want_w) <= max(want_w * 0.02, 1.0)
+            msg = (f"POC {got_p:g} 件 / {got_w:g} kg（状态 {got['status']}），报表 {want_p:g} 件 / {want_w:g} kg"
+                   + ("，一致" if ok else f"，差 {got_p - want_p:+g} 件 / {got_w - want_w:+g} kg"))
+            self.row_checks.append({"outcome": o, "ok": ok, "msg": msg, "got": got})
+            self.log(f"    · {o.batch}：{msg}")
+        return self.row_checks, ""
+
+    # ==================== 主流程 ====================
+    def run(self, rows, save=True, approve=True, doc_date=""):
+        if doc_date:
+            self.doc_date = doc_date
+        rows_all = list(rows or [])
+        self.outcomes = [RowOutcome(r) for r in rows_all]
+        by_row = {id(o.row): o for o in self.outcomes}
+
+        def mark(row, state, reason="", doc_no=""):
+            o = by_row.get(id(row))
+            if o:
+                o.mark(state, reason, doc_no)
+            self.log(f"  → 行 {row.get('row')} {row.get('batch_no')}：{state}"
+                     + (f"（{reason}）" if reason else "") + (f" 单号 {doc_no}" if doc_no else ""))
+
+        # 按调拨出库仓库分组：一张单只能一个出库仓
+        groups = {}
+        for r in rows_all:
+            wh = (r.get("warehouse") or "").strip()
+            if not wh or r.get("warehouse_pending"):
+                mark(r, RowOutcome.SKIPPED, "备注解析不出调拨来源仓（三西厂=抱古 / 新厂=狮子山），待人工")
+                continue
+            groups.setdefault(wh, []).append(r)
+
+        for wh, grp in groups.items():
+            self.log(f"=== 调拨入库单：调出仓「{wh}」，{len(grp)} 条 ===")
+            try:
+                self.open_doc()
+            except Exception as e:
+                for r in grp:
+                    mark(r, RowOutcome.FAILED, f"开单失败：{e}")
+                continue
+
+            # 新增空白单后第一件事：日期强制写成选定业务日期
+            if self.doc_date:
+                try:
+                    from poc_preflight import ensure_doc_date
+                    ensure_doc_date(self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                except Exception as e:
+                    self.log(f"  [日期未对齐] {e}")
+                    self._close_discard()
+                    for r in grp:
+                        mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
+                    continue
+            try:
+                self.set_operator()
+                self.set_out_warehouse(wh)
+                self.set_target_warehouse(grp[0].get("remark") or "")
+                self.log(f"    [关联单号] 可不填，留空（当前值「{self.read_id('tRelCode')}」）")
+            except Exception as e:
+                self.log(f"  [头部未填全] {e}")
+                self._close_discard()
+                for r in grp:
+                    mark(r, RowOutcome.SKIPPED, f"头部字段未填全，整单挂起：{e}")
+                continue
+
+            aborted = None
+            entered = []
+            for i, item in enumerate(grp, 1):
+                self.log(f"  录入 {i}/{len(grp)}：{item.get('batch_no')} 等级{item.get('grade')} "
+                         f"{item.get('pieces')} 件 / {item.get('weight')} kg")
+                try:
+                    self.enter_row(item, i)
+                    entered.append(item)
+                except Exception as e:
+                    aborted = (item, e)
+                    self.log(f"  [中止] {item.get('batch_no')}：{type(e).__name__}: {e}")
+                    break
+
+            if aborted:
+                item, err = aborted
+                mark(item, RowOutcome.FAILED, str(err))
+                for r in entered:
+                    mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
+                self._close_discard()
+                continue
+
+            audit = self.audit_doc()
+            if not audit["ok"]:
+                self.log("  [校验不通过] 本单不保存、不审核：")
+                for p in audit["problems"]:
+                    self.log(f"    · {p}")
+                for r in grp:
+                    mark(r, RowOutcome.FAILED, "保存前校验不通过：" + "；".join(audit["problems"]))
+                self._close_discard()
+                continue
+
+            saved, doc_no = False, ""
+            try:
+                self.commit_grid_edit()
+                # 保存前再写一次并校验日期，不一致禁止保存
+                if self.doc_date:
+                    from poc_preflight import ensure_doc_date
+                    ensure_doc_date(self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                if save:
+                    self.c.save()
+                    for _ in range(12):
+                        doc_no = self._read_doc_no()
+                        if doc_no:
+                            break
+                        time.sleep(0.4)
+                    saved = bool(doc_no)
+                    if not saved:
+                        self.log("  [保存失败] 点『保存』后没生成单号，本单不审核、不当作成功")
+                if saved and approve:
+                    if self.doc_date:
+                        from poc_preflight import assert_doc_date
+                        assert_doc_date(self.c, self.c.doc_hwnd, self.doc_date,
+                                        self.log, tag="审核前")
+                    self.c.approve()
+                    time.sleep(0.8)
+                    status = self.read_id("tBusType")
+                    self.log(f"  [审核] 单据 {doc_no} 已点审核（入库类型「{status}」，"
+                             f"日期 {self.read_id('tDate')}）")
+            except Exception as e:
+                self.log(f"  [保存/审核失败] {type(e).__name__}: {e}")
+
+            if saved:
+                state = RowOutcome.SUCCESS if approve else RowOutcome.DRAFT
+                for r in grp:
+                    mark(r, state, "操作人/出库仓/目的仓/货位/件数/重量校验通过", doc_no)
+                self.docnos.append(doc_no)
+            else:
+                for r in grp:
+                    mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
+            self.c.close_doc()
+            time.sleep(0.8)
+            self.c.doc_hwnd = None
+
+        return self._summary()

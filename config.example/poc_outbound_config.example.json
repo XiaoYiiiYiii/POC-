@@ -1,0 +1,665 @@
+{
+  "excel_path": "D:/文件/库存",
+  "excel_name_pattern": "库存报表",
+  "cloud_url": "https://www.kdocs.cn/l/cfnAdrLkOMf0",
+  "download_dir": "C:\\Users\\Administrator\\Downloads",
+  "prefer_local": true,
+  "auto_refresh_sec": 10,
+  "sheet_name": "",
+  "header_row": 3,
+  "data_start_row": 5,
+  "column_map": {
+    "brand": "A",
+    "spec": "B",
+    "grade": "C",
+    "batch_no": "D",
+    "in_qty_pieces": "G",
+    "in_weight": "H",
+    "out_qty_pieces": "I",
+    "out_weight": "J",
+    "balance_pieces": "K",
+    "balance_weight": "L",
+    "pack_weight": "S",
+    "remark": "M"
+  },
+  "filter": {
+    "pieces_must_be_positive": true,
+    "weight_and_pieces_both_required": false,
+    "skip_if_batch_empty": true,
+    "merge_same_batch": false
+  },
+  "weight_decimals": 2,
+  "oral_brand_keywords": [],
+  "oral_brand_note": "A 列里出现的口语/临时备忘关键词（如 暂时不啦了、下周二、不要拉了、拉给抱古），命中后不当厂家，品牌沿用上一个有效厂家，文字并入备注；默认关键词已在代码内，这里可追加自定义词。",
+  "fixed_outbound": {
+    "dept": "生产部",
+    "operator": "玻璃厂生产公用",
+    "receiver": "生产部"
+  },
+  "fixed_inbound": {
+    "operator": "玻璃厂生产公用"
+  },
+  "outbound_rules": {
+    "remark_transfer": {
+      "keywords": [
+        "转出"
+      ],
+      "default_channel": "领用出库",
+      "optional_channel": "其他出库",
+      "note": "备注含转出的行默认直接在领用出库里出，不单独拆分；如需区分可改走其他出库。今日样本：E-726080072S 8件转三西厂、NE110505M2 32件转三西厂"
+    }
+  },
+  "inbound_warehouse": "华茂原料仓库-玻璃厂",
+  "fill_detail_remark": false,
+  "supplier_map": {
+    "恒腾": "恒腾  稳",
+    "盛虹": "盛虹  稳",
+    "恒超": "恒超  稳",
+    "恒阳": "江苏桐昆恒阳化纤",
+    "恒邦": "江苏桐昆恒阳化纤",
+    "华亚星海": "江苏华亚化纤",
+    "嘉通": "嘉通  稳",
+    "春盛": "苏州春盛",
+    "佑顺": "安徽佑顺新材料有限公司",
+    "安徽佑顺": "安徽佑顺新材料有限公司"
+  },
+  "red_group": {
+    "keywords": [
+      "恒鸣",
+      "双兔",
+      "高新",
+      "海宁",
+      "逸通",
+      "聚合物"
+    ],
+    "supplier": "恒逸  稳",
+    "note": "红字厂家不分开，统一入恒逸稳；含恒鸣/双兔/恒逸高新/海宁恒逸/逸通/石化聚合物"
+  },
+  "transfer_warehouse": {
+    "三西厂": "华茂原料仓库-抱古",
+    "抱古": "华茂原料仓库-抱古",
+    "新厂": "华茂原料仓库-狮子山",
+    "狮子山": "华茂原料仓库-狮子山",
+    "note": "分厂转入走其他入库(调拨入库)；三西厂=抱古，新厂=狮子山"
+  },
+  "anchors": {
+    "resolution": "1920x1080, DPI100, POC最大化",
+    "nav": {
+      "menu_raw": [
+        197,
+        45
+      ],
+      "icons": {
+        "原料采购入库列表": [
+          60,
+          86
+        ],
+        "原料其它入库列表": [
+          169,
+          86
+        ],
+        "原料领用出库列表": [
+          278,
+          86
+        ],
+        "原料其它出库列表": [
+          387,
+          86
+        ],
+        "原料库存查询": [
+          491,
+          86
+        ],
+        "原料库存明细": [
+          576,
+          86
+        ],
+        "我的领用": [
+          656,
+          86
+        ]
+      },
+      "note": "优先切换已打开的 MDI 子窗；找不到再点一级页签『原料管理』+ 二级图标。图标为 DevExpress 自绘(Name=GUID)，坐标按 UIA 实测矩形中心，换分辨率/界面需重校"
+    },
+    "stock_query": {
+      "list_name": "原料库存查询",
+      "warehouse": "华茂原料仓库-玻璃厂",
+      "warehouse_keyword": "玻璃厂",
+      "warehouse_edit": [
+        93,
+        270
+      ],
+      "warehouse_open_btn": [
+        283,
+        270
+      ],
+      "search_btn": [
+        435,
+        346
+      ],
+      "clear_btn": [
+        509,
+        346
+      ],
+      "grid_center": [
+        300,
+        450
+      ],
+      "next_row_btn": [
+        1133,
+        585
+      ],
+      "refresh_rule": "读取前先关闭已打开的旧『原料库存查询』页签，重新点进列表以刷新最新库存；仓库选玻璃厂，再点搜索。列表为分页+虚拟滚动，UIA 仅枚举可视行，全量需滚动/翻页遍历（待实测）",
+      "read_columns": {
+        "batch": "批号",
+        "pieces": "件数",
+        "weight": "重量"
+      }
+    },
+    "outbound_doc": {
+      "window_title": "领用出库",
+      "warehouse_edit": [
+        83,
+        171
+      ],
+      "warehouse_open_btn": [
+        269,
+        171
+      ],
+      "operator_edit": [
+        428,
+        171
+      ],
+      "operator_open_btn": [
+        596,
+        171
+      ],
+      "dept_edit": [
+        83,
+        210
+      ],
+      "dept_open_btn": [
+        269,
+        210
+      ],
+      "receiver_edit": [
+        428,
+        210
+      ],
+      "receiver_open_btn": [
+        596,
+        210
+      ],
+      "outbound_type_edit": [
+        751,
+        210
+      ],
+      "outbound_print_edit": [
+        83,
+        248
+      ],
+      "remark_edit": [
+        428,
+        248
+      ],
+      "detail_add": [
+        16,
+        311
+      ],
+      "detail_delete": [
+        96,
+        311
+      ],
+      "detail_col_x": {
+        "batch": 470,
+        "pieces": 770,
+        "weight": 870
+      },
+      "note": "基础信息：仓库默认玻璃厂；领用部门=生产部、操作人(仓管员)=玻璃厂生产公用、领用人=华恒生产部。字段为参照/下拉，参照弹窗机制待开新单实测"
+    },
+    "purchase_doc": {
+      "window_title": "原料入库",
+      "warehouse_edit": [
+        83,
+        171
+      ],
+      "warehouse_open_btn": [
+        269,
+        171
+      ],
+      "operator_edit": [
+        427,
+        171
+      ],
+      "operator_open_btn": [
+        596,
+        171
+      ],
+      "supplier_edit": [
+        83,
+        209
+      ],
+      "supplier_open_btn": [
+        269,
+        209
+      ],
+      "inbound_type_edit": [
+        428,
+        210
+      ],
+      "inbound_print_edit": [
+        751,
+        209
+      ],
+      "rel_order_edit": [
+        751,
+        129
+      ],
+      "remark_edit": [
+        83,
+        248
+      ],
+      "detail_add": [
+        16,
+        316
+      ],
+      "detail_delete": [
+        96,
+        316
+      ],
+      "toolbar": {
+        "save": [
+          20,
+          29
+        ],
+        "delete": [
+          62,
+          29
+        ],
+        "approve": [
+          104,
+          29
+        ],
+        "unapprove": [
+          146,
+          29
+        ],
+        "preview": [
+          188,
+          29
+        ],
+        "print": [
+          230,
+          29
+        ]
+      },
+      "supplier_popup": {
+        "list_readable": true,
+        "note": "DataItem Value 可读名称；搜索过滤后按名称匹配含厂家关键字+结算标识(稳)选行；同厂家有华/同/稳多档，必须选稳档，未核实前不得猜选"
+      }
+    },
+    "transfer_doc": {
+      "window_title": "原料入库-其他",
+      "warehouse_edit": [
+        83,
+        165
+      ],
+      "warehouse_open_btn": [
+        269,
+        165
+      ],
+      "operator_edit": [
+        428,
+        166
+      ],
+      "operator_open_btn": [
+        597,
+        166
+      ],
+      "out_warehouse_edit": [
+        750,
+        206
+      ],
+      "out_warehouse_open_btn": [
+        960,
+        206
+      ],
+      "inbound_type": "调拨入库",
+      "inbound_print": "原料调拨入库单",
+      "rel_order_edit": [
+        750,
+        124
+      ],
+      "remark_edit": [
+        83,
+        244
+      ],
+      "detail_add": [
+        16,
+        311
+      ],
+      "detail_delete": [
+        96,
+        311
+      ],
+      "toolbar_save": [
+        20,
+        29
+      ],
+      "toolbar_approve": [
+        104,
+        29
+      ],
+      "toolbar_unapprove": [
+        146,
+        29
+      ]
+    },
+    "other_in_doc": {
+      "window_title": "原料入库-其他",
+      "note": "其它入库(补入)单。实测 1920×1080。仓库默认玻璃厂；补入盘盈类型选 1003 其他入库；操作人参照选玻璃厂生产公用。流程：明细新增→弹窗『查询』搜批号→勾选首行复选框→点确认带回；明细首行件数格双击填件数。注意：件数回车后重量未必自动带出，需复核，必要时手填重量格。",
+      "warehouse_edit": [
+        83,
+        165
+      ],
+      "warehouse_open": [
+        277,
+        175
+      ],
+      "operator_edit": [
+        428,
+        166
+      ],
+      "operator_open": [
+        605,
+        176
+      ],
+      "in_type_edit": [
+        83,
+        206
+      ],
+      "in_type_open": [
+        277,
+        216
+      ],
+      "in_print_edit": [
+        428,
+        207
+      ],
+      "in_print_open": [
+        605,
+        217
+      ],
+      "out_warehouse_edit": [
+        750,
+        206
+      ],
+      "out_warehouse_open": [
+        968,
+        216
+      ],
+      "remark_edit": [
+        83,
+        244
+      ],
+      "detail_add": [
+        47,
+        329
+      ],
+      "detail_delete": [
+        127,
+        329
+      ],
+      "detail_popup": {
+        "search_box": [
+          700,
+          323
+        ],
+        "search_btn": [
+          1062,
+          323
+        ],
+        "clear_btn": [
+          1136,
+          323
+        ],
+        "confirm_btn": [
+          1075,
+          228
+        ],
+        "close_btn": [
+          1309,
+          142
+        ],
+        "check_x": 638,
+        "check_row1_y": 381,
+        "row_h": 21,
+        "query_btn": [
+          975,
+          228
+        ]
+      },
+      "in_type_list": {
+        "1006": "调拨入库",
+        "1009": "翻包入库",
+        "1004": "退货入库",
+        "1005": "委外入库",
+        "1018": "换货入库",
+        "1010": "退仓入库",
+        "1003": "其他入库"
+      },
+      "in_type_adjust": "1003",
+      "toolbar": {
+        "save": [
+          20,
+          29
+        ],
+        "delete": [
+          62,
+          29
+        ],
+        "approve": [
+          104,
+          29
+        ],
+        "unapprove": [
+          146,
+          29
+        ],
+        "preview": [
+          188,
+          29
+        ],
+        "print": [
+          230,
+          29
+        ]
+      },
+      "detail_qty_col_x": 1617,
+      "detail_weight_col_x": 1812,
+      "detail_row1_y": 387,
+      "detail_row_h": 20
+    },
+    "list_add_btn": {
+      "原料其它入库列表": [
+        954,
+        222
+      ],
+      "原料其它出库列表": [
+        1021,
+        240
+      ]
+    },
+    "other_out_doc": {
+      "window_title": "原料出库-其他",
+      "note": "其它出库(调减)单。实测 1920×1080。仓库默认玻璃厂；调减盘亏出库类型选 2003 其他出库；操作人参照选玻璃厂生产公用。明细存货弹窗标题『查询』，勾选行后点确认带回。",
+      "warehouse_edit": [
+        184,
+        181
+      ],
+      "warehouse_open": [
+        277,
+        181
+      ],
+      "operator_edit": [
+        520,
+        181
+      ],
+      "operator_open": [
+        605,
+        181
+      ],
+      "out_type_edit": [
+        184,
+        224
+      ],
+      "out_type_open": [
+        277,
+        224
+      ],
+      "out_print_edit": [
+        520,
+        224
+      ],
+      "out_print_open": [
+        605,
+        224
+      ],
+      "in_warehouse_edit": [
+        868,
+        224
+      ],
+      "in_warehouse_open": [
+        973,
+        224
+      ],
+      "remark_edit": [
+        532,
+        261
+      ],
+      "detail_add": [
+        47,
+        333
+      ],
+      "detail_delete": [
+        127,
+        333
+      ],
+      "detail_popup": {
+        "search_box": [
+          700,
+          323
+        ],
+        "search_btn": [
+          1062,
+          323
+        ],
+        "clear_btn": [
+          1136,
+          323
+        ],
+        "confirm_btn": [
+          1075,
+          228
+        ],
+        "close_btn": [
+          1309,
+          142
+        ],
+        "check_x": 638,
+        "check_row1_y": 381,
+        "row_h": 21,
+        "query_btn": [
+          975,
+          228
+        ]
+      },
+      "out_type_list": {
+        "2006": "调拨出库",
+        "2004": "翻包出库",
+        "2005": "委外出库",
+        "2003": "其他出库"
+      },
+      "out_type_adjust": "2003",
+      "toolbar": {
+        "save": [
+          41,
+          56
+        ],
+        "delete": [
+          83,
+          56
+        ],
+        "approve": [
+          125,
+          56
+        ],
+        "unapprove": [
+          167,
+          56
+        ],
+        "preview": [
+          251,
+          56
+        ],
+        "print": [
+          209,
+          56
+        ]
+      },
+      "detail_qty_col_x": 1617,
+      "detail_weight_col_x": 1812,
+      "detail_row1_y": 387,
+      "detail_row_h": 20
+    }
+  },
+  "runtime": {
+    "dry_run": true,
+    "save_document": false,
+    "approve_document": false,
+    "action_delay_ms": 300,
+    "step_delay_ms": 180,
+    "poc_window_title": "POC",
+    "list_window_name": "原料领用出库列表"
+  },
+  "notes": "sheet_name 尾部带空格。merge_same_batch=false 同批号分开录。dry_run=true 只读表不操作 POC。供应商档案名取自已审核单据；未在 supplier_map/red_group 中的品牌需先在 POC 供应商参照里核实，不得猜填。",
+  "login": {
+    "exe_path": "D:\\POC正式nn\\POC\\POC.exe",
+    "account": "101091",
+    "password": "888",
+    "login_window_title": "用户登陆",
+    "account_edit": [
+      969,
+      524
+    ],
+    "password_edit": [
+      969,
+      572
+    ],
+    "login_btn": [
+      1045,
+      624
+    ],
+    "main_window_title": "POC",
+    "note": "凭据仅存本机配置；勿外传。脚本检测到登录窗时自动填账号密码登陆，主窗为 POC。"
+  },
+  "poc_export_path": "E:\\桌面\\华茂原料仓库-玻璃厂-库存列表.xls",
+  "_resolved_sheet": "12月15日 ",
+  "_sheet_hit": true,
+  "col_widths": {
+    "row": 83,
+    "brand": 92,
+    "spec": 97,
+    "grade": 57,
+    "batch": 157,
+    "pieces": 72,
+    "weight": 97,
+    "status": 82,
+    "remark": 157,
+    "owner": 138
+  },
+  "req_path": "E:\\桌面\\华恒领料申请单12-6(4).xlsx",
+  "brand_alias": {
+    "华亚星海": "星海"
+  }
+}

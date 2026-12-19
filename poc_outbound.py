@@ -1,0 +1,3762 @@
+# -*- coding: utf-8 -*-
+"""
+POC 原料领用出库 半自动录入脚本
+=================================
+已实测跑通的界面流程（1920×1080 / DPI100 / POC 最大化）：
+  1. 列表页【新增】 → 圆形菜单点【直接出库】
+  2. 单据窗点出库区【新增】 → 弹出存货明细窗（标题“查询”）
+  3. 搜索框粘贴批号 → 搜索 → 勾选唯一行 → 双击该行带回单据
+  4. 明细最新行双击件数格 → 录入件数 → 回车（重量按单件重自动算出）
+  5. 重复 2-4 录完所有条，最后点【保存】（默认不审核）
+
+重要限制（务必知悉）：
+  * POC 库存表是 DevExpress 自绘，批号/件数/重量文本 UIA 读不到，
+    脚本无法程序核对“搜索到的行是否就是目标批号”，只能靠搜索过滤 + 截图留档 + 人工复核。
+  * 重量由件数×单件重自动带出；清单重量仅用于事后比对。
+  * 默认 dry_run：只读表生成核对清单，不碰 POC。--apply 才操作；--save 才保存；--approve 才审核。
+
+用法：
+  python poc_outbound.py                  # 空跑：读表 + 导出核对清单 CSV
+  python poc_outbound.py --apply          # 连接 POC 逐条录入，不保存、不审核
+  python poc_outbound.py --apply --save   # 录完保存为待审核草稿
+  python poc_outbound.py --excel "路径.xlsx" --sheet "12月6日 "
+"""
+import argparse
+import csv
+import ctypes
+import json
+import os
+import re
+import sys
+import time
+
+from adaptive_tuner import AdaptiveTuner
+
+try:
+    import openpyxl
+except ImportError:
+    print("缺少 openpyxl，请先 pip install openpyxl"); sys.exit(1)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# 真实配置统一放 data/ ，缺失时从 config.example/ 模板自动生成（见 poc_paths.py）
+try:
+    from poc_paths import cfg as _cfg_path
+except Exception:
+    def _cfg_path(name, create=True):
+        return os.path.join(HERE, name)
+
+DEFAULT_CFG = _cfg_path("poc_outbound_config.json")
+DEBUG_DIR = os.path.join(HERE, "debug_shots")
+
+# ---------- 坐标锚点（按 1920×1080、POC 最大化实测；分辨率变化需重校） ----------
+ANCHORS = {
+    "menu_direct": (1021, 347),     # 圆形菜单“直接出库”（文字中心，最大化 1920×1080 实测）
+    "dlg_search_box": (500, 382),    # 弹窗批号搜索框
+    "dlg_search_btn": (770, 382),   # 弹窗搜索按钮
+    "dlg_clear_btn": (845, 382),    # 弹窗清除按钮
+    # 领用出库「查询」窗：过滤框是存货名称自动补全，按批号过滤会清空列表，
+    # 所以改为清空过滤 + 勾「显示0库存」后按批次逐行扫描（1920×1080 最大化实测）
+    "ob_dlg_clear": (842, 363),
+    "ob_dlg_zero_stock": (496, 354),
+    "dlg_row_check": (333, 440),     # 弹窗首行复选框
+    "dlg_row_qty": (1186, 440),      # 弹窗首行数量格（双击带回）
+    "doc_qty_col_x": 1164,           # 单据明细件数列中心 X（实测 1110–1218）
+    "doc_row1_y": 380,               # 单据明细首行中心 Y（实测可视首行 top=380）
+    "doc_row_h": 21,                 # 明细行高（实测 21px；仅作 UIA 取不到时的回退）
+    # 导航：一级菜单 + 二级图标（坐标按 UIA 实测矩形中心，1920×1080 / DPI100）
+    "nav_menu_raw": (197, 45),
+    "nav_icons": {
+        "原料采购入库列表": (60, 86),
+        "原料其它入库列表": (169, 86),
+        "原料领用出库列表": (278, 86),
+        "原料其它出库列表": (387, 86),
+        "原料库存查询": (491, 86),
+        "原料库存明细": (576, 86),
+        "我的领用": (656, 86),
+    },
+    # 出库单基础信息字段（参照/下拉，坐标按空单实测矩形中心，1920×1080 最大化）
+    "out_doc": {
+        "operator_edit": (520, 181), "operator_open": (605, 181),
+        "dept_edit": (184, 218), "dept_open": (277, 218),
+        "receiver_edit": (520, 218), "receiver_open": (604, 218),
+        "remark_edit": (698, 245),
+        # 顶部工具栏按钮中心（UIA 可枚举，坐标为兜底）
+        "toolbar_save": (41, 56),
+        "toolbar_delete": (83, 56),
+        "toolbar_approve": (125, 56),
+        "toolbar_unapprove": (167, 56),
+        "toolbar_preview": (209, 56),
+        "toolbar_print": (251, 56),
+    },
+    # 入库单基础信息字段（实测 1920×1080 最大化；供应商必须每单选，操作人默认空）
+    "in_doc": {
+        "vendor_edit": (184, 219), "vendor_open": (277, 219),
+        "operator_edit": (520, 181), "operator_open": (605, 181),
+        "remark_edit": (518, 258),
+        "toolbar_save": (41, 56),
+        "toolbar_delete": (83, 56),
+        "toolbar_approve": (125, 56),
+        "toolbar_unapprove": (167, 56),
+        "toolbar_preview": (209, 56),
+        "toolbar_print": (251, 56),
+    },
+    # 入库单明细新增按钮 / 存货查询弹窗（弹窗是主窗子窗，用 UIA 按名字找）
+    "in_detail_new_btn": (47, 334),
+    "in_dlg_search_box": (820, 328),
+    "in_dlg_search_btn": (1056, 328),
+    "in_dlg_confirm_btn": (1075, 228),
+    "in_qty_col_x": 1011,       # 单据明细【件数】列中心 X
+    "in_weight_col_x": 1149,    # 单据明细【重量】列中心 X
+}
+
+
+def col_letter_to_index(letter: str) -> int:
+    n = 0
+    for ch in letter.upper():
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n
+
+
+def to_number(v):
+    if v is None:
+        return None
+    if isinstance(v, str):
+        s = v.strip().replace(",", "")
+        if s == "" or s.startswith("#"):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_config(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read_outbound_rows(cfg: dict):
+    cm = cfg["column_map"]
+    col = {k: col_letter_to_index(v) for k, v in cm.items()}
+    flt = cfg["filter"]
+
+    wb = openpyxl.load_workbook(cfg["excel_path"], data_only=True)
+    target = (cfg.get("sheet_name") or "").strip()
+    ws = None
+    if target:
+        for s in wb.sheetnames:
+            if s.strip() == target:
+                ws = wb[s]
+                break
+    if ws is None:
+        ws = wb.active
+
+    decimals = cfg.get("weight_decimals", 2)
+    rows = []
+    last_brand = ""
+    for r in range(cfg["data_start_row"], ws.max_row + 1):
+        brand_v = ws.cell(row=r, column=col.get("brand", 1)).value
+        if brand_v is not None and str(brand_v).strip():
+            last_brand = str(brand_v).strip()
+
+        batch = ws.cell(row=r, column=col["batch_no"]).value
+        batch = str(batch).strip() if batch is not None else ""
+        pieces = to_number(ws.cell(row=r, column=col["out_qty_pieces"]).value)
+        weight = to_number(ws.cell(row=r, column=col["out_weight"]).value)
+        spec = ws.cell(row=r, column=col["spec"]).value
+        grade = ws.cell(row=r, column=col["grade"]).value
+        remark = ws.cell(row=r, column=col["remark"]).value
+
+        if flt.get("pieces_must_be_positive", True) and (pieces is None or pieces <= 0):
+            continue
+        if flt.get("weight_and_pieces_both_required", False) and weight is None:
+            continue
+        if flt.get("skip_if_batch_empty", True) and not batch:
+            continue
+        if weight is not None:
+            weight = round(weight, decimals)
+
+        rows.append({
+            "row": r,
+            "brand": last_brand,
+            "spec": str(spec).strip() if spec is not None else "",
+            "grade": str(grade).strip() if grade is not None else "",
+            "batch_no": batch,
+            "pieces": pieces,
+            "weight": weight,
+            "remark": str(remark).strip() if remark is not None else "",
+        })
+    wb.close()
+    return rows
+
+
+def export_checklist(rows, out_path: str):
+    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["表内行", "品牌", "规格", "等级", "批号", "出库件数", "出库重量", "备注"])
+        for x in rows:
+            w.writerow([x["row"], x["brand"], x["spec"], x["grade"], x["batch_no"],
+                        x["pieces"], x["weight"], x["remark"]])
+    return out_path
+
+
+# ---------- Win32 按标题找窗口 ----------
+def find_window_by_title(title: str):
+    user32 = ctypes.windll.user32
+    found = []
+    EP = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def cb(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                if buf.value == title:
+                    found.append(hwnd)
+        return True
+
+    user32.EnumWindows(EP(cb), 0)
+    return found[0] if found else None
+
+
+class PocClient:
+    def __init__(self, cfg: dict, anchors: dict, full_cfg: dict = None):
+        self.cfg = cfg
+        self.anc = anchors
+        self.full_cfg = full_cfg
+        self.ua = None
+        self.main = None
+        self.doc_hwnd = None
+        self._shot_seq = 0
+        self.warnings = []      # 录入过程中需要人工复核的提示（回传给界面日志）
+        self.doc_anc = anchors.get("out_doc", {})   # 单据基础信息锚点（入库子类会换成 in_doc）
+        self.tuner = AdaptiveTuner()
+        self.doc_date = ""      # 单据日期强校验口径（助手选定的业务日期），空表示不校验
+
+    # ---- 基础 ----
+    def attach(self):
+        import uiautomation as ua
+        self.ua = ua
+        self._ensure_main_window()
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+
+    def _ensure_main_maximized(self):
+        """录入前确认 POC 主窗处于最大化；窗口化/被别人还原时自动最大化。
+
+        锚点坐标按最大化实测，窗口化后布局偏移会让点击落到别处，故一律先最大化。
+        返回 (是否已最大化, 是否本次自动修正)。
+        """
+        try:
+            import win32con
+            import win32gui
+            user32 = ctypes.windll.user32
+            hwnd = None
+            try:
+                hwnd = self.main.NativeWindowHandle
+            except Exception:
+                hwnd = None
+            if not hwnd:
+                return False, False
+            if user32.IsZoomed(hwnd):      # pywin32 不提供 IsZoomed，走 ctypes
+                return True, False
+            print("  [窗口] POC 主窗不是最大化，自动最大化后继续")
+            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+            time.sleep(0.5)
+            return bool(user32.IsZoomed(hwnd)), True
+        except Exception:
+            return False, False
+
+    def _maximize_main_window(self):
+        """把 POC 主窗恢复到最大化，统一到实测的全屏坐标系。
+
+        实测坐标按 1920×1080 最大化取的；主窗处于窗口化时布局/坐标会偏移，
+        自绘界面不能可靠缩放映射，故一律最大化后再操作。可在 runtime.force_maximize 关闭。
+        """
+        if not (self.full_cfg or {}).get("runtime", {}).get("force_maximize", True):
+            return
+        user32 = ctypes.windll.user32
+        hwnd = self.main.NativeWindowHandle
+        if not hwnd:
+            return
+        SW_MAXIMIZE = 3
+        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+        time.sleep(0.6)
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+        rc = RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rc))
+        sw = user32.GetSystemMetrics(0)
+        sh = user32.GetSystemMetrics(1)
+        print(f"  主窗矩形=({rc.left},{rc.top},{rc.right},{rc.bottom}) 屏幕={sw}x{sh}")
+        if (rc.right - rc.left) < sw - 40 or (rc.bottom - rc.top) < sh - 40:
+            print("  [警告] 主窗未占满屏幕，界面坐标可能错位，请确认 POC 已最大化")
+        # 比对实测坐标系分辨率（anchors.resolution 形如 "1920x1080, DPI100"）
+        import re
+        res = (self.full_cfg or {}).get("anchors", {}).get("resolution", "")
+        m = re.search(r"(\d+)\s*x\s*(\d+)", res)
+        if m:
+            exp_w, exp_h = int(m.group(1)), int(m.group(2))
+            if sw != exp_w or sh != exp_h:
+                print(f"  [警告] 屏幕 {sw}x{sh} 与实测坐标系 {exp_w}x{exp_h} 不符，坐标可能错位")
+
+    def _force_front(self, hwnd, maximize: bool = True, pin: bool = False):
+        """绕过 Windows 前台锁，把指定窗口提到最前（可选最大化）。
+        POC 的圆形菜单 / 工具栏是自绘 overlay，只有窗口在前台且无遮挡时，
+        坐标点击才会命中；被豆包/WPS 等窗口压住时点击会落到别窗、菜单随即关闭。
+        注意 SW_MAXIMIZE 会清掉 topmost 标记，要置顶必须在它之后调 _pin。"""
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None)
+        try:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+            user32.ShowWindow(hwnd, 9)      # SW_RESTORE，先脱离最小化/最大化态
+            if maximize:
+                user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+        time.sleep(0.4)
+        # 按用户要求：不把 POC 固定置顶（不再设 TOPMOST），仅临时提到前台。
+
+    def _clipboard_api(self):
+        """准备剪贴板相关 Win32 函数的签名（64 位下必须显式设指针类型，否则句柄被截断）。"""
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        return user32, kernel32
+
+    def _set_clipboard(self, text):
+        """写剪贴板（Unicode），OpenClipboard 被占用时重试；避开 pyperclip 偶发的
+        OpenClipboard 句柄无效 (WinError 6)。"""
+        text = str(text or "")
+        user32, kernel32 = self._clipboard_api()
+        for _ in range(5):
+            if user32.OpenClipboard(0):
+                try:
+                    user32.EmptyClipboard()
+                    data = text.encode("utf-16-le") + b"\x00\x00"
+                    h = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+                    ptr = kernel32.GlobalLock(h)
+                    ctypes.memmove(ptr, data, len(data))
+                    kernel32.GlobalUnlock(h)
+                    user32.SetClipboardData(13, h)  # CF_UNICODETEXT
+                    return
+                finally:
+                    user32.CloseClipboard()
+            time.sleep(0.2)
+        import pyperclip
+        pyperclip.copy(text)
+
+    def _get_clipboard(self) -> str:
+        """读剪贴板 Unicode 文本，带重试；取不到返回空串。"""
+        user32, kernel32 = self._clipboard_api()
+        for _ in range(5):
+            if user32.OpenClipboard(0):
+                try:
+                    h = user32.GetClipboardData(13)  # CF_UNICODETEXT
+                    if not h:
+                        return ""
+                    ptr = kernel32.GlobalLock(h)
+                    if not ptr:
+                        return ""
+                    out = ctypes.wstring_at(ptr)
+                    kernel32.GlobalUnlock(h)
+                    return out
+                finally:
+                    user32.CloseClipboard()
+            time.sleep(0.2)
+        import pyperclip
+        return pyperclip.paste() or ""
+
+    def _ensure_main_window(self):
+        """确保 POC 主窗就绪：已有主窗直接用；否则在登录窗自动登陆；都没有则先启动 exe。"""
+        import subprocess
+        lg = (self.full_cfg or {}).get("login", {})
+        main_title = self.cfg.get("poc_window_title", "POC")
+        login_title = lg.get("login_window_title", "用户登陆")
+
+        # 1) 主窗已在
+        self.main = self.ua.WindowControl(searchDepth=1, Name=main_title)
+        if self.main.Exists(2):
+            self.main.SetActive(); time.sleep(0.4)
+            self._maximize_main_window()
+            return
+
+        # 2) 登录窗在 → 直接登陆
+        login_win = self.ua.WindowControl(searchDepth=1, Name=login_title)
+        if not login_win.Exists(3):
+            # 3) 拉起 exe，再等登录窗
+            exe = lg.get("exe_path")
+            if exe and os.path.exists(exe):
+                print("  未发现 POC，正在启动 ...")
+                subprocess.Popen(exe)
+                time.sleep(3.0)
+            login_win = self.ua.WindowControl(searchDepth=1, Name=login_title)
+            if not login_win.Exists(8):
+                raise RuntimeError("未找到 POC 主窗或登录窗，请确认程序已启动")
+
+        login_win.SetActive(); time.sleep(0.5)
+        self._do_login(lg)
+
+        # 登陆后轮询等主窗
+        self.main = self.ua.WindowControl(searchDepth=1, Name=main_title)
+        if not self.main.Exists(15):
+            raise RuntimeError("登陆后未进入 POC 主窗")
+        self.main.SetActive(); time.sleep(0.5)
+        self._maximize_main_window()
+
+    def _do_login(self, lg: dict):
+        """在登录窗填账号密码并点登陆（坐标点击，不依赖自绘控件 Name）。"""
+        import pyautogui, pyperclip
+        acc = lg.get("account", "")
+        pwd = lg.get("password", "")
+        ax, ay = lg.get("account_edit", [969, 524])
+        px, py = lg.get("password_edit", [969, 572])
+        bx, by = lg.get("login_btn", [1045, 624])
+
+        pyautogui.click(ax, ay); time.sleep(0.3)
+        pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
+        self._set_clipboard(acc); pyautogui.hotkey("ctrl", "v"); time.sleep(0.2)
+
+        pyautogui.click(px, py); time.sleep(0.3)
+        pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
+        self._set_clipboard(pwd); pyautogui.hotkey("ctrl", "v"); time.sleep(0.2)
+
+        pyautogui.click(bx, by); time.sleep(1.5)
+        print("  已提交登陆")
+
+    def _shot(self, tag: str):
+        try:
+            from PIL import ImageGrab
+            self._shot_seq += 1
+            safe = re.sub(r'[\\/:*?"<>|]', "_", str(tag))
+            p = os.path.join(DEBUG_DIR, f"{self._shot_seq:03d}_{safe}.png")
+            ImageGrab.grab().save(p)
+        except Exception as e:
+            print("  截图失败:", e)
+
+    # ---- 节奏控制：轮询就绪替代固定盲等 ----
+    def _step(self) -> float:
+        """基础步骤延迟（秒），取自 runtime.step_delay_ms，默认 0.18。"""
+        return (self.cfg.get("step_delay_ms", 180) or 180) / 1000
+
+    def _wait(self, predicate, timeout: float = 3.0, interval: float = 0.15) -> bool:
+        """轮询 predicate() 为真立即返回 True；超时返回 False。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if predicate():
+                    return True
+            except Exception:
+                pass
+            time.sleep(interval)
+        return False
+
+    # ---- 自适应节奏：按实测就绪时间学习提速，失败自动回退 ----
+    def _t_wait(self, key: str, predicate, timeout: float = 3.0, interval: float = 0.1) -> bool:
+        """带学习的轮询等待；就绪耗时反馈给 tuner 收敛档位。"""
+        return self.tuner.wait(key, predicate, timeout=timeout, interval=interval)
+
+    def _t_sleep(self, key: str):
+        """纯盲等点：按当前档位等待（不含探测）。"""
+        self.tuner.sleep(key)
+
+    def _t_report(self, key: str, ok: bool):
+        """无探测点的结果反馈：成功提速 / 失败回退。"""
+        self.tuner.report(key, ok)
+
+    def _wait_popup(self, timeout: float = 3.0):
+        """等参照/存货浮窗子窗出现。"""
+        return self._wait(lambda: self._topmost_popup() is not None, timeout)
+
+    def _wait_popup_close(self, timeout: float = 2.0):
+        """等浮窗子窗关闭（确认带回后弹窗消失）。"""
+        return self._wait(lambda: self._topmost_popup() is None, timeout)
+
+    def _wait_child(self, title: str, timeout: float = 3.0):
+        return self._wait(lambda: self._find_child(title) is not None, timeout)
+
+    def _find_mdi_child(self, name: str):
+        target = None
+        def walk(ctrl, depth=0):
+            nonlocal target
+            if depth > 8 or target:
+                return
+            try:
+                if ctrl.ControlTypeName == "WindowControl" and ctrl.Name == name:
+                    target = ctrl; return
+                for ch in ctrl.GetChildren():
+                    walk(ch, depth + 1)
+            except Exception:
+                pass
+        walk(self.main)
+        return target
+
+    def _find_child_hwnd(self, title: str):
+        """按标题取窗口句柄：优先在主窗 UIA 树内找 MDI 子窗（单据窗常是主窗子窗，
+        EnumWindows 顶层枚举取不到），找不到再回退顶层枚举。"""
+        child = self._find_mdi_child(title)
+        if child is not None and child.NativeWindowHandle:
+            h = child.NativeWindowHandle
+            if ctypes.windll.user32.IsWindow(h):
+                return h
+        return find_window_by_title(title)
+
+    def _click_btn_in(self, scope, name: str):
+        btn = scope.ButtonControl(searchDepth=10, Name=name)
+        if not btn.Exists(2):
+            raise RuntimeError(f"未找到按钮: {name}")
+        btn.Click()
+        time.sleep(self.cfg["step_delay_ms"] / 1000)
+
+    # ---- 任意界面导航到目标列表 ----
+    def navigate_to(self, list_name: str):
+        import pyautogui
+        child = self._find_mdi_child(list_name)
+        # 已打开页签：SetActive 常被单据窗盖住、置不前置前，故无论是否找到都点一次二级图标强制切换
+        mx, my = self.anc["nav_menu_raw"]
+        pyautogui.click(mx, my); time.sleep(0.25)
+        icon = self.anc["nav_icons"].get(list_name)
+        if icon:
+            pyautogui.click(*icon); time.sleep(0.6)
+        elif child is not None:
+            child.SetActive(); time.sleep(self._step())
+        else:
+            raise RuntimeError(f"未配置导航图标: {list_name}")
+
+    # ---- 填写出库单基础信息（部门/操作人/领用人） ----
+    def fill_base_info(self):
+        fixed = (self.full_cfg or {}).get("fixed_outbound", {})
+        fields = [
+            ("dept", fixed.get("dept", "生产部"), "领用部门"),
+            ("operator", fixed.get("operator", "玻璃厂生产公用"), "操作人"),
+            ("receiver", fixed.get("receiver", "华恒生产部"), "领用人"),
+        ]
+        for key, value, label in fields:
+            if not value:
+                continue
+            ok = False
+            for attempt in range(2):
+                self._set_ref_field(key, value)
+                if self._read_ref_field(key):
+                    ok = True
+                    break
+                time.sleep(0.3)
+            if not ok:
+                msg = (f"「{label}」没选上（配置值：{value}）：参照弹窗里搜不到这个值，"
+                       f"请在本单手工补选，或把正确名称告诉助手改配置")
+                print("  [警告] " + msg)
+                self.warnings.append(msg)
+        self._clear_remark()
+        self._shot("base_info")
+
+    def _read_ref_field(self, key: str) -> str:
+        """读参照框当前值：按锚点坐标取 UIA 元素，向上找带 ValuePattern 的编辑框。"""
+        try:
+            ex, ey = self.doc_anc[f"{key}_edit"]
+            ctrl = self.ua.ControlFromPoint(ex, ey)
+        except Exception:
+            return ""
+        for _ in range(5):
+            if ctrl is None:
+                break
+            try:
+                v = ctrl.GetValuePattern().Value
+                if v is not None:
+                    return (v or "").strip()
+            except Exception:
+                pass
+            try:
+                ctrl = ctrl.GetParentControl()
+            except Exception:
+                return ""
+        return ""
+
+    def _clear_remark(self):
+        """兜底清空单据备注，避免参照/搜索时误把关键字粘进备注栏。"""
+        import pyautogui
+        rx, ry = self.doc_anc.get("remark_edit", (698, 245))
+        pyautogui.click(rx, ry); time.sleep(0.2)
+        pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
+        pyautogui.press("delete"); time.sleep(0.2)
+
+    def _find_ref_popup(self):
+        """找出参照弹窗：主窗/单据/已知列表之外、带矩形的顶层 WindowControl。"""
+        exclude = {"POC", self.cfg.get("list_window_name", ""), "领用出库",
+                   "原料采购入库列表", "原料其它入库列表", "原料其它出库列表",
+                   "原料库存查询", "原料库存明细", "我的领用"}
+        found = []
+        def walk(c, d=0):
+            if d > 10:
+                return
+            try:
+                if c.ControlTypeName == "WindowControl" and c.NativeWindowHandle != 0:
+                    rr = c.BoundingRectangle
+                    if (c.Name or "") not in exclude and rr.right - rr.left > 50:
+                        found.append(c)
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(self.main)
+        return found[0] if found else None
+
+    def _set_ref_field(self, key: str, value: str):
+        """参照/下拉字段：优先点『打开』走参照弹窗，搜索关键字后双击匹配行带回；
+        弹窗搜不到时关掉弹窗，回退到直接粘贴回车（DevExpress 参照框多数不接受手输）。"""
+        import pyautogui, pyperclip
+        ox, oy = self.doc_anc[f"{key}_open"]
+        pyautogui.click(ox, oy); time.sleep(1.0)
+        popup = self._find_ref_popup()
+        if popup is not None and self._pick_in_ref_popup(popup, value):
+            return
+        # 回退：直接粘贴回车
+        ex, ey = self.doc_anc[f"{key}_edit"]
+        pyautogui.click(ex, ey); time.sleep(0.3)
+        pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
+        self._set_clipboard(value)
+        pyautogui.hotkey("ctrl", "v"); time.sleep(0.2)
+        pyautogui.press("enter"); time.sleep(0.3)
+
+    def _pick_in_ref_popup(self, popup, keyword: str) -> bool:
+        """在参照弹窗里搜关键字，双击匹配行带回。成功返回 True。"""
+        import pyautogui, pyperclip
+        edit, find_btn, cancel_btn = None, None, None
+
+        def collect(c, d=0):
+            nonlocal edit, find_btn, cancel_btn
+            if d > 12:
+                return
+            try:
+                ct = c.ControlTypeName
+                if edit is None and ct == "EditControl":
+                    edit = c
+                nm = (c.Name or "").strip()
+                if ct == "ButtonControl" and nm == "搜索":
+                    find_btn = c
+                if ct == "ButtonControl" and nm == "取消":
+                    cancel_btn = c
+                for ch in c.GetChildren():
+                    collect(ch, d + 1)
+            except Exception:
+                pass
+        collect(popup)
+
+        def do_search(kw_text):
+            if edit is not None and find_btn is not None:
+                rr = edit.BoundingRectangle
+                pyautogui.click((rr.left + rr.right) // 2, (rr.top + rr.bottom) // 2)
+                time.sleep(0.2)
+                pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
+                if kw_text:
+                    self._set_clipboard(kw_text)
+                    pyautogui.hotkey("ctrl", "v"); time.sleep(0.2)
+                else:
+                    pyautogui.press("delete"); time.sleep(0.1)
+                rr = find_btn.BoundingRectangle
+                pyautogui.click((rr.left + rr.right) // 2, (rr.top + rr.bottom) // 2)
+                time.sleep(1.0)
+            elif edit is not None:
+                rr = edit.BoundingRectangle
+                pyautogui.click((rr.left + rr.right) // 2, (rr.top + rr.bottom) // 2)
+                time.sleep(0.2)
+                pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
+                if kw_text:
+                    self._set_clipboard(kw_text)
+                    pyautogui.hotkey("ctrl", "v"); time.sleep(0.2)
+                pyautogui.press("enter"); time.sleep(0.8)
+
+        # 先按关键字搜；这类参照多按编号匹配，中文搜不到时清空列全部再按名称匹配
+        do_search(keyword)
+        rows = self._popup_rows(popup)
+        if edit is not None and find_btn is not None and not rows:
+            do_search(None)
+            rows = self._popup_rows(popup)
+
+        def _norm(v):
+            return re.sub(r"\s+", "", str(v or "")).upper()
+
+        target_cell = None
+        if rows:
+            kw = _norm(keyword)
+            stable, fallback = None, None
+            for row in rows:
+                for cell in row.values():
+                    v = _norm(cell.get("value"))
+                    if kw and kw in v:
+                        if fallback is None:
+                            fallback = cell
+                        if "稳" in v:
+                            stable = cell
+                            break
+                if stable is not None:
+                    break
+            target_cell = stable or fallback
+            if target_cell is not None:
+                l, t, r, b = target_cell["rect"]
+                pyautogui.doubleClick((l + r) // 2, (t + b) // 2)
+                time.sleep(0.5)
+                return True
+            # 搜不到匹配行：不再盲选首行（会选错人/厂家），关弹窗交给粘贴回退
+            print(f"  [警告] 参照弹窗里没有『{keyword}』，改为直接输入")
+        if cancel_btn is not None:
+            rr = cancel_btn.BoundingRectangle
+            pyautogui.click((rr.left + rr.right) // 2, (rr.top + rr.bottom) // 2)
+            time.sleep(0.3)
+        return False
+
+    # ---- 读取 POC 原料库存查询结存 ----
+    @staticmethod
+    def _norm_batch(v) -> str:
+        """批号归一化（去空白、转大写）。基类也要有：补平走的是 PocClient，不能只写在子类里。"""
+        return re.sub(r"\s+", "", str(v or "")).upper()
+
+    @staticmethod
+    def _to_float(v):
+        try:
+            return float(str(v).replace(",", "").strip())
+        except Exception:
+            return 0.0
+
+    def _find_child(self, name_contains: str):
+        target = None
+        def walk(ctrl, depth=0):
+            nonlocal target
+            if depth > 8 or target:
+                return
+            try:
+                if ctrl.ControlTypeName == "WindowControl" and name_contains in (ctrl.Name or ""):
+                    target = ctrl; return
+                for ch in ctrl.GetChildren():
+                    walk(ch, depth + 1)
+            except Exception:
+                pass
+        walk(self.main)
+        return target
+
+    def _close_mdi_child(self, name_contains: str) -> bool:
+        """关闭已打开的同名 MDI 子窗（WM_CLOSE），以便重进刷新最新数据。"""
+        child = self._find_child(name_contains)
+        if child is None:
+            return False
+        try:
+            hwnd = child.NativeWindowHandle
+            if hwnd:
+                ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                time.sleep(0.6)
+                return True
+        except Exception as e:
+            print("  关闭旧页签失败:", e)
+        return False
+
+    def _close_all_mdi_children(self):
+        """关闭主窗下所有 MDI 子窗（列表页/旧单据/残留弹窗），清空工作区，
+        避免残留页面占用新增入口导致新单弹不出来。"""
+        children = []
+
+        def walk(c, d=0):
+            if d > 8:
+                return
+            try:
+                if c.ControlTypeName == "WindowControl" and c.NativeWindowHandle != 0:
+                    if c.NativeWindowHandle != self.main.NativeWindowHandle:
+                        children.append(c)
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(self.main)
+        for ch in children:
+            try:
+                hwnd = ch.NativeWindowHandle
+                if hwnd:
+                    ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+                    time.sleep(0.3)
+            except Exception:
+                pass
+        time.sleep(0.6)
+        # 若弹了“是否保存草稿”确认框，选『不保存/否』，避免卡住
+        self._discard_confirm_if_any()
+
+    def _close_doc_windows(self):
+        """只关闭残留单据窗/弹窗，保留已打开的列表页签（不清空工作区）。
+        白名单=配置导航图标里的列表名 + 当前 LIST_NAME；其余 MDI 子窗（单据窗、残留弹窗）关闭。"""
+        icons = (self.full_cfg or {}).get("anchors", {}).get("nav", {}).get("icons", {})
+        keep = set(icons.keys())
+        keep.add(getattr(self, "LIST_NAME", None))
+        children = []
+
+        def walk(c, d=0):
+            if d > 8:
+                return
+            try:
+                if c.ControlTypeName == "WindowControl" and c.NativeWindowHandle != 0:
+                    if c.NativeWindowHandle != self.main.NativeWindowHandle:
+                        children.append(c)
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(self.main)
+        for ch in children:
+            name = ch.Name or ""
+            if name in keep:
+                continue  # 保留列表页签
+            try:
+                hwnd = ch.NativeWindowHandle
+                if hwnd:
+                    ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+                    time.sleep(0.3)
+            except Exception:
+                pass
+        time.sleep(0.5)
+        self._discard_confirm_if_any()
+
+    def _discard_confirm_if_any(self):
+        """关闭未保存草稿时若弹出确认框，点『否/不保存』放弃保存。"""
+        import pyautogui
+        for label in ("不保存", "否", "放弃"):
+            btn = self.main.ButtonControl(searchDepth=12, Name=label)
+            if btn.Exists(0.4):
+                try:
+                    btn.Click(); time.sleep(0.4); return
+                except Exception:
+                    pass
+        # UIA 取不到确认按钮时，兜底按 Esc 放弃
+        pyautogui.press("escape"); time.sleep(0.3)
+
+
+    def _ensure_stock_warehouse(self):
+        """校验仓库为玻璃厂；不符则点参照打开按钮（选仓参照弹窗待实测补全）。"""
+        sq = (self.full_cfg or {}).get("anchors", {}).get("stock_query", {})
+        keyword = sq.get("warehouse_keyword", "玻璃厂")
+        child = self._find_child("库存查询")
+        if child is None:
+            return
+        edit = None
+        def find_edit(ctrl, depth=0):
+            nonlocal edit
+            if depth > 10 or edit:
+                return
+            try:
+                if ctrl.ControlTypeName == "EditControl" and "华茂" in (ctrl.Name or ""):
+                    edit = ctrl; return
+                for ch in ctrl.GetChildren():
+                    find_edit(ch, depth + 1)
+            except Exception:
+                pass
+        find_edit(child)
+        if edit is not None and keyword not in (edit.Name or ""):
+            ox, oy = sq.get("warehouse_open_btn") or [283, 270]
+            import pyautogui
+            pyautogui.click(ox, oy); time.sleep(0.8)
+            print("  仓库非玻璃厂，已打开参照（选仓动作待实测）")
+
+    def _read_stock_page(self):
+        """读当前可视行，返回 [(行号, 批号, 件数, 重量), ...]。"""
+        child = self._find_child("库存查询")
+        scope = child or self.main
+        cells = {}
+
+        def collect(ctrl, depth=0):
+            if depth > 12:
+                return
+            try:
+                if ctrl.ControlTypeName == "DataItemControl":
+                    nm = ctrl.Name or ""
+                    if " row " in nm:
+                        col, idx = nm.rsplit(" row ", 1)
+                        try:
+                            idx = int(idx)
+                        except Exception:
+                            return
+                        val = None
+                        try:
+                            val = ctrl.GetValuePattern().Value
+                        except Exception:
+                            val = None
+                        cells.setdefault(idx, {})[col] = val
+                for ch in ctrl.GetChildren():
+                    collect(ch, depth + 1)
+            except Exception:
+                pass
+        collect(scope)
+
+        rows = []
+        for idx, r in cells.items():
+            batch = r.get("批号")
+            if not batch:
+                continue
+            rows.append((idx, str(batch).strip(), self._to_float(r.get("件数")),
+                         self._to_float(r.get("重量"))))
+        return rows
+
+    def _stock_next_row(self) -> None:
+        """坐标点击『向下一行』逐行下移。
+
+        DevExpress 按钮在 grid 刷新后 UIA 引用会失效（Invoke/Click 变空操作），
+        因此这里直接用固定坐标鼠标点击，不依赖 UIA 按钮对象。"""
+        self.main.SetActive()
+        time.sleep(0.1)
+        sq = (self.full_cfg or {}).get("anchors", {}).get("stock_query", {})
+        nx, ny = sq.get("next_row_btn") or [1133, 585]
+        import pyautogui
+        pyautogui.click(nx, ny)
+        time.sleep(0.3)
+
+    def read_stock(self) -> dict:
+        """读取前固定步骤（用户定）：
+        1. 先关闭已打开的旧『原料库存查询』页签，重新点进列表以刷新最新库存；
+        2. 仓库=华茂原料仓库-玻璃厂；3. 点【搜索】；4. 逐行读 批号/件数/重量。
+        注意：列表为分页+虚拟滚动，UIA 仅枚举当前可视行；全量遍历的滚动/翻页
+        逻辑待在真实页面实测补全（当前只读当前可视屏）。
+        返回 {批号: {"pieces": float, "weight": float}}。
+        """
+        # 1) 关闭旧页签 → 重进刷新
+        self._close_mdi_child("库存查询")
+        self.navigate_to("原料库存查询")
+        time.sleep(1.0)
+
+        # 2) 校验/选择仓库玻璃厂
+        self._ensure_stock_warehouse()
+        time.sleep(0.4)
+
+        # 3) 点【搜索】刷新查询结果
+        child = self._find_child("库存查询")
+        if child is not None:
+            search = child.ButtonControl(searchDepth=10, Name="搜索")
+            if search.Exists(1):
+                search.Click(); time.sleep(1.0)
+
+        # 4) 逐行滚动遍历：按物理行号去重（重叠行不重复加），再按批号聚合累加；
+        #    行号最大值连续不增长即到底
+        stock = {}
+        seen_rows = set()
+        prev_max = -1
+        stall = 0
+        max_stall = 3
+        steps = 0
+        max_steps = 2000
+        while True:
+            rows = self._read_stock_page()
+            time.sleep(0.15)  # 等异步渲染补全刚进入可视区的行，再读一遍合并
+            rows2 = self._read_stock_page()
+            seen_idx = {i for i, _, _, _ in rows}
+            for r in rows2:
+                if r[0] not in seen_idx:
+                    rows.append(r); seen_idx.add(r[0])
+
+            idxs = [i for i, _, _, _ in rows]
+            cur_max = max(idxs) if idxs else -1
+            new = 0
+            for idx, batch, pcs, wt in rows:
+                if not batch:
+                    continue
+                batch = batch.upper().strip()
+                if idx in seen_rows:  # 同一物理行滚动重叠，不重复计
+                    continue
+                seen_rows.add(idx)
+                if batch not in stock:
+                    stock[batch] = {"pieces": 0.0, "weight": 0.0}
+                    new += 1
+                stock[batch]["pieces"] += pcs
+                stock[batch]["weight"] += wt
+
+            if cur_max == prev_max:
+                stall += 1
+            else:
+                stall = 0
+            prev_max = cur_max
+            steps += 1
+            if steps % 20 == 1:
+                print(f"  遍历第{steps}步，行号max={cur_max}，累计批号 {len(stock)}，本屏新增 {new}，停滞 {stall}")
+            if stall >= max_stall:
+                print(f"  行号连续 {max_stall} 屏未增长，判定到底（共 {steps} 步，最大行号 {cur_max}）")
+                break
+            if steps > max_steps:
+                print("  达到最大步数上限，停止遍历")
+                break
+            self._stock_next_row()
+        return stock
+
+    # ---- 单据明细回读（录后自审用）----
+    # 剪贴板整行列序：货位 类别 存货名称 规格 批号 等级 品牌 单件重 件数 重量 备注 生产日期
+    _DOC_COLS = ["warehouse", "category", "name", "spec", "batch", "grade",
+                 "brand", "unit", "pieces", "weight", "remark", "prod_date"]
+
+    def _doc_visible_rows(self) -> dict:
+        """枚举单据窗可视明细行，返回 {row_no: {列名: rect}}。"""
+        rows = {}
+        pat = re.compile(r"^(.+?)\s*row\s*(\d+)\s*$")
+
+        def walk(c, d=0):
+            if d > 14:
+                return
+            try:
+                if c.ControlTypeName == "DataItemControl":
+                    m = pat.match((c.Name or "").strip())
+                    if m:
+                        col, rn = m.group(1).strip(), int(m.group(2))
+                        rows.setdefault(rn, {})[col] = c.BoundingRectangle
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(self._doc_win())
+        return rows
+
+    def _copy_doc_row(self, rect) -> dict:
+        """点选中行 → Ctrl+C → 解析剪贴板整行。返回字段 dict，取不到返回 None。"""
+        import pyautogui, pyperclip
+        pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+        time.sleep(0.25)
+        self._set_clipboard("")
+        pyautogui.hotkey("ctrl", "c"); time.sleep(0.35)
+        parts = (self._get_clipboard() or "").replace("\r", "").split("\n")
+        if len(parts) < 2:
+            return None
+        data = parts[1].split("\t")
+        if len(data) < 10:
+            return None
+        rec = {}
+        for i, key in enumerate(self._DOC_COLS):
+            rec[key] = data[i].strip() if i < len(data) else ""
+        rec["pieces"] = self._to_float(rec.get("pieces")) or 0.0
+        rec["weight"] = self._to_float(rec.get("weight")) or 0.0
+        rec["batch"] = (rec.get("batch") or "").upper().strip()
+        rec["grade"] = (rec.get("grade") or "").upper().strip()
+        return rec
+
+    def read_doc_details(self) -> list:
+        """回读单据全部明细（虚拟滚动遍历），返回 [{row, batch, grade, brand, pieces, weight, ...}]。"""
+        if not self.doc_hwnd:
+            self.doc_hwnd = self._find_child_hwnd("领用出库")
+            if not self.doc_hwnd:
+                raise RuntimeError("未找到领用出库单据窗")
+        details = {}
+        prev_max = -1
+        stall = 0
+        max_stall = 4
+        steps = 0
+        import pyautogui
+        # 先回明细顶部，避免起点在中间屏导致头部行读不到
+        visible0 = self._doc_visible_rows()
+        if visible0:
+            first = min(visible0)
+            br = visible0[first].get("批号")
+            if br is not None:
+                pyautogui.click((br.left + br.right) // 2, (br.top + br.bottom) // 2)
+                time.sleep(0.2)
+        pyautogui.hotkey("ctrl", "home"); time.sleep(0.5)
+        while True:
+            visible = self._doc_visible_rows()
+            new = 0
+            for rn, cols in visible.items():
+                if rn in details:
+                    continue
+                batch_rect = cols.get("批号")
+                if batch_rect is None:
+                    continue
+                rec = self._copy_doc_row(batch_rect)
+                if rec and rec["batch"]:
+                    rec["row"] = rn
+                    rec["qty_rect"] = cols.get("件数")
+                    rec["wt_rect"] = cols.get("重量")
+                    details[rn] = rec
+                    new += 1
+            idxs = list(visible)
+            cur_max = max(idxs) if idxs else -1
+            if cur_max == prev_max:
+                stall += 1
+            else:
+                stall = 0
+            prev_max = cur_max
+            steps += 1
+            if stall >= max_stall or steps > 200:
+                break
+            # 点末行确保焦点在明细 grid，再下翻一屏
+            if visible:
+                last = max(visible)
+                br = visible[last].get("批号")
+                if br is not None:
+                    pyautogui.click((br.left + br.right) // 2, (br.top + br.bottom) // 2)
+                    time.sleep(0.2)
+            pyautogui.press("pagedown"); time.sleep(0.5)
+            pyautogui.press("down"); time.sleep(0.2)
+        return [details[k] for k in sorted(details)]
+
+    def audit_outbound(self, items: list) -> dict:
+        """回读单据明细并与清单逐条核对。
+
+        返回 {
+          "doc": [单据回读行],
+          "ok": [配对一致],
+          "mismatch": [单据有、批号同但件数/重量不符],
+          "missing": [清单有、单据缺],
+          "extra": [单据有、清单无],
+        }
+        同批号多条按出现顺序配对。
+        """
+        doc = self.read_doc_details()
+
+        def norm(v):
+            return str(v or "").upper().strip()
+
+        # 清单按批号分组队列
+        want = {}
+        for it in items:
+            want.setdefault(norm(it.get("batch_no")), []).append(it)
+        want_used = {k: 0 for k in want}
+
+        ok, mismatch, missing, extra = [], [], [], []
+        doc_batches = set()
+        for rec in doc:
+            b = rec["batch"]
+            doc_batches.add(b)
+            queue = want.get(b)
+            if not queue:
+                extra.append({"row": rec["row"], "batch": b, "pieces": rec["pieces"],
+                               "weight": rec["weight"], "reason": "清单无此批号"})
+                continue
+            idx = want_used[b]
+            if idx >= len(queue):
+                extra.append({"row": rec["row"], "batch": b, "pieces": rec["pieces"],
+                              "weight": rec["weight"], "reason": "同批号单据多于清单"})
+                continue
+            it = queue[idx]
+            want_used[b] += 1
+            want_pcs = self._to_float(it.get("pieces")) or 0.0
+            if abs((rec["pieces"] or 0.0) - want_pcs) > 1e-6:
+                mismatch.append({"row": rec["row"], "batch": b, "grade": rec["grade"],
+                                 "doc_pieces": rec["pieces"], "want_pieces": want_pcs,
+                                 "doc_weight": rec["weight"], "want_weight": it.get("weight"),
+                                 "reason": "件数不符"})
+            else:
+                ok.append({"row": rec["row"], "batch": b, "pieces": rec["pieces"]})
+
+        for b, queue in want.items():
+            for i, it in enumerate(queue):
+                if want_used[b] <= i:
+                    missing.append({"batch": b, "grade": norm(it.get("grade")),
+                                    "pieces": it.get("pieces"), "reason": "单据缺此批号"})
+
+        return {"doc": doc, "ok": ok, "mismatch": mismatch,
+                "missing": missing, "extra": extra}
+
+    def _fill_qty(self, qx, qy, qty_str):
+        """在件数格内单击聚焦→全选→粘贴→回车。单击即可进入编辑态。"""
+        import pyautogui
+        pyautogui.click(qx, qy); time.sleep(0.35)
+        pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
+        self._set_clipboard(qty_str)
+        pyautogui.hotkey("ctrl", "v"); time.sleep(0.2)
+        pyautogui.press("enter"); time.sleep(0.5)
+
+    def _read_qty_for_batch(self, batch_no, col: str = "件数") -> "float | None":
+        """回读可视明细里该批号（同批号取行号最大者）的件数/重量；读不到返回 None。"""
+        kw = re.sub(r"\s+", "", str(batch_no or "")).upper()
+        if not kw:
+            return None
+        best_rn, best_qty = None, None
+        for rn, cols in self._detail_cells().items():
+            bv = cols.get("批号")
+            if bv is None:
+                continue
+            if kw in re.sub(r"\s+", "", str(bv["value"] or "")).upper():
+                qc = cols.get(col)
+                qv = self._to_float(qc["value"]) if qc else None
+                if best_rn is None or rn > best_rn:
+                    best_rn, best_qty = rn, qv
+        return best_qty
+
+    def _set_cell_qty(self, rect, qty) -> bool:
+        """在指定件数格矩形内改填件数。"""
+        import pyautogui, pyperclip
+        if rect is None:
+            return False
+        try:
+            qty_str = str(int(qty)) if float(qty).is_integer() else str(qty)
+        except Exception:
+            qty_str = str(qty)
+        pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+        time.sleep(0.3)
+        pyautogui.hotkey("ctrl", "a"); time.sleep(0.08)
+        self._set_clipboard(qty_str)
+        pyautogui.hotkey("ctrl", "v"); time.sleep(0.15)
+        pyautogui.press("enter"); time.sleep(0.4)
+        return True
+
+    def apply_mismatch_fix(self, mismatches: list) -> int:
+        """对件数不符行，按批号回读定位同行件数格并改成清单值。返回成功修正条数。
+        批号缺失/多余（行错位）不在此自动修正，需人工删行重录。"""
+        if not mismatches:
+            return 0
+        details = self.read_doc_details()
+        fixed = 0
+        remaining = list(mismatches)
+        for rec in details:
+            for i, m in enumerate(remaining):
+                if m["batch"] == rec["batch"] and \
+                        abs((rec["pieces"] or 0.0) - (m["doc_pieces"] or 0.0)) < 1e-6:
+                    if self._set_cell_qty(rec.get("qty_rect"), m["want_pieces"]):
+                        fixed += 1
+                        print(f"  已修正 {m['batch']}: 件数 {m['doc_pieces']} → {m['want_pieces']}")
+                        remaining.pop(i)
+                    break
+        if remaining:
+            print(f"  [警告] {len(remaining)} 条未能自动定位修正，请人工核对")
+        return fixed
+
+
+    # ---- 流程：打开一张直接出库单 ----
+    def open_new_outbound(self):
+        list_name = self.cfg["list_window_name"]
+        # 先关闭 POC 里所有残留的列表/旧单据/弹窗，避免占用新增入口
+        self._close_all_mdi_children()
+        # 主窗强制最大化并置前：自绘菜单/工具栏只在前台无遮挡时坐标点击才命中
+        self._force_front(self.main.NativeWindowHandle, maximize=True)
+        self.navigate_to(list_name)
+        child = self._find_mdi_child(list_name)
+        if child is None:
+            raise RuntimeError(f"未打开『{list_name}』页面")
+        self._force_front(child.NativeWindowHandle, maximize=False)
+        time.sleep(0.3)
+
+        # 列表新增 → 圆形菜单直接出库，失败重试两轮。
+        # 注意：菜单是自绘 overlay，弹出后不要再切换/前置窗口，否则会被判外部点击关闭。
+        import pyautogui
+        self.doc_hwnd = None
+        for attempt in range(2):
+            self._force_front(child.NativeWindowHandle, maximize=False)
+            time.sleep(0.2)
+            self._click_btn_in(child, "新增")
+            time.sleep(1.2)
+            # 菜单弹出后保持当前前台，不再 force_front
+            x, y = self.anc["menu_direct"]
+            pyautogui.moveTo(x, y, duration=0.2); time.sleep(0.3)
+            pyautogui.mouseDown(); time.sleep(0.1); pyautogui.mouseUp()
+            time.sleep(1.8)
+            self.doc_hwnd = self._find_child_hwnd("领用出库")
+            if self.doc_hwnd:
+                break
+            print("  [警告] 单据窗未弹出，重试开窗")
+        if not self.doc_hwnd:
+            raise RuntimeError("未弹出『领用出库』单据窗")
+        self._force_front(self.doc_hwnd, maximize=False)
+        time.sleep(0.3)
+        # 填写基础信息：领用部门 / 操作人 / 领用人
+        self.fill_base_info()
+        self._shot("doc_open")
+
+    def _doc_win(self):
+        return self.ua.ControlFromHandle(self.doc_hwnd)
+
+    def _last_cell_rect(self, win, col_name: str):
+        """在单据明细里找指定列、行号最大的单元格矩形（虚拟滚动下取可视末行）。
+        DevExpress 明细单元格为 DataItemControl，Name 形如『件数 row 6』。
+        取不到返回 None，调用方回退到固定坐标。"""
+        best = None  # (row, rect)
+        pat = re.compile(r"^(.+?)\s*row\s*(\d+)\s*$")
+
+        def walk(c, d=0):
+            nonlocal best
+            if d > 14:
+                return
+            try:
+                if c.ControlTypeName == "DataItemControl":
+                    m = pat.match((c.Name or "").strip())
+                    if m and m.group(1).strip() == col_name:
+                        rn = int(m.group(2))
+                        if best is None or rn > best[0]:
+                            best = (rn, c.BoundingRectangle)
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        walk(win)
+        if best and (best[1].bottom - best[1].top) > 0:
+            return best[1]
+        return None
+
+    def _detail_cells(self) -> dict:
+        """枚举单据可视明细行，返回 {row: {col: {"value", "rect"}}}。"""
+        cells = {}
+        pat = re.compile(r"^(.+?)\s*row\s*(\d+)\s*$")
+
+        def walk(c, d=0):
+            if d > 14:
+                return
+            try:
+                if c.ControlTypeName == "DataItemControl":
+                    m = pat.match((c.Name or "").strip())
+                    if m:
+                        col, rn = m.group(1).strip(), int(m.group(2))
+                        # 出库单明细列名是【批号】，入库单是【批次】，统一成「批号」便于回读
+                        if col == "批次":
+                            col = "批号"
+                        val = None
+                        try:
+                            val = c.GetValuePattern().Value
+                        except Exception:
+                            val = None
+                        cells.setdefault(rn, {})[col] = {"value": val, "rect": c.BoundingRectangle, "control": c}
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(self._doc_win())
+        return cells
+
+    def _read_in_weight(self, batch_no: str):
+        """按明细批号回读重量（采购/调拨/补平共用）。"""
+        kw = re.sub(r"\s+", "", str(batch_no or "")).upper()
+        if not kw:
+            return None
+        for rn, cols in self._detail_cells().items():
+            bv = cols.get("批号") or cols.get("批次")
+            if bv is None:
+                continue
+            if kw in re.sub(r"\s+", "", str(bv["value"] or "")).upper():
+                wv = cols.get("重量")
+                if wv is not None:
+                    return self._to_float(wv["value"])
+        return None
+
+    def _find_batch_row_rect(self, batch_no: str):
+        """按批号定位刚带回的新行，返回该行批号格矩形（取其 Y 作为行定位）；
+        同批号取行号最大者。找不到返回 None。件数列 X 由调用方用固定列坐标对齐，
+        避免虚拟滚动下 UIA『件数』格行号与批号行错位导致件数填到邻行。"""
+        kw = re.sub(r"\s+", "", str(batch_no or "")).upper()
+        if not kw:
+            return None
+        best = None
+        for rn, cols in self._detail_cells().items():
+            bv = cols.get("批号")
+            if bv is None:
+                continue
+            if kw in re.sub(r"\s+", "", str(bv["value"] or "")).upper():
+                br = bv["rect"]
+                if br.bottom - br.top > 0:
+                    if best is None or rn > best[0]:
+                        best = (rn, br)
+        return best[1] if best else None
+
+    # ---- 录入一条 ----
+    def _qty_rect_for_batch(self, batch: str):
+        """按批号在单据明细里找同一行的『件数』格矩形（不同单据窗宽度不同，固定 X 会落到窗外）。"""
+        try:
+            cells = self._detail_cells()
+        except Exception:
+            return None
+        want = re.sub(r"\s+", "", str(batch or "")).upper()
+        for _rn, cols in cells.items():
+            q = cols.get("件数", {}).get("rect")
+            if q is None:
+                continue
+            b = re.sub(r"\s+", "", str(cols.get("批号", {}).get("value") or "")).upper()
+            if want and b != want:
+                continue
+            if getattr(q, "bottom", 0) - getattr(q, "top", 0) <= 0:
+                continue
+            return q
+        return None
+
+    def _pick_stock_row(self, dlg, item: dict):
+        """在存货查询窗的可见行里定位目标行，返回该行『数量』格矩形。
+
+        判定顺序（绝不按首行盲选）：
+        1) 批号相同 + 等级相同 → 命中即用；
+        2) 批号相同但等级对不上 → 用「数量接近清单重量」筛，差太多（>50%）直接判不中；
+        3) 都不中返回 None，交给上层告警 / 人工处理。
+        """
+        def _norm(v):
+            return re.sub(r"\s+", "", str(v or "")).upper()
+
+        def _numbers(row):
+            out = []
+            for col, cell in row.items():
+                c = (col or "").strip()
+                if any(k in c for k in ("可用重量", "可用数量", "数量", "重量", "单箱重")):
+                    v = self._to_float(cell.get("value"))
+                    if v > 0:
+                        out.append(v)
+            return out
+
+        want_batch = _norm(item.get("batch_no"))
+        want_grade = _norm(item.get("grade"))
+        want_weight = self._to_float(item.get("weight"))
+        try:
+            rows = self._popup_rows(dlg)
+        except Exception:
+            return None
+        if not rows:
+            return None
+
+        cands = []
+        for row in rows:      # _popup_rows 返回按行序的 list[dict]
+            batch = grade = qty_rect = None
+            for col, cell in row.items():
+                c = (col or "").strip()
+                if "批次" in c or "批号" in c:
+                    batch = cell.get("value")
+                elif "等级" in c:
+                    grade = cell.get("value")
+                if c == "数量":
+                    qty_rect = cell.get("rect")
+            if qty_rect is None:
+                continue
+            if want_batch and _norm(batch) != want_batch:
+                continue
+            cands.append({"grade": _norm(grade), "rect": qty_rect,
+                          "nums": _numbers(row), "raw_grade": grade})
+        if not cands:
+            return None
+
+        # 1) 批号相同 → 等级必须相同（清单等级与 POC 等级同等比较），对不上就不选
+        if want_grade:
+            same = [c for c in cands if c["grade"] == want_grade]
+            if not same:
+                self.warnings.append(
+                    f"批号 {item.get('batch_no')} 在 POC 里没有等级为「{item.get('grade')}」的行"
+                    f"（POC 现有：{'、'.join(c['raw_grade'] or '空' for c in cands)}），本条未自动录入，请手工补")
+                return None
+            cands = same
+        if len(cands) == 1:
+            return cands[0]["rect"]
+
+        # 2) 同批同等级仍有多行（少见）：用数量接近度挑，差太多说明不是这一行
+        if want_weight > 0:
+            scored = []
+            for c in cands:
+                if not c["nums"]:
+                    continue
+                best = min(abs(v - want_weight) / want_weight for v in c["nums"])
+                scored.append((best, c))
+            if scored:
+                scored.sort(key=lambda x: x[0])
+                ratio, best_c = scored[0]
+                if ratio > 0.6:
+                    self.warnings.append(
+                        f"批号 {item.get('batch_no')}（等级 {item.get('grade')}）POC 里多行都对不上数量"
+                        f"（最近一行差 {ratio*100:.0f}%），本条未自动录入，请手工补")
+                    return None
+                if ratio > 0.15:
+                    self.warnings.append(
+                        f"批号 {item.get('batch_no')}（等级 {item.get('grade')}）选中的行数量与清单"
+                        f"相差约 {ratio*100:.0f}%，已按最接近的选，请复核")
+                return best_c["rect"]
+
+        self.warnings.append(
+            f"批号 {item.get('batch_no')}（等级 {item.get('grade')}）在 POC 里有多行且无法用数量区分，"
+            f"本条未自动录入，请手工补")
+        return None
+
+    def _auto_create_item(self, item: dict, dlg):
+        """批号在 POC 里搜不到时：关掉查询弹窗 → 自动新建存货档案 → 重开查询弹窗。
+        出库流程（基类）没有建档能力时，只记人工提示并跳过，不抛异常中断整单。"""
+        import pyautogui
+        batch = str(item.get("batch_no") or "")
+        creator = getattr(self, "add_item_detail", None)
+        if creator is None:
+            self.warnings.append(
+                f"批号 {batch} 在 POC 存货查询窗里找不到，当前流程不支持自动建档，本条请手工录入")
+            print(f"  [跳过] 批号 {batch} 查不到，且无自动建档能力，留人工")
+            return None
+        try:
+            dlg.GetWindowPattern().Close()
+        except Exception:
+            pyautogui.press("esc")
+        time.sleep(0.6)
+        res = creator(item)
+        print(f"  [自动建档案] {batch}: {res.get('msg')}")
+        if not res.get("ok"):
+            self.warnings.append(
+                f"批号 {batch} 在 POC 里没有存货档案，自动新建失败（{res.get('msg')}），本条请手工录入")
+            return None
+        for attempt in range(3):
+            self._force_front(self.doc_hwnd, maximize=False)
+            self._click_btn_in(self._doc_win(), "新增")
+            time.sleep(1.6)
+            h = find_window_by_title("查询")
+            if h:
+                return h
+            self._force_front(self.doc_hwnd, maximize=False)
+            time.sleep(0.4)
+        self.warnings.append(
+            f"批号 {batch} 已新建存货档案，但存货明细弹窗没重新打开，请手工录入本条")
+        return None
+
+    def _find_search_box(self, dlg):
+        """在『查询』窗里定位底部「输入搜索文本」框和它右侧的『搜索』按钮。"""
+        edits = []
+
+        def walk(x):
+            try:
+                if x.ControlTypeName == "EditControl":
+                    r = x.BoundingRectangle
+                    if r.right - r.left >= 200:
+                        edits.append(r)
+                for c in x.GetChildren():
+                    walk(c)
+            except Exception:
+                pass
+
+        walk(dlg)
+        if not edits:
+            return None, None
+        edits.sort(key=lambda r: (-r.top, -r.right))
+        box = edits[0]
+        midy = (box.top + box.bottom) // 2
+        btns = []
+
+        def walkb(x):
+            try:
+                if x.ControlTypeName == "ButtonControl":
+                    r = x.BoundingRectangle
+                    if r.right > r.left and abs((r.top + r.bottom) // 2 - midy) < 24 \
+                            and r.left > box.right - 10:
+                        btns.append(r)
+                for c in x.GetChildren():
+                    walkb(c)
+            except Exception:
+                pass
+
+        walkb(dlg)
+        btns.sort(key=lambda r: r.left)
+        return box, (btns[0] if btns else None)
+
+    def _search_by_batch(self, dlg, batch: str):
+        """把批号粘进搜索框点『搜索』，返回筛选后的行；找不到搜索框返回 None。"""
+        import pyautogui, pyperclip
+        box, btn = self._find_search_box(dlg)
+        if box is None:
+            return None
+        pyautogui.click((box.left + box.right) // 2, (box.top + box.bottom) // 2)
+        time.sleep(0.2)
+        pyautogui.hotkey("ctrl", "a")
+        pyperclip.copy(str(batch or ""))
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.3)
+        if btn is not None:
+            pyautogui.click((btn.left + btn.right) // 2, (btn.top + btn.bottom) // 2)
+        else:
+            pyautogui.press("enter")
+        time.sleep(1.8)
+        return self._popup_rows(dlg) or []
+
+    def _locate_stock_row(self, dlg, item: dict, pages: int = 6):
+        """在存货查询窗里按「批次+等级」找行：先扫当前可见页，找不到就翻页继续扫。"""
+        import pyautogui
+        rect = self._pick_stock_row(dlg, item)
+        if rect is not None:
+            return rect
+        # 列表长了会虚拟滚动：聚焦网格后用 PageDown 翻页，再扫一次
+        try:
+            rows = self._popup_rows(dlg)
+            if not rows:
+                return None
+            any_rect = None
+            for cell in rows[0].values():
+                if cell.get("rect") is not None:
+                    any_rect = cell["rect"]
+                    break
+            if any_rect is None:
+                return None
+            pyautogui.click((any_rect[0] + any_rect[2]) // 2,
+                            (any_rect[1] + any_rect[3]) // 2)
+            time.sleep(0.3)
+        except Exception:
+            return None
+        seen = set()
+        for _ in range(pages):
+            pyautogui.press("pagedown"); time.sleep(0.7)
+            try:
+                rows = self._popup_rows(dlg)
+            except Exception:
+                break
+            sig = str(rows[0].get("批次", {}).get("value")) if rows and "批次" in rows[0] else str(len(rows))
+            if sig in seen:
+                break
+            seen.add(sig)
+            rect = self._pick_stock_row(dlg, item)
+            if rect is not None:
+                return rect
+        return None
+
+    def enter_one(self, item: dict, line_no: int):
+        import pyautogui, pyperclip
+        rt = self.cfg
+
+        # 主窗若被还原成窗口化，坐标锚点会偏移；先最大化再录入
+        self._ensure_main_maximized()
+        # 每次录入前把单据窗强制置前，避免被豆包/WPS 等遮挡窗压住后点击落空
+        self._force_front(self.doc_hwnd, maximize=False)
+
+        # 1) 单据窗点出库区【新增】，弹出存货明细窗；开窗失败则置前后重试一次
+        dlg_hwnd = None
+        for attempt in range(2):
+            self._click_btn_in(self._doc_win(), "新增")
+            time.sleep(1.5)
+            dlg_hwnd = find_window_by_title("查询")
+            if dlg_hwnd:
+                break
+            self._force_front(self.doc_hwnd, maximize=False)
+            time.sleep(0.5)
+        if not dlg_hwnd:
+            raise RuntimeError(f"第{line_no}条：未弹出存货明细窗")
+        dlg = self.ua.ControlFromHandle(dlg_hwnd)
+        self._force_front(dlg_hwnd, maximize=False)
+        dlg.SetActive(); time.sleep(0.3)
+
+        # 2) 先用列表顶部的「输入搜索文本 + 搜索」按批号精确筛（实测有效、且能筛出
+        #    可见区外/0 库存的批次）；搜不到再勾『显示0库存』重搜一次。
+        want = re.sub(r"\s+", "", str(item.get("batch_no") or "")).upper()
+        check_x = self.anc["dlg_row_check"][0]
+        row_rect = None
+        hit = []
+        for attempt in range(2):
+            rows = self._search_by_batch(dlg, item["batch_no"])
+            if rows is None:            # 没找到搜索框，退回逐行扫描
+                break
+            hit = [r for r in rows if re.sub(r"\s+", "", str(
+                r.get("批次", {}).get("value") or "")).upper() == want]
+            print(f"  [查询] 批号 {item['batch_no']} → {len(rows)} 行，命中 {len(hit)}")
+            if hit:
+                break
+            if attempt == 0 and not getattr(self, "_zero_stock_on", False):
+                try:
+                    zx, zy = self.anc.get("ob_dlg_zero_stock", (496, 354))
+                    pyautogui.click(zx, zy); time.sleep(0.6)
+                    self._zero_stock_on = True
+                except Exception:
+                    pass
+        if hit:
+            # 多条同批号时优先等级一致的
+            same = [r for r in hit if re.sub(r"\s+", "", str(
+                r.get("等级", {}).get("value") or "")).upper()
+                == re.sub(r"\s+", "", str(item.get("grade") or "")).upper()]
+            row = (same or hit)[0]
+            rect = row.get("数量", {}).get("rect")
+            row_rect = tuple(rect) if rect is not None else None
+        if row_rect is None:
+            row_rect = self._locate_stock_row(dlg, item)   # 兜底：老办法逐行扫
+        if row_rect is None:
+            self.warnings.append(
+                f"批号 {item['batch_no']}（等级 {item.get('grade')}）在 POC 玻璃厂库存里没找到，"
+                f"或可用数量为 0，本条跳过留人工")
+            print(f"  [跳过] {item['batch_no']} 库存里没有可用行")
+            try:
+                dlg.GetWindowPattern().Close()
+            except Exception:
+                pyautogui.press("esc")
+            time.sleep(0.4)
+            return
+        qx = (row_rect[0] + row_rect[2]) // 2
+        qy = (row_rect[1] + row_rect[3]) // 2
+        pyautogui.click(check_x, qy); time.sleep(0.5)
+
+        # 4) 双击目标行数量格，带回单据（弹窗关闭）
+        pyautogui.doubleClick(qx, qy); time.sleep(0.6)
+
+        # 轮询等新行批号出现在 UIA 树，避免行尚未追加就定位到旧末行
+        batch_rect = None
+        for _ in range(10):
+            batch_rect = self._find_batch_row_rect(item["batch_no"])
+            if batch_rect is not None:
+                break
+            time.sleep(0.2)
+
+        # 5) 明细最新行件数格录入件数（重量自动带出）
+        self._force_front(self.doc_hwnd, maximize=False)
+        # 先聚焦明细区并滚到末尾，避免行滚出可视区后固定坐标点到别的行
+        pyautogui.click(self.anc["doc_qty_col_x"], self.anc["doc_row1_y"]); time.sleep(0.2)
+        pyautogui.hotkey("ctrl", "end"); time.sleep(0.5)
+        # 定位顺序：按批号行的 Y + 件数列固定 X → UIA 末行件数格 → 固定行高坐标。
+        # 行定位只信批号格的 Y（批号文本在该格，行归属可靠）；件数列 X 用固定列坐标，
+        # 不取 UIA『件数』格矩形——虚拟滚动下其行号可能与批号行错位，导致件数填到邻行。
+        if batch_rect is None:
+            batch_rect = self._find_batch_row_rect(item["batch_no"])
+        # 优先用 UIA 里「同一行批号 → 件数」的格子；不同单据窗宽度不同，固定 X 可能落在窗外
+        q_rect = self._qty_rect_for_batch(item["batch_no"])
+        if q_rect is not None:
+            qx = (q_rect.left + q_rect.right) // 2
+            qy = (q_rect.top + q_rect.bottom) // 2
+        elif batch_rect is not None:
+            qx = self.anc["doc_qty_col_x"]
+            qy = (batch_rect.top + batch_rect.bottom) // 2
+        else:
+            rect = self._last_cell_rect(self._doc_win(), "件数")
+            if rect is not None:
+                qx = (rect.left + rect.right) // 2
+                qy = (rect.top + rect.bottom) // 2
+            else:
+                qx = self.anc["doc_qty_col_x"]
+                qy = self.anc["doc_row1_y"] + self.anc["doc_row_h"] * (line_no - 1)
+        # 件数格：单击聚焦即可进入编辑态（DevExpress 双击反而可能不建立编辑态，
+        # 导致清单件数没写入、保留参照带回的默认数量）。
+        qty_str = str(int(item["pieces"])) if float(item["pieces"]).is_integer() else str(item["pieces"])
+        want_pcs = self._to_float(item["pieces"])
+        self._fill_qty(qx, qy, qty_str)
+        # 录后回读校验：偶发编辑态未建立会保留参照默认数量，不符则按批号重新定位并重填一次
+        for attempt in range(2):
+            got = self._read_qty_for_batch(item["batch_no"])
+            if got is not None and abs(got - want_pcs) <= 1e-6:
+                break
+            print(f"  件数回读不符（单据 {got} ≠ 清单 {want_pcs}），重试第 {attempt + 1} 次 "
+                  f"{item['batch_no']}")
+            br = self._find_batch_row_rect(item["batch_no"])
+            q2 = self._qty_rect_for_batch(item["batch_no"])
+            if q2 is not None:
+                qx = (q2.left + q2.right) // 2
+                qy = (q2.top + q2.bottom) // 2
+            elif br is not None:
+                qx = self.anc["doc_qty_col_x"]
+                qy = (br.top + br.bottom) // 2
+            self._fill_qty(qx, qy, qty_str)
+        self._shot(f"line_{line_no}_{item['batch_no']}")
+
+        print(f"  第{line_no}条 批号={item['batch_no']} 件数={item['pieces']} "
+              f"(清单重量={item['weight']}，以系统自动带出为准)")
+
+    # 工具栏按钮在「操作菜单」内的固定顺序（自绘 DevExpress，按遍历顺序枚举）
+    TOOLBAR_ORDER = ["保存", "删除", "审核", "弃审", "预览", "打印"]
+
+    def _toolbar_buttons(self, doc):
+        """收集单据窗顶部「操作菜单」工具栏内、矩形有效的按钮 [(name, rect)]。
+        注意：明细列头还有一个排序工具栏（增加组/排序/向上/向下），必须按名称或
+        顶部位置（Y<120）区分开，避免枚举到列头按钮。"""
+        btns = []
+        tbs = []
+
+        def collect_tb(x, d=0):
+            try:
+                if x.ControlTypeName == "ToolBarControl":
+                    tbs.append(x)
+                for ch in x.GetChildren():
+                    collect_tb(ch, d + 1)
+            except Exception:
+                pass
+
+        collect_tb(doc)
+        tb = None
+        for x in tbs:
+            if "操作菜单" in (x.Name or ""):
+                tb = x
+                break
+        if tb is None:
+            for x in tbs:
+                r = x.BoundingRectangle
+                if r.top < 120 and r.right > r.left:
+                    tb = x
+                    break
+        scope = tb if tb is not None else doc
+
+        def collect(x, d=0):
+            try:
+                if x.ControlTypeName == "ButtonControl":
+                    r = x.BoundingRectangle
+                    if r.right > r.left and r.bottom > r.top:
+                        btns.append((x.Name or "", r))
+                for ch in x.GetChildren():
+                    collect(ch, d + 1)
+            except Exception:
+                pass
+
+        collect(scope)
+        return btns
+
+    def _click_toolbar_button(self, name: str, anc_key: str):
+        """点单据窗顶部工具栏按钮：先置前单据窗，限定工具栏内按 Name/顺序取真实矩形，
+        避免全局深度搜索误命中明细区同名按钮；最后才用坐标锚点兜底。"""
+        doc = self._doc_win()
+        self._force_front(doc.NativeWindowHandle, maximize=False)
+        time.sleep(0.2)
+        import pyautogui
+        btns = self._toolbar_buttons(doc)
+        target = None
+        for nm, r in btns:
+            if nm.strip() == name:
+                target = r
+                break
+        if target is None and name in self.TOOLBAR_ORDER:
+            i = self.TOOLBAR_ORDER.index(name)
+            if i < len(btns):
+                target = btns[i][1]
+        if target is not None:
+            pyautogui.click((target.left + target.right) // 2,
+                            (target.top + target.bottom) // 2)
+            time.sleep(0.3)
+            return
+        sx, sy = self.doc_anc.get(anc_key)
+        if not sx:
+            sx, sy = (self.anc.get("out_doc", {}) or {}).get(anc_key) \
+                or (self.anc.get("in_doc", {}) or {}).get(anc_key)
+        if not sx:
+            print(f"  [警告] 工具栏按钮「{name}」无坐标兜底，请人工点选")
+            return
+        pyautogui.click(sx, sy)
+
+    def save(self):
+        if not self.cfg["save_document"]:
+            print("[跳过] 未开启 --save，单据保持未保存草稿。")
+            return
+        self._click_toolbar_button("保存", "toolbar_save")
+        time.sleep(1.0)
+        self._shot("saved")
+        print("[已保存] 单据为待审核状态，未审核。")
+
+    def approve(self):
+        if not self.cfg["approve_document"]:
+            return
+        self._click_toolbar_button("审核", "toolbar_approve")
+        time.sleep(0.6)
+        self._shot("approved")
+        print("[警告] 已执行审核（按 --approve）。")
+
+    # ==================== 其他出入库补平 ====================
+    @staticmethod
+    def _norm(s) -> str:
+        return re.sub(r"\s+", "", str(s or "")).upper()
+
+    def _grade_eq(self, g1, g2) -> bool:
+        a, b = self._norm(g1), self._norm(g2)
+        if a == b:
+            return True
+        # “试AA / AA”“过A / A”这类前后缀容错
+        return a.lstrip("试") == b.lstrip("试") or a.rstrip("过") == b.rstrip("过")
+
+    def _topmost_popup(self):
+        """取当前浮起的参照/存货子窗。按句柄排除主窗与单据窗；优先标题『查询』存货窗。"""
+        doc = getattr(self, "adjust_doc", None)
+        if doc is None:
+            try:
+                doc = self._doc_win()
+            except Exception:
+                doc = None
+        doc_h = doc.NativeWindowHandle if doc is not None else 0
+        main_h = self.main.NativeWindowHandle
+        wins = []
+
+        def walk(ctrl, depth=0):
+            if depth > 12:
+                return
+            try:
+                if ctrl.ControlTypeName == "WindowControl":
+                    h = ctrl.NativeWindowHandle
+                    rr = ctrl.BoundingRectangle
+                    if h not in (0, main_h, doc_h) and rr.right > rr.left and rr.bottom > rr.top:
+                        wins.append(ctrl)
+                for ch in ctrl.GetChildren():
+                    walk(ch, depth + 1)
+            except Exception:
+                pass
+        walk(self.main)
+        if not wins:
+            return None
+        inv = [w for w in wins if w.Name == "查询"]
+        if inv:
+            return inv[0]
+        wins.sort(key=lambda w: w.BoundingRectangle.right - w.BoundingRectangle.left)
+        return wins[0]
+
+    def _popup_rows(self, popup) -> list:
+        """读参照/存货弹窗可视行，返回 [{列: {"value":..., "rect":(l,t,r,b)}}] 按行序。"""
+        cells = {}
+
+        def collect(ctrl, depth=0):
+            if depth > 12:
+                return
+            try:
+                if ctrl.ControlTypeName == "DataItemControl":
+                    nm = ctrl.Name or ""
+                    if " row " in nm:
+                        col, idx = nm.rsplit(" row ", 1)
+                        try:
+                            idx = int(idx)
+                        except Exception:
+                            return
+                        val = None
+                        try:
+                            val = ctrl.GetValuePattern().Value
+                        except Exception:
+                            val = None
+                        rr = ctrl.BoundingRectangle
+                        cells.setdefault(idx, {})[col] = {
+                            "value": val,
+                            "rect": (rr.left, rr.top, rr.right, rr.bottom),
+                        }
+                for ch in ctrl.GetChildren():
+                    collect(ch, depth + 1)
+            except Exception:
+                pass
+        collect(popup)
+        return [cells[i] for i in sorted(cells)]
+
+    def _popup_search_edit(self, popup):
+        """定位存货弹窗底部网格的快速搜索框（最宽、y 偏下的 EditControl）。"""
+        eds = []
+
+        def walk(x, d=0):
+            if d > 10:
+                return
+            try:
+                if x.ControlTypeName == "EditControl":
+                    eds.append(x)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(popup)
+        if not eds:
+            return None
+        eds.sort(key=lambda e: -(e.BoundingRectangle.right - e.BoundingRectangle.left))
+        low = [e for e in eds if e.BoundingRectangle.top >= 300]
+        return low[0] if low else eds[0]
+
+    def _popup_btn(self, popup, name: str, fallback=None):
+        """在弹窗内按名称找按钮矩形中心；找不到回退配置坐标（屏幕坐标）。"""
+        import pyautogui
+        found = []
+
+        def walk(x, d=0):
+            if d > 10:
+                return
+            try:
+                if x.ControlTypeName == "ButtonControl":
+                    r = x.BoundingRectangle
+                    if (x.Name or "").strip() == name and r.right > r.left:
+                        found.append(r)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(popup)
+        if found:
+            r = found[0]
+            return ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        return tuple(fallback) if fallback else None
+
+    def _popup_filter_text(self, popup, text, search_btn):
+        """在存货弹窗搜索框写入批号并点搜索。先 UIA 聚焦 Edit 再粘贴，回读校验，失败重试。"""
+        import pyautogui
+        edit = self._popup_search_edit(popup)
+        got = ""
+        for _ in range(2):
+            try:
+                edit.SetFocus(); time.sleep(0.15)
+                pyautogui.hotkey("ctrl", "a"); time.sleep(0.08)
+                self._set_clipboard(text); pyautogui.hotkey("ctrl", "v"); time.sleep(0.15)
+                try:
+                    got = str(edit.GetValuePattern().Value or "").strip()
+                except Exception:
+                    got = str(text)
+                if got:
+                    break
+            except Exception:
+                time.sleep(0.15)
+        btn = self._popup_btn(popup, "搜索", search_btn)
+        if btn:
+            pyautogui.click(*btn)
+        time.sleep(1.0)
+        return got
+
+    def _dblclick_row(self, popup, idx: int, col: str = "编号"):
+        import pyautogui
+        rows = self._popup_rows(popup)
+        if idx >= len(rows):
+            return
+        cell = rows[idx].get(col) or next(iter(rows[idx].values()))
+        l, t, r, b = cell["rect"]
+        pyautogui.doubleClick((l + r) // 2, (t + b) // 2)
+        time.sleep(0.25)
+
+    def _check_row(self, popup, idx: int):
+        import pyautogui
+        rows = self._popup_rows(popup)
+        if idx >= len(rows):
+            return
+        cell = rows[idx].get("选择") or rows[idx].get("复选")
+        if not cell:
+            return
+        val = str(cell.get("value") or "")
+        checked = ("校验" in val) and (not val.startswith("非"))
+        if checked:
+            return  # 已勾选，不重复点击（再点会取消）
+        l, t, r, b = cell["rect"]
+        pyautogui.click((l + r) // 2, (t + b) // 2)
+        time.sleep(0.2)
+
+    def open_adjust_doc(self, kind: str):
+        """打开一张其他入库(补入)/其他出库(调减)单，选好操作人与类型。kind: inbound/outbound。"""
+        import pyautogui
+        is_in = kind == "inbound"
+        anch_key = "other_in_doc" if is_in else "other_out_doc"
+        anch = self.full_cfg["anchors"][anch_key]
+        list_name = "原料其它入库列表" if is_in else "原料其它出库列表"
+
+        self._close_doc_windows()
+        self.navigate_to(list_name)
+        child = self._find_mdi_child(list_name)
+        if child is None:
+            raise RuntimeError(f"未打开『{list_name}』页面")
+        # 从别的列表切过来时本页签可能在后台，不前置点新增会落到前台另一张表、单据窗弹不出来
+        self._force_front(child.NativeWindowHandle, maximize=False)
+        time.sleep(0.4)
+        child.SetActive(); time.sleep(self._step())
+
+        add = self.full_cfg["anchors"]["list_add_btn"][list_name]
+        pyautogui.click(*add)
+        if not self._wait_child(anch["window_title"], 5.0):
+            raise RuntimeError(f"未弹出单据窗『{anch['window_title']}』")
+
+        doc = self._find_child(anch["window_title"])
+        doc.SetActive(); time.sleep(self._step())
+
+        self.adjust_doc = doc
+        self.doc_hwnd = doc.NativeWindowHandle
+        self.adjust_anch = anch
+        self.adjust_kind = kind
+        self._adjust_line = 0
+
+        self._pick_adjust_operator(anch)
+        self._pick_adjust_type(anch, kind)
+        self._ensure_adjust_date()
+        self._shot(f"adjust_{kind}_open")
+        return anch
+
+    # ---- 补平单的日期/数量强校验 ----
+    def _ensure_adjust_date(self):
+        """开单后立刻把『日期』写成业务日期并回读断言；不一致抛错，禁止继续录。"""
+        date = str(getattr(self, "doc_date", "") or "")
+        if not date or not getattr(self, "doc_hwnd", None):
+            return
+        import poc_preflight as pf
+        pf.ensure_doc_date(self, self.doc_hwnd, date, print)
+
+    def _assert_adjust_date(self, tag=""):
+        date = str(getattr(self, "doc_date", "") or "")
+        if not date or not getattr(self, "doc_hwnd", None):
+            return
+        import poc_preflight as pf
+        pf.assert_doc_date(self, self.doc_hwnd, date, print, tag=tag)
+
+    @staticmethod
+    def _assert_adjust_amount(item: dict):
+        """件数>0、重量>0 才允许建单（POC 不接受 0 件单；重量尾差不该走建单）。"""
+        pcs = PocClient._to_float(item.get("pieces"))
+        wt = PocClient._to_float(item.get("weight"))
+        if pcs is None or pcs <= 0:
+            raise RuntimeError(
+                f"补平件数必须大于 0（{item.get('batch_no')} 件数={item.get('pieces')}），"
+                f"禁止建单：件差为 0 的只能进重量尾差清单")
+        if wt is None or wt <= 0:
+            raise RuntimeError(
+                f"补平重量必须大于 0（{item.get('batch_no')} 重量={item.get('weight')}），禁止建单")
+
+    def _pick_adjust_operator(self, anch: dict):
+        import pyautogui
+        fixed = (self.full_cfg or {}).get("fixed_outbound", {})
+        target = fixed.get("operator", "玻璃厂生产公用")
+        pyautogui.click(*anch["operator_open"])
+        if not self._wait_popup(2.0):
+            raise RuntimeError("操作人参照弹窗未弹出")
+        popup = self._topmost_popup()
+        rows = self._popup_rows(popup) if popup else []
+        hit = None
+        for i, r in enumerate(rows):
+            name = str(r.get("名称", {}).get("value") or r.get("入库员", {}).get("value") or "")
+            if target in name:
+                hit = i; break
+        if hit is None:
+            # 兜底：参照里第二行即 101088 玻璃厂生产公用
+            if len(rows) >= 2:
+                hit = 1
+            else:
+                raise RuntimeError(f"操作人参照未找到 {target}：{[list(r) for r in rows]}")
+        self._dblclick_row(popup, hit)
+        self._wait_popup_close(1.5)
+        print(f"  操作人已选：{target}")
+
+    def _pick_adjust_type(self, anch: dict, kind: str):
+        import pyautogui
+        if kind == "inbound":
+            type_open = anch["in_type_open"]
+            target_code = anch.get("in_type_adjust")
+            type_list = anch.get("in_type_list", {})
+        else:
+            type_open = anch["out_type_open"]
+            target_code = anch.get("out_type_adjust")
+            type_list = anch.get("out_type_list", {})
+        pyautogui.click(*type_open)
+        if not self._wait_popup(2.0):
+            raise RuntimeError("类型参照弹窗未弹出")
+        popup = self._topmost_popup()
+        rows = self._popup_rows(popup) if popup else []
+        hit = None
+        for i, r in enumerate(rows):
+            code = str(r.get("编号", {}).get("value") or "").strip()
+            if code == str(target_code):
+                hit = i; break
+        if hit is None:
+            codes = list(type_list.keys())
+            hit = codes.index(target_code) if target_code in codes else None
+        if hit is None:
+            raise RuntimeError(f"类型参照未找到 {target_code}：{[list(r) for r in rows]}")
+        self._dblclick_row(popup, hit)
+        self._wait_popup_close(1.5)
+        print(f"  类型已选：{target_code} {type_list.get(target_code, '')}")
+
+    @staticmethod
+    def _row_batch(r: dict) -> str:
+        """取行内批号（兼容弹窗列名『批号/批次』两种写法），归一化后返回。"""
+        cell = r.get("批号") or r.get("批次") or {}
+        if isinstance(cell, dict):
+            cell = cell.get("value")
+        return re.sub(r"\s+", "", str(cell or "")).upper()
+
+    def _match_inventory(self, rows: list, item: dict):
+        """按批号+等级(+规格/品牌)匹配存货行；唯一命中返回行索引，歧义/未命中返回 None。"""
+        batch = self._norm(item["batch_no"])
+        grade = item.get("grade", "")
+        spec = item.get("spec", "")
+        brand = item.get("brand", "")
+        exact, loose = [], []
+        for i, r in enumerate(rows):
+            if self._row_batch(r) != batch:
+                continue
+            g_ok = self._grade_eq(grade, r.get("等级", {}).get("value")) if grade else True
+            rv_spec = self._norm(r.get("规格", {}).get("value"))
+            rv_brand = self._norm(r.get("品牌", {}).get("value"))
+            s_ok = (not spec) or self._norm(spec) in rv_spec or rv_spec in self._norm(spec)
+            b_ok = (not brand) or self._norm(brand) in rv_brand or rv_brand in self._norm(brand)
+            if g_ok and s_ok and b_ok:
+                exact.append(i)
+            elif g_ok:
+                loose.append(i)
+        if len(exact) == 1:
+            return exact[0]
+        if exact:
+            # 同批号多档（如 A / AA / 试AA 三行）：先按等级字面完全相同的挑，唯一才用
+            lit = [i for i in exact
+                   if self._norm(rows[i].get("等级", {}).get("value")) == self._norm(grade)]
+            if len(lit) == 1:
+                return lit[0]
+            return None  # 仍多档，歧义交人工
+        if len(loose) == 1:
+            return loose[0]
+        if loose:
+            lit = [i for i in loose
+                   if self._norm(rows[i].get("等级", {}).get("value")) == self._norm(grade)]
+            if len(lit) == 1:
+                return lit[0]
+        return None
+
+    def add_adjust_detail(self, item: dict):
+        import pyautogui, pyperclip
+        self._assert_adjust_amount(item)
+        anch = self.adjust_anch
+        pop = anch["detail_popup"]
+
+        # 1) 明细新增 → 存货弹窗
+        pyautogui.click(*anch["detail_add"])
+        if not self._wait_popup(3.0):
+            raise RuntimeError("未弹出存货明细窗")
+        popup = self._topmost_popup()
+
+        # 2) 搜批号（UIA 聚焦搜索框，回读校验，避免焦点落空导致列表未过滤）
+        self._popup_filter_text(popup, item["batch_no"], pop["search_btn"])
+
+        # 等搜索结果里出现目标批号行
+        def _rows_have_batch():
+            rs = self._popup_rows(popup)
+            return any(self._row_batch(r) == self._norm(item["batch_no"]) for r in rs)
+        self._wait(_rows_have_batch, 2.0)
+
+        rows = self._popup_rows(popup)
+        hit = self._match_inventory(rows, item)
+        if hit is None:
+            self._shot("adjust_match_fail")
+            seen = [{k: (v.get("value") if isinstance(v, dict) else None) for k, v in r.items()} for r in rows]
+            self.warnings.append(
+                f"批号 {item['batch_no']}（等级 {item.get('grade','')}）在 POC 存货参照未唯一匹配，"
+                f"本条跳过，请人工核实。可见行：{seen}")
+            # 关闭参照弹窗，不中断整批补平
+            try:
+                btn = self._popup_btn(popup, "关闭", pop["close_btn"])
+                if btn:
+                    pyautogui.click(*btn)
+                time.sleep(0.3)
+            except Exception:
+                self._wait_popup_close(1.0)
+            return False
+
+        # 3) 勾选该行 → 确认带回
+        self._check_row(popup, hit); time.sleep(0.25)
+        confirm = self._popup_btn(popup, "确认", pop["confirm_btn"])
+        if confirm:
+            pyautogui.click(*confirm)
+        self._wait_popup_close(2.0)
+
+        # 4) 填件数（重量按单件重自动带出）
+        self._adjust_line += 1
+        self._fill_detail_qty(item)
+        self._shot(f"adjust_line_{self._adjust_line}_{item['batch_no']}")
+        wt_note = "定重·重量按系统带出" if item.get("fixed_weight") else f"清单重量={item['weight']}"
+        print(f"  补平明细 {self._adjust_line}：批号={item['batch_no']} 等级={item.get('grade','')} "
+              f"件数={item['pieces']}（{wt_note}）")
+        return True
+
+    def _fill_detail_qty(self, item: dict):
+        import pyautogui, pyperclip
+        anch = self.adjust_anch
+        # 优先按 UIA 末行矩形定位件数/重量格；取不到再回退固定坐标
+        qrect = self._last_cell_rect(self.adjust_doc, "件数")
+        if qrect is not None:
+            qx = (qrect.left + qrect.right) // 2
+            qy = (qrect.top + qrect.bottom) // 2
+        else:
+            qx = anch["detail_qty_col_x"]
+            qy = anch["detail_row1_y"] + anch["detail_row_h"] * (self._adjust_line - 1)
+        wrect = self._last_cell_rect(self.adjust_doc, "重量")
+        if wrect is not None:
+            wx = (wrect.left + wrect.right) // 2
+            wy = (wrect.top + wrect.bottom) // 2
+        else:
+            wx = anch["detail_weight_col_x"]
+            wy = qy
+        qty = item["pieces"]
+        qty_str = str(int(qty)) if float(qty).is_integer() else str(qty)
+        pyautogui.doubleClick(qx, qy); time.sleep(0.3)
+        pyautogui.hotkey("ctrl", "a"); time.sleep(0.08)
+        self._set_clipboard(qty_str); pyautogui.hotkey("ctrl", "v"); time.sleep(0.15)
+        pyautogui.press("enter"); time.sleep(0.45)
+        # 重量覆写：定重（重量÷件数=整数）按 件数×单件重 由系统带出，不覆写；
+        # 非定重才按清单重量覆写（表格重量是实际磅重，与单件重口径不同）。
+        weight = item.get("weight")
+        if weight is not None and not item.get("fixed_weight"):
+            try:
+                w_str = f"{float(weight):.2f}".rstrip("0").rstrip(".")
+            except Exception:
+                w_str = str(weight)
+            want_w = self._to_float(weight)
+            pyautogui.doubleClick(wx, wy); time.sleep(0.3)
+            pyautogui.hotkey("ctrl", "a"); time.sleep(0.08)
+            self._set_clipboard(w_str); pyautogui.hotkey("ctrl", "v"); time.sleep(0.15)
+            pyautogui.press("enter"); time.sleep(0.35)
+            # 录后回读重量：POC 遇到定重存货会按 件数×单件重 重算，写进去的值会被冲掉，
+            # 这里必须验证一次（今天 NE030703M2 就是这样少了 729.73 kg），不符重填一次，仍
+            # 不符就明确告警，不许悄悄按系统值了事。
+            for _try in range(2):
+                got_w = self._read_qty_for_batch(item.get("batch_no"), col="重量")
+                if got_w is None or abs(got_w - want_w) <= max(0.5, want_w * 0.001):
+                    break
+                print(f"  重量回读不符（单据 {got_w} ≠ 清单 {want_w}），重填第 {_try + 1} 次")
+                pyautogui.doubleClick(wx, wy); time.sleep(0.3)
+                pyautogui.hotkey("ctrl", "a"); time.sleep(0.08)
+                self._set_clipboard(w_str); pyautogui.hotkey("ctrl", "v"); time.sleep(0.15)
+                pyautogui.press("enter"); time.sleep(0.35)
+            got_w = self._read_qty_for_batch(item.get("batch_no"), col="重量")
+            if got_w is not None and abs(got_w - want_w) > max(0.5, want_w * 0.001):
+                self.warnings.append(
+                    f"批号 {item.get('batch_no')} 重量写入被 POC 改回：清单 {want_w}，"
+                    f"单据 {got_w}（差 {round(got_w - want_w, 2)}）——该批号可能被 POC 按定重"
+                    f"（件数×单件重）重算，这段差额请按人工尾差处理")
+        elif weight is not None and item.get("fixed_weight"):
+            # 定重：核对系统带出的重量是否等于 件数×单包重，偏差大就提示
+            try:
+                got = self._read_in_weight(item.get("batch_no"))
+                want = float(weight)
+                if got is not None and want > 0 and abs(got - want) / want > 0.02:
+                    self.warnings.append(
+                        f"批号 {item.get('batch_no')} 定重单包重 {item.get('pack_weight')}，"
+                        f"系统带出重量 {got:.2f} 与清单 {want:.2f} 偏差超 2%，请复核存货档案单重")
+            except Exception:
+                pass
+
+    def save_adjust(self):
+        if not self.cfg["save_document"]:
+            print("[跳过] 未开启保存，补平单保持草稿。")
+            return
+        self._assert_adjust_date("保存前")
+        self._click_toolbar_button("保存", "toolbar_save")
+        time.sleep(1.0)
+        self._shot("adjust_saved")
+        no = ""
+        try:
+            no = self.read_adjust_doc_no() or ""
+        except Exception:
+            no = ""
+        print(f"[已保存] 补平单为待审核状态，单号={no or '(未读到)'}。")
+
+    def approve_adjust(self):
+        if not self.cfg["approve_document"]:
+            return
+        self._assert_adjust_date("审核前")
+        self._click_toolbar_button("审核", "toolbar_approve")
+        time.sleep(0.6)
+        self._shot("adjust_approved")
+        print("[警告] 补平单已执行审核。")
+
+    def close_adjust_doc(self):
+        doc = getattr(self, "adjust_doc", None)
+        if doc and doc.NativeWindowHandle:
+            ctypes.windll.user32.PostMessageW(doc.NativeWindowHandle, 0x0010, 0, 0)
+            time.sleep(0.6)
+
+    def read_adjust_doc_no(self) -> str:
+        """读当前补平单据窗的『单号』（保存后才有）；读不到返回 ""。"""
+        doc = getattr(self, "adjust_doc", None)
+        if doc is None:
+            return ""
+        for cid in ("tCode", "tDocNo", "tBillNo", "tNo"):
+            try:
+                c = doc.Control(searchDepth=14, AutomationId=cid)
+                if not c.Exists(0.2):
+                    continue
+                try:
+                    v = c.GetValuePattern().Value
+                except Exception:
+                    v = ""
+                if not v:
+                    v = getattr(c, "Name", "") or ""
+                v = str(v).strip()
+                if v:
+                    return v
+            except Exception:
+                continue
+        return ""
+
+    def _close_win(self, hwnd):
+        try:
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+    def close_doc(self):
+        if self.doc_hwnd:
+            self._close_win(self.doc_hwnd)
+            self.doc_hwnd = None
+
+    def _list_doc_rows_for(self, list_name: str) -> list:
+        """枚举指定列表可视行，返回 [{row, doc_no, batch, pieces, weight, status, supplier, detail_rect}]。"""
+        child = self._find_mdi_child(list_name)
+        if child is None:
+            return []
+        raw = {}
+
+        def walk(x, d=0):
+            if d > 14:
+                return
+            try:
+                if x.ControlTypeName == "DataItemControl":
+                    m = re.match(r"^(.+?)\s*row\s*(\d+)\s*$", (x.Name or "").strip())
+                    if m:
+                        col, rn = m.group(1).strip(), int(m.group(2))
+                        try:
+                            val = x.GetValuePattern().Value
+                        except Exception:
+                            val = None
+                        raw.setdefault(rn, {})[col] = {"value": val, "rect": x.BoundingRectangle}
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(child)
+        rows = []
+        for rn, cols in raw.items():
+            def g(col):
+                v = cols.get(col, {})
+                return v.get("value"), v.get("rect")
+            doc_no, _ = g("单据号")
+            batch, _ = g("批号")
+            pieces, _ = g("件数")
+            weight, _ = g("重量")
+            status, _ = g("单据状态")
+            supplier, _ = g("供应商")
+            _, detail_rect = g("详情")
+            rows.append({"row": rn, "doc_no": doc_no, "batch": batch,
+                         "pieces": self._to_float(pieces), "weight": self._to_float(weight),
+                         "status": status, "supplier": supplier, "detail_rect": detail_rect})
+        return rows
+
+    def read_adjust_details(self, kind: str) -> list:
+        """回读其他入库(补入)/其他出库(调减)列表今日单据明细，供录后核对。
+        返回 [{batch, grade, pieces, weight, doc_no, status}]。"""
+        import pyautogui
+        list_name = "原料其它入库列表" if kind == "inbound" else "原料其它出库列表"
+        doc_title = "原料入库-其他" if kind == "inbound" else "原料出库-其他"
+        self.navigate_to(list_name)
+        time.sleep(1.0)
+        child = self._find_mdi_child(list_name)
+        if child is not None:
+            self._force_front(child.NativeWindowHandle, maximize=False)
+            time.sleep(0.4)
+        rows = self._list_doc_rows_for(list_name)
+        details, seen = [], set()
+        for r in rows:
+            doc_no = str(r.get("doc_no") or "").strip()
+            if not doc_no or doc_no in seen:
+                continue
+            seen.add(doc_no)
+            rect = r.get("detail_rect")
+            if rect is None:
+                continue
+            pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            time.sleep(1.5)
+            h = self._find_child_hwnd(doc_title)
+            if not h:
+                continue
+            self.doc_hwnd = h
+            for cols in self._detail_cells().values():
+                b = cols.get("批号", {}).get("value")
+                if not b or not str(b).strip():
+                    continue
+                details.append({
+                    "batch": self._norm(b),
+                    "grade": str(cols.get("等级", {}).get("value") or "").strip(),
+                    "pieces": self._to_float(cols.get("件数", {}).get("value")),
+                    "weight": self._to_float(cols.get("重量", {}).get("value")),
+                    "doc_no": doc_no,
+                    "status": str(r.get("status") or ""),
+                })
+            self.close_doc()
+            time.sleep(0.4)
+        return details
+
+    def read_existing_details(self):
+        """只读遍历当前列表所有已有单据，回读明细行（不弃审、不保存）。
+        返回 [{batch, grade, pieces, weight, doc_no, supplier}]，供清单比对标记已录/新增。"""
+        import pyautogui
+        self.navigate_to(self.LIST_NAME)
+        time.sleep(1.0)
+        _child = self._find_mdi_child(self.LIST_NAME)
+        if _child is not None:
+            # 从别的列表切过来时本页签可能在后台，不前置的话点击会落到前台另一张表上、开不了单据窗
+            self._force_front(_child.NativeWindowHandle, maximize=False)
+            time.sleep(0.4)
+        rows = self._list_doc_rows()
+        details = []
+        seen = set()
+        for r in rows:
+            doc_no = str(r.get("doc_no") or "").strip()
+            if not doc_no or doc_no in seen:
+                continue
+            seen.add(doc_no)
+            rect = r.get("detail_rect")
+            if rect is None:
+                continue
+            pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            time.sleep(1.5)
+            h = self._find_child_hwnd(self.DOC_TITLE)
+            if not h:
+                continue
+            self.doc_hwnd = h
+            for cols in self._detail_cells().values():
+                b = cols.get("批号", {}).get("value")
+                if not b or not str(b).strip():
+                    continue
+                details.append({
+                    "batch": self._norm_batch(b),
+                    "grade": str(cols.get("等级", {}).get("value") or "").strip(),
+                    "pieces": self._to_float(cols.get("件数", {}).get("value")),
+                    "weight": self._to_float(cols.get("重量", {}).get("value")),
+                    "doc_no": doc_no,
+                    "supplier": str(r.get("supplier") or ""),
+                })
+            self.close_doc()
+            time.sleep(0.4)
+        return details
+
+
+# ==================== 采购入库（原料入库单） ====================
+class PocInboundClient(PocClient):
+    """采购入库写单。
+
+    与出库单的实测差异：
+    - 列表『原料采购入库列表』点【新增】直接开『原料入库』单据窗；
+    - 基础信息：仓库固定、入库类型=采购入库、**供应商每单必选**、操作人默认空；
+    - 明细：点【新增】弹『查询』窗 → 窗内列表搜索框按批号搜 → 勾该行『选择』格 → 【确认】带回
+      （该弹窗没有数量列，出库那套"双击数量格带回"不适用）；
+    - 带回后明细行件数需手填，重量按 单箱重×件数 自动算出。
+    """
+
+    LIST_NAME = "原料采购入库列表"
+    DOC_TITLE = "原料入库"
+    DLG_TITLE = "查询"
+
+    def __init__(self, cfg: dict, anchors: dict, full_cfg: dict = None):
+        super().__init__(cfg, anchors, full_cfg)
+        self.doc_anc = anchors.get("in_doc", {})
+        self.vendor_ok = False
+
+    # ---- 找窗（先顶层枚举，再退回主窗子窗） ----
+    def _wait_win(self, title: str, timeout: float = 4.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                h = find_window_by_title(title)
+            except Exception:
+                h = None
+            if not h:
+                try:
+                    w = self.main.WindowControl(searchDepth=6, Name=title)
+                    if w.Exists(0.2) and w.NativeWindowHandle:
+                        h = w.NativeWindowHandle
+                except Exception:
+                    h = None
+            if h:
+                return h
+            time.sleep(0.25)
+        return None
+
+    def _close_win(self, hwnd):
+        try:
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+    # ---- 开一张新的入库单 ----
+    def open_new_inbound(self, supplier: str):
+        import pyautogui
+
+        # 只清残留单据窗/弹窗，保留已有列表页签（不关闭列表工作区）
+        self._close_doc_windows()
+        self._force_front(self.main.NativeWindowHandle, maximize=True)
+        time.sleep(0.4)
+
+        self.navigate_to(self.LIST_NAME)
+        child = self._find_mdi_child(self.LIST_NAME)
+        if child is None:
+            raise RuntimeError(f"未打开『{self.LIST_NAME}』列表页")
+        self._force_front(child.NativeWindowHandle, maximize=False)
+        time.sleep(0.4)
+
+        self.doc_hwnd = None
+        for _ in range(2):
+            self._click_btn_in(self._find_mdi_child(self.LIST_NAME) or child, "新增")
+            time.sleep(2.0)
+            self.doc_hwnd = self._wait_win(self.DOC_TITLE, 4.0)
+            if self.doc_hwnd:
+                break
+            self._force_front(self.main.NativeWindowHandle, maximize=True)
+            time.sleep(0.4)
+        if not self.doc_hwnd:
+            raise RuntimeError("点【新增】后没弹出『原料入库』单据窗")
+        self._force_front(self.doc_hwnd, maximize=False)
+        time.sleep(0.4)
+        pyautogui.click(960, 540)  # 点一下单据空白处，让焦点落在单据上
+        time.sleep(0.2)
+
+        self.fill_inbound_base(supplier)
+        self._shot("in_doc_open")
+        return bool(getattr(self, "vendor_ok", False))
+
+    def fill_inbound_base(self, supplier: str):
+        fixed = (self.full_cfg or {}).get("fixed_inbound", {})
+        operator = fixed.get("operator", "丁迎港")
+        if operator:
+            ok = False
+            for _ in range(2):
+                self._set_ref_field("operator", operator)
+                if self._read_ref_field("operator"):
+                    ok = True
+                    break
+                time.sleep(0.3)
+            if not ok:
+                self.warnings.append(f"「操作人」没选上（配置值：{operator}），请手工补")
+        if supplier:
+            ok = False
+            for _ in range(2):
+                self._set_ref_field("vendor", supplier)
+                if self._read_ref_field("vendor"):
+                    ok = True
+                    break
+                time.sleep(0.3)
+            self.vendor_ok = ok
+            if not ok:
+                self.warnings.append(f"「供应商」没选上（{supplier}），请手工补")
+            else:
+                print(f"    [基础信息] 供应商 = {supplier}")
+        self._clear_remark()
+
+    # ---- 在查询弹窗里挑行：批号+等级相同，必要时按规格+等级唯一定位 ----
+    def _pick_inbound_row(self, rows: list, item: dict):
+        def _norm(v):
+            return re.sub(r"\s+", "", str(v or "")).upper()
+
+        want_batch = _norm(item.get("batch_no"))
+        want_grade = _norm(item.get("grade"))
+        want_spec = _norm(item.get("spec"))
+        want_brand = _norm(item.get("brand"))
+
+        def _get(row, *keys):
+            for col, cell in row.items():
+                c = (col or "").strip()
+                if any(k in c for k in keys):
+                    return cell
+            return None
+
+        exact, loose = [], []
+        for row in rows:
+            b = _get(row, "批次", "批号")
+            g = _get(row, "等级")
+            s = _get(row, "规格")
+            br = _get(row, "品牌")
+            if b is None or g is None:
+                continue
+            if want_batch and _norm(b.get("value")) == want_batch:
+                if not want_grade or _norm(g.get("value")) == want_grade:
+                    exact.append(row)
+                continue
+            if (not want_grade or _norm(g.get("value")) == want_grade) and \
+               (not want_spec or _norm(s.get("value") if s else "") == want_spec) and \
+               (not want_brand or _norm(br.get("value") if br else "") == want_brand):
+                loose.append(row)
+
+        if len(exact) == 1:
+            return exact[0], None
+        if len(exact) > 1:
+            return exact[0], f"批号 {item.get('batch_no')}（等级 {item.get('grade')}）命中多行，取了第一行，请复核"
+        if len(loose) == 1:
+            bv = _get(loose[0], "批次", "批号")
+            return loose[0], (f"清单批号 {item.get('batch_no')} 在 POC 存货里没有，已按「等级+规格+品牌」"
+                              f"唯一定位到批次 {bv.get('value') if bv else '?'}，请复核")
+        return None, None
+
+    # ---- 录一条明细 ----
+    def enter_one_inbound(self, item: dict, line_no: int):
+        import pyautogui
+
+        self._ensure_main_maximized()
+        self._force_front(self.doc_hwnd, maximize=False)
+        time.sleep(0.2)
+
+        dlg_hwnd = None
+        for _ in range(2):
+            self._click_btn_in(self._doc_win(), "新增")
+            self._t_wait("in_dlg_open", lambda: self._wait_win(self.DLG_TITLE, 0.5) is not None, timeout=3.5)
+            dlg_hwnd = self._wait_win(self.DLG_TITLE, 0.5)
+            if dlg_hwnd:
+                break
+            self._force_front(self.doc_hwnd, maximize=False)
+            time.sleep(0.4)
+        if not dlg_hwnd:
+            raise RuntimeError(f"第{line_no}条：点明细【新增】没弹出存货『查询』窗")
+        dlg = self.ua.ControlFromHandle(dlg_hwnd)
+        self._force_front(dlg_hwnd, maximize=False)
+        try:
+            dlg.SetActive()
+        except Exception:
+            pass
+        time.sleep(0.3)
+
+        # 弹窗内嵌列表的搜索框按批号过滤
+        bx, by = self.anc["in_dlg_search_box"]
+        pyautogui.click(bx, by)
+        time.sleep(0.3)
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.1)
+        self._set_clipboard(str(item.get("batch_no") or ""))
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.3)
+        sx, sy = self.anc["in_dlg_search_btn"]
+        pyautogui.click(sx, sy)
+        def _rows_ready():
+            try:
+                return len(self._popup_rows(dlg)) > 0
+            except Exception:
+                return False
+        self._t_wait("in_search", _rows_ready, timeout=1.5)
+        self._shot(f"in_search_{item.get('batch_no')}")
+
+        rows = []
+        try:
+            rows = self._popup_rows(dlg)
+        except Exception:
+            rows = []
+        target, note = self._pick_inbound_row(rows, item)
+        if target is None:
+            self.warnings.append(
+                f"批次 {item.get('batch_no')}（等级 {item.get('grade')}）在 POC 存货里没找到相符行，"
+                f"本条未录入，请手工补")
+            self._close_win(dlg_hwnd)
+            return
+        if note:
+            self.warnings.append(note)
+
+        # 勾『选择』格
+        sel = None
+        for col, cell in target.items():
+            if "选择" in (col or ""):
+                sel = cell
+                break
+        if sel is not None and sel.get("rect") is not None:
+            r = sel["rect"]
+            pyautogui.click((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+        else:
+            first = next(iter(target.values()))
+            r = first["rect"]
+            pyautogui.click((r[0] + r[2]) // 2 - 250, (r[1] + r[3]) // 2)
+        self._t_sleep("in_check")
+
+        # 确认带回：UIA 取按钮矩形后物理点击（DevExpress 自绘按钮 UIA.Click 常不响应）
+        confirm = self._popup_btn(dlg, "确认", self.anc["in_dlg_confirm_btn"])
+        if confirm:
+            pyautogui.click(*confirm)
+
+        # 定位刚带回的行（按 POC 批次）
+        got_batch = None
+        for col, cell in target.items():
+            if "批次" in (col or "") or "批号" in (col or ""):
+                got_batch = cell.get("value")
+                break
+        got_batch = got_batch or item.get("batch_no")
+
+        self._force_front(self.doc_hwnd, maximize=False)
+        def _row_ready():
+            try:
+                return self._find_batch_row_rect(got_batch) is not None
+            except Exception:
+                return False
+        self._t_wait("in_confirm", _row_ready, timeout=2.5)
+        rect = self._find_batch_row_rect(got_batch)
+        if rect is None:
+            self.warnings.append(f"批次 {got_batch} 已勾选带回但没在明细里定位到行，请手工检查件数")
+            return
+
+        # 填件数（重量自动 = 单箱重×件数）
+        pieces = self._to_float(item.get("pieces"))
+        qty_str = str(int(pieces)) if abs(pieces - int(pieces)) < 1e-6 else f"{pieces:.2f}"
+        qx = self.anc["in_qty_col_x"]
+        qy = (rect.top + rect.bottom) // 2
+        self._fill_qty(qx, qy, qty_str)
+
+        # 回读重量做校验；未带出（0/空）或偏差过大时按清单补填重量
+        want_w = self._to_float(item.get("weight"))
+        got_w = self._read_in_weight(got_batch)
+        need_fill = False
+        if want_w and want_w > 0:
+            if got_w is None or abs(got_w) < 1e-9:
+                need_fill = True  # 重量没自动带出
+            elif abs(got_w - want_w) / want_w > 0.02:
+                need_fill = True  # 偏差超过 2%，按清单覆盖
+        if need_fill:
+            wstr = f"{want_w:.2f}".rstrip("0").rstrip(".")
+            self._fill_qty(self.anc["in_weight_col_x"], qy, wstr)
+            time.sleep(0.2)
+            after_w = self._read_in_weight(got_batch)
+            if after_w is not None and want_w > 0 and abs(after_w - want_w) / want_w <= 0.02:
+                print(f"    [补填重量] {got_batch} 重量 {after_w:.2f} ← 清单 {want_w:.2f} OK")
+            else:
+                self.warnings.append(
+                    f"批次 {got_batch}：重量补填后仍 {after_w}，清单 {want_w:.2f}，请复核")
+        elif got_w is not None and want_w > 0:
+            diff = abs(got_w - want_w) / want_w
+            if diff > 0.02:
+                self.warnings.append(
+                    f"批次 {got_batch}：单据重量 {got_w:.2f} 与清单 {want_w:.2f} 差 {diff*100:.1f}%"
+                    f"（件数 {qty_str}，单箱重可能不一致），请复核")
+            else:
+                print(f"    [校验] {got_batch} 件数 {qty_str} 重量 {got_w:.2f} ≈ 清单 {want_w:.2f} OK")
+
+        # 选货位（采购/调拨统一）：货位缺省华茂原料仓库-玻璃厂
+        slot = ((self.full_cfg or {}).get("fixed_outbound", {}).get("slot")
+                or (self.full_cfg or {}).get("inbound_warehouse")
+                or "华茂原料仓库-玻璃厂")
+        if slot:
+            self._fill_slot(item.get("batch_no"), slot)
+        self._shot(f"in_line_{line_no}")
+
+    # ==================== 反向清理：报表已删、POC 里还留着的批号 ====================
+    def find_doc_rows_by_batch(self, batch: str) -> list:
+        """在列表里按批号找单据行（返回 [{row, doc_no, batch, pieces, weight, status, detail_rect}]）。"""
+        nb = self._norm(batch)
+        out = []
+        for r in self._list_doc_rows():
+            if nb and nb in self._norm(r.get("batch")):
+                out.append(r)
+        return out
+
+    def _click_detail_delete(self):
+        """点明细区『删除』按钮（限定 Y>280，避开顶部工具栏同名按钮）。"""
+        import pyautogui
+        doc = self._doc_win()
+        found = []
+
+        def walk(x, d=0):
+            if d > 12:
+                return
+            try:
+                if x.ControlTypeName == "ButtonControl" and (x.Name or "").strip() == "删除":
+                    r = x.BoundingRectangle
+                    if r.top > 280 and r.right > r.left:
+                        found.append(r)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(doc)
+        if found:
+            r = found[0]
+            pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+            time.sleep(0.4)
+            return True
+        xy = (self.doc_anc or {}).get("detail_delete")
+        if xy:
+            pyautogui.click(*xy)
+            time.sleep(0.4)
+            return True
+        return False
+
+    def remove_batch_from_doc(self, batch: str, grade: str = "", approve_after: bool = True) -> dict:
+        """把含指定批号的明细行从单据里删掉：弃审 → 选中该行 → 明细删除 → 保存 → 审核。
+
+        只删这一行明细；单据里还有别的明细时保留单据。返回
+        {"ok": bool, "doc_no": str, "msg": str}。
+        """
+        import pyautogui
+        nb = self._norm(batch)
+        rows = self.find_doc_rows_by_batch(batch)
+        if not rows:
+            return {"ok": False, "doc_no": "", "msg": "列表里没有含此批号的单据"}
+        r = rows[0]
+        doc_no = str(r.get("doc_no") or "")
+        rect = r.get("detail_rect")
+        if rect is None:
+            return {"ok": False, "doc_no": doc_no, "msg": "列表行没有『详情』格，打不开单据"}
+        pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+        time.sleep(1.5)
+        h = self._find_child_hwnd(self.DOC_TITLE)
+        if not h:
+            return {"ok": False, "doc_no": doc_no, "msg": f"没打开单据窗『{self.DOC_TITLE}』"}
+        self.doc_hwnd = h
+        self._force_front(h, maximize=False)
+        time.sleep(0.3)
+
+        status = str(r.get("status") or "")
+        was_approved = "审核" in status and "未审" not in status and "弃审" not in status
+        if was_approved:
+            self._click_toolbar_button("弃审", "toolbar_unapprove")
+            time.sleep(0.6)
+
+        # 选中目标明细行：点该行批号格
+        target_rect = None
+        for cols in self._detail_cells().values():
+            bv = cols.get("批号")
+            if bv is None:
+                continue
+            if nb in self._norm(bv["value"]):
+                gv = cols.get("等级", {}).get("value")
+                if grade and gv and not self._grade_eq(grade, gv):
+                    continue
+                target_rect = bv["rect"]
+                break
+        if target_rect is None:
+            self.close_doc()
+            return {"ok": False, "doc_no": doc_no, "msg": "单据里没定位到该批号明细行"}
+        pyautogui.click((target_rect.left + target_rect.right) // 2,
+                        (target_rect.top + target_rect.bottom) // 2)
+        time.sleep(0.3)
+        if not self._click_detail_delete():
+            self.close_doc()
+            return {"ok": False, "doc_no": doc_no, "msg": "没找到明细区『删除』按钮"}
+        time.sleep(0.6)
+
+        # 删后回读：批号应已消失
+        still = any(nb in self._norm(c.get("批号", {}).get("value") or "")
+                    for c in self._detail_cells().values())
+        if still:
+            self.close_doc()
+            return {"ok": False, "doc_no": doc_no, "msg": "点删除后明细行仍在，可能未生效"}
+
+        self._click_toolbar_button("保存", "toolbar_save")
+        time.sleep(1.2)
+        if approve_after:
+            self._click_toolbar_button("审核", "toolbar_approve")
+            time.sleep(0.8)
+        self.close_doc()
+        return {"ok": True, "doc_no": doc_no,
+                "msg": f"已删明细并{'重新审核' if approve_after else '保存草稿'}"}
+
+    # ==================== 存货明细档案：自动新建（入库缺批号时） ====================
+    ITEM_DLG_TITLE = "明细保存"
+
+    def _item_dlg(self, retries: int = 3):
+        """返回当前可见的『明细保存』窗（uiautomation WindowControl），没有返回 None。"""
+        if self.ua is None:
+            self.attach()
+        for _ in range(retries):
+            h = find_window_by_title(self.ITEM_DLG_TITLE)
+            if h:
+                return self.ua.ControlFromHandle(h)
+            time.sleep(0.8)
+        return None
+
+    def _pin(self, hwnd, on: bool = True):
+        """按用户要求，POC 不再固定置顶；这里只负责把已被钉住的窗口解除 topmost。
+        WPS、豆包等窗口随时可再盖到前面，脚本点击前会用 BringWindowToTop 临时提前台。"""
+        if not hwnd:
+            return
+        try:
+            import win32con
+            import win32gui
+            win32gui.SetWindowPos(
+                hwnd, win32con.HWND_NOTOPMOST,
+                0, 0, 0, 0, win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW)
+            time.sleep(0.4)
+        except Exception:
+            pass
+
+    def _item_nav_dark(self) -> float:
+        """左侧『存货配置选项』菜单的深色像素比例：>0.03 说明配置页在前台可见。
+        自绘控件无法用 UIA 判断遮挡（IsOffscreen 恒为 False），只能看像素。"""
+        try:
+            from PIL import ImageGrab
+            import win32gui
+            r = win32gui.GetWindowRect(self.main.NativeWindowHandle)
+            box = (r[0] + 20, r[1] + 180, r[0] + 150, r[1] + 270)
+            im = ImageGrab.grab().crop(box).convert("L")
+            d = list(im.getdata())
+            return sum(1 for v in d if v < 120) / max(1, len(d))
+        except Exception:
+            return 0.0
+
+    def _item_config_ready(self) -> bool:
+        """是否已在『存货明细配置』页：该页的『添加』按钮在左侧工具栏（x<500, y<400）；
+        『存货档案配置』页的同名按钮在 x≈756，据此区分两个页。"""
+        add = self.main.ButtonControl(searchDepth=12, Name="添加")
+        if not add.Exists(1):
+            return False
+        try:
+            r = add.BoundingRectangle
+        except Exception:
+            return False
+        return r.left < 500 and r.top < 400
+
+    def _open_item_config_page(self) -> bool:
+        """切到『存货明细配置』页；返回是否到达。
+
+        POC 的『存货基础资料配置』是 MDI 子窗，可能被别的列表页盖住：
+        先点 Ribbon『存货档案管理』，再点该页签左侧『存货配置』按钮把它打开。
+        """
+        import pyautogui
+        main_h = self.main.NativeWindowHandle
+        self._force_front(main_h, maximize=True)
+        time.sleep(0.5)
+        pyautogui.press("esc")
+        time.sleep(0.4)
+        for attempt in range(2):
+            if self._item_config_ready():
+                break
+            if attempt == 0:
+                tab = self.main.TabItemControl(searchDepth=8, Name="存货档案管理")
+                if tab.Exists(2):
+                    r = tab.BoundingRectangle
+                    pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                    time.sleep(1.1)
+                pyautogui.click(*self.anc.get("item_open_btn", (56, 87)))
+                time.sleep(1.8)
+            else:
+                for x in self.anc.get("item_mdi_tabs", (68, 610)):
+                    pyautogui.click(x, 161)
+                    time.sleep(1.2)
+                    if self._item_config_ready():
+                        break
+        if not self._item_config_ready():
+            # 左侧「存货配置选项」菜单：规格配置 / 存货档案配置 / 存货明细配置
+            # 行序固定，逐行往下试，命中即停（页签在后台也能切过来）
+            for y in self.anc.get("item_menu_ys", (208, 258, 283, 233, 244, 218)):
+                self._force_front(main_h, maximize=True, pin=True)
+                pyautogui.click(self.anc.get("item_menu_x", 58), y)
+                time.sleep(1.3)
+                if self._item_config_ready():
+                    break
+        self._force_front(main_h, maximize=True, pin=True)
+        return self._item_config_ready()
+
+    # 存货明细窗（667×444）内各字段中心坐标，相对窗口左上角；实测值
+    ITEM_DLG_FIELDS = {
+        "tNO": (200, 52), "tBookS": (200, 83), "tBatch": (180, 112), "tGrade": (515, 112),
+        "tPrintName": (180, 143), "tPrintStd": (515, 143), "tCBrand": (515, 172),
+        "tTwins": (180, 172), "tUnitM": (180, 232), "tUnitS": (515, 232),
+        "tProportion": (180, 262), "tProportionSub": (515, 262), "tRemark": (180, 322),
+    }
+
+    def _item_ctl(self, dlg, key: str):
+        """按坐标取明细窗里的控件（AutomationId 在多页重复，只有坐标唯一）。"""
+        if self.ua is None:
+            return None
+        dx, dy = self.ITEM_DLG_FIELDS[key]
+        import win32gui
+        r = win32gui.GetWindowRect(dlg.NativeWindowHandle)
+        c = self.ua.ControlFromPoint(r[0] + dx, r[1] + dy)
+        for _ in range(4):
+            if c is None:
+                return None
+            try:
+                c.GetValuePattern()
+                return c
+            except Exception:
+                try:
+                    c = c.GetParentControl()
+                except Exception:
+                    return None
+        return c
+
+    def _item_read(self, dlg, key: str) -> str:
+        c = self._item_ctl(dlg, key)
+        if c is None:
+            return ""
+        try:
+            v = c.GetValuePattern().Value
+            if v is not None:
+                return str(v)
+        except Exception:
+            pass
+        try:
+            return str(c.GetTextPattern().DocumentRange.GetText(-1) or "")
+        except Exception:
+            return str(c.Name or "")
+
+    def _item_set_text(self, dlg, key: str, value) -> bool:
+        """填文本：UIA SetValue → Legacy SetValue → 点击+键入 → WM_SETTEXT，逐级回读确认。"""
+        import pyautogui
+        import win32con
+        import win32gui
+        c = self._item_ctl(dlg, key)
+        if c is None:
+            return False
+        target = "" if value is None else str(value)
+        try:
+            c.GetValuePattern().SetValue(target)
+            time.sleep(0.2)
+            if self._item_read(dlg, key).strip() == target.strip():
+                return True
+        except Exception:
+            pass
+        try:
+            c.GetLegacyIAccessiblePattern().SetValue(target)
+            time.sleep(0.25)
+            if self._item_read(dlg, key).strip() == target.strip():
+                return True
+        except Exception:
+            pass
+        # 键盘：先聚焦再输入（不点下拉箭头，避免展开列表）
+        try:
+            r = c.BoundingRectangle
+            self._force_front(dlg.NativeWindowHandle, maximize=False, pin=True)
+            c.SetFocus()
+            time.sleep(0.25)
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.1)
+            pyautogui.typewrite(target, interval=0.03)
+            time.sleep(0.35)
+            if self._item_read(dlg, key).strip() == target.strip():
+                return True
+        except Exception:
+            pass
+        # 底层：WM_SETTEXT 给该点最深的子控件
+        try:
+            o = win32gui.ClientToScreen(dlg.NativeWindowHandle, (0, 0))
+            r = c.BoundingRectangle
+            px, py = (r.left + r.right) // 2 - o[0], (r.top + r.bottom) // 2 - o[1]
+            h = dlg.NativeWindowHandle
+            while True:
+                ch = win32gui.ChildWindowFromPointEx(h, (px, py), win32con.CWP_ALL)
+                if not ch or ch == h:
+                    break
+                scr = win32gui.ClientToScreen(h, (px, py))
+                px, py = win32gui.ScreenToClient(ch, scr)
+                h = ch
+            win32gui.SendMessage(h, win32con.WM_SETTEXT, 0, target)
+            time.sleep(0.3)
+            if self._item_read(dlg, key).strip() == target.strip():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _item_set_combo(self, dlg, key: str, value: str) -> bool:
+        """下拉框（单股/双股、重量单位、件数单位）：聚焦后展开按序号选中目标项。"""
+        import pyautogui
+        c = self._item_ctl(dlg, key)
+        if c is None:
+            return False
+        if self._item_read(dlg, key).strip() == value:
+            return True
+        r = c.BoundingRectangle
+        for i in range(1, 4):
+            self._force_front(dlg.NativeWindowHandle, maximize=False, pin=True)
+            pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+            time.sleep(0.3)
+            pyautogui.hotkey("alt", "down")
+            time.sleep(0.6)
+            for _ in range(i):
+                pyautogui.press("down")
+                time.sleep(0.12)
+            pyautogui.press("enter")
+            time.sleep(0.4)
+            got = self._item_read(dlg, key).strip()
+            if got == value:
+                return True
+            if got:  # 选中了别的项，下一轮从头再试
+                pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                time.sleep(0.2)
+                pyautogui.hotkey("alt", "down")
+                time.sleep(0.5)
+                pyautogui.press("home")
+                time.sleep(0.15)
+                pyautogui.press("enter")
+                time.sleep(0.3)
+        return False
+
+    def _item_pick_books(self, dlg, name: str) -> bool:
+        """『存货档案』参照框：先试直接写值，不行就走『打开』参照弹窗选已存在档案。"""
+        import pyautogui
+        c = self._item_ctl(dlg, "tBookS")
+        if c is None:
+            return False
+        if self._item_set_text(dlg, "tBookS", name):
+            if self._item_read(dlg, "tBookS").strip() == name:
+                return True
+        r = c.BoundingRectangle
+        self._force_front(dlg.NativeWindowHandle, maximize=False, pin=True)
+        pyautogui.click(r.right - 8, (r.top + r.bottom) // 2)
+        time.sleep(1.2)
+        popup = self._find_ref_popup()
+        if popup is not None:
+            kw = name.replace(" ", "")
+            if self._pick_in_ref_popup(popup, kw):
+                time.sleep(0.5)
+                return self._item_read(dlg, "tBookS").strip() == name
+        return False
+
+    def add_item_detail(self, item: dict) -> dict:
+        """在『存货明细配置』页新建一条存货明细档案（批次级）。
+
+        item 字段：batch_no、grade、remark（半消光/全消光…）、spec（88dt/72f）、
+        brand（厂家）、fixed_weight（定重，可为 None）。返回 {"ok","msg","batch"}。
+        """
+        import pyautogui
+        batch = str(item.get("batch_no") or "").strip()
+        remark = str(item.get("remark") or item.get("note") or "").strip()
+        spec = str(item.get("spec") or "").strip()
+        book = f"{remark} {spec}".strip()
+        fw = item.get("fixed_weight")
+        if not batch or not spec:
+            return {"ok": False, "batch": batch, "msg": "批号或规格为空，无法新建存货档案"}
+
+        self._open_item_config_page()
+        main_h = self.main.NativeWindowHandle
+        return self._add_item_detail_inner(item, batch, book, remark, spec, fw)
+
+    def _add_item_detail_inner(self, item, batch, book, remark, spec, fw) -> dict:
+        import pyautogui
+        add = self.main.ButtonControl(searchDepth=12, Name="添加")
+        if not add.Exists(2):
+            return {"ok": False, "batch": batch, "msg": "没找到『添加』按钮（未在存货明细配置页？）"}
+        r = add.BoundingRectangle
+        for _ in range(2):
+            self._force_front(self.main.NativeWindowHandle, maximize=True, pin=True)
+            pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+            time.sleep(2.0)
+            dlg = self._item_dlg(retries=2)
+            if dlg is not None:
+                break
+        else:
+            return {"ok": False, "batch": batch, "msg": "没弹出『明细保存』窗"}
+
+        self._force_front(dlg.NativeWindowHandle, maximize=False, pin=True)
+        time.sleep(0.4)
+        steps = []
+        if book:
+            steps.append(("存货档案", self._item_pick_books(dlg, book)))
+        steps.append(("批次", self._item_set_text(dlg, "tBatch", batch)))
+        steps.append(("等级", self._item_set_text(dlg, "tGrade", str(item.get("grade") or ""))))
+        steps.append(("打印名称", self._item_set_text(dlg, "tPrintName", remark)))
+        steps.append(("打印规格", self._item_set_text(dlg, "tPrintStd", spec)))
+        steps.append(("品牌", self._item_set_text(dlg, "tCBrand", str(item.get("brand") or ""))))
+        steps.append(("单股双股", self._item_set_combo(dlg, "tTwins", "单股")))
+        steps.append(("重量单位", self._item_set_combo(dlg, "tUnitM", "KG")))
+        steps.append(("件数单位", self._item_set_combo(dlg, "tUnitS", "包")))
+        if fw:
+            steps.append(("单位换算", self._item_set_text(dlg, "tProportion", fw)))
+        bad = [n for n, ok in steps if not ok]
+        if bad:
+            try:
+                dlg.GetWindowPattern().Close()
+            except Exception:
+                pass
+            return {"ok": False, "batch": batch,
+                    "msg": "档案字段没填上：" + "、".join(bad) + "（请手工新建该批号档案）"}
+
+        # 保存并关闭：物理点击失败再试 UIA Invoke
+        self._force_front(dlg.NativeWindowHandle, maximize=False, pin=True)
+        save_btn = dlg.ButtonControl(searchDepth=14, Name="保存并关闭")
+        gone = False
+        for attempt in range(3):
+            if save_btn.Exists(1):
+                rr = save_btn.BoundingRectangle
+                pyautogui.click((rr.left + rr.right) // 2, (rr.top + rr.bottom) // 2)
+            time.sleep(2.5)
+            h = find_window_by_title(self.ITEM_DLG_TITLE)
+            if not h:
+                gone = True
+                break
+            try:
+                save_btn.GetInvokePattern().Invoke()
+                time.sleep(1.5)
+            except Exception:
+                pass
+        if not gone and find_window_by_title(self.ITEM_DLG_TITLE):
+            # 可能有提示框（重复/必填），读一下再关
+            msg = "保存后『明细保存』窗仍在，可能字段校验未通过"
+            return {"ok": False, "batch": batch, "msg": msg}
+
+        self._force_front(self.main.NativeWindowHandle, maximize=True)
+        return {"ok": True, "batch": batch, "msg": f"已新建存货档案 {book} / 批次 {batch}"}
+
+    # ==================== 打开已有单 · 比对改单（采购/调拨共用） ====================
+    @staticmethod
+    def _norm_batch(v) -> str:
+        return re.sub(r"\s+", "", str(v or "")).upper()
+
+    def _list_doc_rows(self, list_name=None) -> list:
+        """枚举列表可视行，返回 [{row, doc_no, batch, pieces, weight, status, detail_rect}]。"""
+        list_name = list_name or self.LIST_NAME
+        child = self._find_mdi_child(list_name)
+        if child is None:
+            return []
+        raw = {}
+        def walk(x, d=0):
+            if d > 14:
+                return
+            try:
+                if x.ControlTypeName == "DataItemControl":
+                    m = re.match(r"^(.+?)\s*row\s*(\d+)\s*$", (x.Name or "").strip())
+                    if m:
+                        col, rn = m.group(1).strip(), int(m.group(2))
+                        try:
+                            val = x.GetValuePattern().Value
+                        except Exception:
+                            val = None
+                        raw.setdefault(rn, {})[col] = {"value": val, "rect": x.BoundingRectangle}
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(child)
+        rows = []
+        for rn, cols in raw.items():
+            def g(col):
+                v = cols.get(col, {})
+                return v.get("value"), v.get("rect")
+            doc_no, _ = g("单据号")
+            batch, _ = g("批号")
+            pieces, _ = g("件数")
+            weight, _ = g("重量")
+            status, _ = g("单据状态")
+            supplier, _ = g("供应商")
+            _, detail_rect = g("详情")
+            rows.append({"row": rn, "doc_no": doc_no, "batch": batch,
+                         "pieces": self._to_float(pieces), "weight": self._to_float(weight),
+                         "status": status, "supplier": supplier, "detail_rect": detail_rect})
+        return rows
+
+    def unapprove(self):
+        """对已审核单点工具栏『弃审』，取消审核以便修改。"""
+        self._click_toolbar_button("弃审", "toolbar_unapprove")
+        time.sleep(0.6)
+        self._shot("unapproved")
+        print("  [弃审] 已取消审核，可修改单据。")
+
+    def match_doc_by_supplier(self, supplier: str):
+        """在今日已有单据里按供应商（厂家）匹配一张；命中返回行 dict，否则 None。
+        同厂家新增批号规格时并入这张单，不另起新单。"""
+        want = self._norm(supplier)
+        for r in self._list_doc_rows():
+            if self._norm(r.get("supplier")) == want:
+                return r
+        return None
+
+    def open_existing_doc(self, doc_no: str = None) -> dict:
+        """打开列表里已有入库单（默认今日第一张）；若已审核先弃审。返回命中行信息。"""
+        import pyautogui
+        self.navigate_to(self.LIST_NAME)
+        time.sleep(1.0)
+        _child = self._find_mdi_child(self.LIST_NAME)
+        if _child is not None:
+            # 从别的列表切过来时本页签可能在后台，不前置的话点击会落到前台另一张表上、开不了单据窗
+            self._force_front(_child.NativeWindowHandle, maximize=False)
+            time.sleep(0.4)
+        rows = self._list_doc_rows()
+        if not rows:
+            raise RuntimeError("列表里没有可打开的入库单")
+        target = None
+        if doc_no:
+            for r in rows:
+                if str(r["doc_no"] or "").strip() == str(doc_no).strip():
+                    target = r
+                    break
+        else:
+            target = rows[0]
+        if target is None:
+            raise RuntimeError(f"列表里找不到单据 {doc_no}")
+        rect = target["detail_rect"]
+        if rect is None:
+            raise RuntimeError("未取到详情链接矩形")
+        pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+        time.sleep(2.0)
+        self.doc_hwnd = self._find_child_hwnd(self.DOC_TITLE)
+        if not self.doc_hwnd:
+            raise RuntimeError("点详情后未打开单据窗")
+        self._force_front(self.doc_hwnd, maximize=False)
+        time.sleep(0.4)
+        self.current_doc = target["doc_no"]
+        if target["status"] and "审核通过" in str(target["status"]):
+            print(f"  单据 {target['doc_no']} 已审核，先弃审")
+            self.unapprove()
+        return target
+
+    def _adjust_row(self, cols: dict, item: dict):
+        """把已有明细行的件数/重量改成清单值，回读该行控件校验。"""
+        rect = cols["批号"]["rect"]
+        qy = (rect.top + rect.bottom) // 2
+        want_p = self._to_float(item["pieces"])
+        want_w = self._to_float(item["weight"])
+        cur_p = self._to_float(cols.get("件数", {}).get("value"))
+        cur_w = self._to_float(cols.get("重量", {}).get("value"))
+        if cur_p is None or abs(cur_p - want_p) > 1e-6:
+            pstr = str(int(want_p)) if float(want_p).is_integer() else f"{want_p}"
+            self._set_cell_qty(cols["件数"]["rect"], pstr)
+            time.sleep(0.35)
+        if want_w and (cur_w is None or abs(cur_w - want_w) > 1e-4):
+            wstr = f"{want_w:.2f}".rstrip("0").rstrip(".")
+            self._fill_qty(self.anc["in_weight_col_x"], qy, wstr)
+            time.sleep(0.35)
+        # 回读原行控件（不按批号重新遍历，避免同批号 AA/A 串到邻行）
+        pc = cols.get("件数", {}).get("control")
+        wc = cols.get("重量", {}).get("control")
+        ap = aw = None
+        try:
+            ap = self._to_float(pc.GetValuePattern().Value)
+        except Exception:
+            pass
+        try:
+            aw = self._to_float(wc.GetValuePattern().Value)
+        except Exception:
+            pass
+        ok = (ap is not None and abs(ap - want_p) < 1e-6
+              and aw is not None and abs(aw - want_w) < 1e-4)
+        print(f"  [比对] {item['batch_no']} {item.get('grade')}: 件数 {cur_p}→{ap} "
+              f"重量 {cur_w}→{aw} {'OK' if ok else '不符!'}")
+        if not ok:
+            self.warnings.append(f"批次 {item['batch_no']} 改后回读件数/重量不符，请人工复核")
+
+    def reconcile_doc(self, items: list):
+        """按清单比对已有单：批号+等级定位行；同批号改件数重量，缺行补录，多余批号告警。"""
+        existing = self._detail_cells()
+        exist_rows = []
+        for rn, cols in existing.items():
+            bv = cols.get("批号")
+            if not bv:
+                continue
+            exist_rows.append({
+                "rn": rn, "cols": cols,
+                "batch": self._norm_batch(bv["value"]),
+                "grade": str(cols.get("等级", {}).get("value") or "").strip(),
+            })
+        used = [False] * len(exist_rows)
+        for item in items:
+            k = self._norm_batch(item["batch_no"])
+            g = str(item.get("grade") or "").strip()
+            # 优先批号+等级匹配，找不到再退回批号匹配；已用行不再复用
+            idx = None
+            for i, r in enumerate(exist_rows):
+                if not used[i] and r["batch"] == k and self._grade_eq(r["grade"], g):
+                    idx = i
+                    break
+            if idx is None:
+                for i, r in enumerate(exist_rows):
+                    if not used[i] and r["batch"] == k:
+                        idx = i
+                        break
+            if idx is None:
+                print(f"  [补录] 旧单无 {item['batch_no']}，新增明细行")
+                self.enter_one_inbound(item, 0)
+                continue
+            used[idx] = True
+            self._adjust_row(exist_rows[idx]["cols"], item)
+        for i, r in enumerate(exist_rows):
+            if not used[i]:
+                bv = r["cols"].get("批号", {}).get("value")
+                self.warnings.append(f"旧单存在清单未含的批号 {bv}，请人工核对是否删除")
+
+    def audit_inbound(self, items: list) -> dict:
+        """录入后自检：回读当前单明细，按 批号+等级 匹配清单，核对件数/重量。
+        返回 {doc, ok, mismatch, missing, extra}，供录入完成后汇总报告不符项。"""
+        existing = self._detail_cells()
+        want_slot = ((self.full_cfg or {}).get("fixed_outbound", {}).get("slot")
+                     or (self.full_cfg or {}).get("inbound_warehouse")
+                     or "华茂原料仓库-玻璃厂")
+        doc_rows = []
+        for cols in existing.values():
+            b = cols.get("批号", {}).get("value")
+            if not b or not str(b).strip():
+                continue  # 跳过空白网格行
+            g = cols.get("等级", {}).get("value")
+            p = self._to_float(cols.get("件数", {}).get("value"))
+            w = self._to_float(cols.get("重量", {}).get("value"))
+            sv = cols.get("货位", {}).get("value")
+            doc_rows.append({"batch": self._norm_batch(b), "grade": str(g or "").strip(),
+                             "pieces": p, "weight": w, "slot": str(sv or ""), "cols": cols})
+        used = [False] * len(doc_rows)
+        ok, mismatch, missing, extra = [], [], [], []
+        for item in items:
+            k = self._norm_batch(item["batch_no"])
+            want_p = self._to_float(item.get("pieces"))
+            want_w = self._to_float(item.get("weight"))
+            want_g = str(item.get("grade") or "").strip()
+            idx = None
+            for i, d in enumerate(doc_rows):
+                if not used[i] and d["batch"] == k and d["grade"] == want_g:
+                    idx = i; break
+            if idx is None:
+                for i, d in enumerate(doc_rows):
+                    if not used[i] and d["batch"] == k:
+                        idx = i; break
+            if idx is None:
+                missing.append({"batch": item["batch_no"], "grade": item.get("grade", ""),
+                                "pieces": want_p, "weight": want_w})
+                continue
+            used[idx] = True
+            d = doc_rows[idx]
+            p_ok = d["pieces"] is not None and abs(d["pieces"] - want_p) < 1e-6
+            w_ok = (want_w is None or want_w <= 0 or
+                    (d["weight"] is not None and abs(d["weight"] - want_w) <= max(0.02 * want_w, 0.01)))
+            slot_ok = (not want_slot) or (want_slot in d["slot"])
+            if p_ok and w_ok and slot_ok:
+                ok.append(item)
+            else:
+                mismatch.append({"batch": item["batch_no"], "grade": item.get("grade", ""),
+                                 "doc_pieces": d["pieces"], "want_pieces": want_p,
+                                 "doc_weight": d["weight"], "want_weight": want_w,
+                                 "doc_slot": d["slot"], "want_slot": want_slot,
+                                 "slot_ok": slot_ok})
+        for i, d in enumerate(doc_rows):
+            if not used[i]:
+                extra.append({"batch": d["batch"], "grade": d["grade"],
+                              "pieces": d["pieces"], "weight": d["weight"], "slot": d["slot"]})
+        return {"doc": doc_rows, "ok": ok, "mismatch": mismatch,
+                "missing": missing, "extra": extra}
+
+    def _fill_slot_row(self, row: dict, slot_name: str, tag: str = "") -> bool:
+        """对已定位到的明细行填货位（下拉选指定货位并回读）。row 为该行 cols。"""
+        import pyautogui
+        if "货位" not in row:
+            self.warnings.append("未定位到货位格，请手工选货位")
+            return False
+        slot_rect = row["货位"]["rect"]
+        cur = str(row["货位"].get("value") or "")
+        if slot_name in cur:
+            print(f"    [货位] {tag} 已是 {cur}")
+            return True
+        cy = (slot_rect.top + slot_rect.bottom) // 2
+        cx = (slot_rect.left + slot_rect.right) // 2
+        # 实测：单击货位格中心即展开内联下拉；Alt+↓ 反而会收起下拉，勿用。
+        pyautogui.click(cx, cy)
+        self._t_sleep("slot_open")
+        self._shot(f"slot_open_{tag}")
+        # 下拉选项是自绘 TreeItem（表头“货位名”在其上一行）。用 UIA 定位节点真实
+        # 矩形再点，避免按偏移算 Y 落空；找不到再回退到格底下方一行的坐标。
+        opt_rect = self._find_slot_tree_item()
+        if opt_rect is not None:
+            ox, oy = (opt_rect.left + opt_rect.right) // 2, (opt_rect.top + opt_rect.bottom) // 2
+        else:
+            ox, oy = cx, slot_rect.bottom + 30
+        pyautogui.click(ox, oy)
+        self._t_sleep("slot_pick")
+        # 选中后回车确认并点同行件数格失焦，把值提交进行数据源（否则保存会丢）
+        pyautogui.press("enter")
+        self._t_sleep("slot_pick")
+        fz = row.get("件数")
+        if fz is not None:
+            fr = fz["rect"]
+            pyautogui.click((fr.left + fr.right) // 2, (fr.top + fr.bottom) // 2)
+            self._t_sleep("slot_pick")
+        self._shot(f"slot_pick_{tag}")
+        # 回读确认
+        got = ""
+        for rn, cols in self._detail_cells().items():
+            bv = cols.get("批号")
+            if bv is not None and tag in re.sub(r"\s+", "", str(bv["value"] or "")).upper():
+                got = str(cols.get("货位", {}).get("value") or "")
+                if slot_name in got:
+                    print(f"    [货位] {tag} 货位={got}")
+                    self._t_report("slot_open", True); self._t_report("slot_pick", True)
+                    return True
+        self.warnings.append(f"批次 {tag} 货位未选中（当前 {got or '空'}），请手工补")
+        self._t_report("slot_open", False); self._t_report("slot_pick", False)
+        return False
+
+    def _find_slot_tree_item(self):
+        """在当前单据窗里找货位下拉的 TreeItem 节点，返回其 BoundingRectangle。"""
+        try:
+            import uiautomation as ua
+            win = ua.ControlFromHandle(self.doc_hwnd)
+            found = []
+            def walk(x):
+                if found:
+                    return
+                try:
+                    if x.ControlTypeName == "TreeItemControl":
+                        found.append(x.BoundingRectangle)
+                        return
+                    for ch in x.GetChildren():
+                        walk(ch)
+                except Exception:
+                    pass
+            walk(win)
+            return found[0] if found else None
+        except Exception:
+            return None
+
+    def _fill_slot(self, batch_no: str, slot_name: str) -> bool:
+        """按批号定位明细行并填货位（入库/调拨入库都要选）。"""
+        cells = self._detail_cells()
+        row = None
+        for rn, cols in cells.items():
+            bv = cols.get("批号")
+            if bv is not None and batch_no in re.sub(r"\s+", "", str(bv["value"] or "")).upper():
+                row = cols
+                break
+        if row is None:
+            self.warnings.append(f"批次 {batch_no} 未定位到货位格，请手工选货位")
+            return False
+        return self._fill_slot_row(row, slot_name, batch_no)
+
+    def close_doc(self):
+        if self.doc_hwnd:
+            self._close_win(self.doc_hwnd)
+            self.doc_hwnd = None
+
+
+class PocTransferClient(PocInboundClient):
+    """调拨入库（其它入库·调拨转入）写单。
+
+    与采购入库的差异：
+    - 列表走『原料其它入库列表』，单据窗标题『原料入库-其他』；
+    - 新增空白单默认 入库类型=调拨入库、入库打印=原料调拨入库单、调入仓=玻璃厂，均无需再选；
+    - 基础信息只需补 操作人 与 调拨出库仓库（调出仓按来源：抱古/狮子山）；无供应商；
+    - 明细弹窗搜批号→勾选→确认带回→填件数，复用父类 enter_one_inbound。
+    """
+
+    LIST_NAME = "原料其它入库列表"
+    DOC_TITLE = "原料入库-其他"
+    DLG_TITLE = "查询"
+
+    def __init__(self, cfg: dict, anchors: dict, full_cfg: dict = None):
+        super().__init__(cfg, anchors, full_cfg)
+        # 拷贝一份锚点，避免改动全局；调拨单明细列布局与采购单不同，覆盖件数/重量列中心 X
+        self.anc = dict(anchors)
+        self.anc["in_qty_col_x"] = 1617
+        self.anc["in_weight_col_x"] = 1812
+        anch = (self.full_cfg or {}).get("anchors", {}).get("transfer_doc", {})
+        self.doc_anc = anch
+        # 扁平化工具栏坐标，供 _click_toolbar_button 兜底；transfer_doc 未配 toolbar 时借其它入库单坐标
+        tb = anch.get("toolbar", {})
+        if not tb:
+            tb = (self.full_cfg or {}).get("anchors", {}).get("other_in_doc", {}).get("toolbar", {})
+        for _key in ("save", "approve", "unapprove"):
+            if _key in tb:
+                self.doc_anc[f"toolbar_{_key}"] = tuple(tb[_key])
+
+    # ---- 参照弹窗选一行：match(名称)->bool；exact=False 时按包含匹配 ----
+    def _pick_transfer_ref(self, open_btn, match, label: str, exact: bool = False) -> bool:
+        import pyautogui
+        pyautogui.click(*open_btn)
+        self._t_wait("ref_popup", lambda: self._topmost_popup() is not None, timeout=2.5)
+        pop = self._topmost_popup()
+        if pop is None:
+            self.warnings.append(f"「{label}」参照弹窗未弹出，请手工补选")
+            self._t_report("ref_popup", False)
+            return False
+        rows = self._popup_rows(pop)
+        hit = None
+        names = []
+        for i, r in enumerate(rows):
+            raw = r.get("名称", {}).get("value")
+            name = str(raw or "").strip()
+            names.append(name)
+            if not name:
+                continue
+            ok = (name == str(match).strip()) if exact else match(name)
+            if ok:
+                hit = i
+                break
+        print(f"  [{label}] 参照可见档: {names}")
+        if hit is None:
+            try:
+                cancel = pop.ButtonControl(searchDepth=8, Name="取消")
+                if cancel.Exists(0.5):
+                    cancel.Click()
+                else:
+                    pyautogui.press("escape")
+            except Exception:
+                pyautogui.press("escape")
+            time.sleep(0.4)
+            self.warnings.append(f"「{label}」参照里没找到匹配项，可见档: {names}，请手工补选")
+            self._t_report("ref_popup", False)
+            return False
+        self._dblclick_row(pop, hit)
+        self._wait_popup_close(1.5)
+        chosen = rows[hit].get("名称", {}).get("value")
+        print(f"  {label}已选：{chosen}")
+        self._t_report("ref_popup", True)
+        return True
+
+    # ---- 开一张新的调拨入库单 ----
+    def open_new_transfer(self, out_wh: str):
+        import pyautogui
+
+        # 只清残留单据窗/弹窗，保留已有列表页签（不关闭列表工作区）
+        self._close_doc_windows()
+        self._force_front(self.main.NativeWindowHandle, maximize=True)
+        time.sleep(0.4)
+
+        self.navigate_to(self.LIST_NAME)
+        child = self._find_mdi_child(self.LIST_NAME)
+        if child is None:
+            raise RuntimeError(f"未打开『{self.LIST_NAME}』列表页")
+        self._force_front(child.NativeWindowHandle, maximize=False)
+        time.sleep(0.4)
+
+        add = self.full_cfg["anchors"]["list_add_btn"][self.LIST_NAME]
+        pyautogui.click(*add)
+        time.sleep(2.0)
+        self.doc_hwnd = self._wait_win(self.DOC_TITLE, 4.0)
+        if not self.doc_hwnd:
+            raise RuntimeError("点【新增】后没弹出『原料入库-其他』调拨单据窗")
+        self._force_front(self.doc_hwnd, maximize=False)
+        time.sleep(0.4)
+        pyautogui.click(960, 540)  # 点空白处让焦点落在单据上
+        time.sleep(0.2)
+
+        anch = self.doc_anc
+        operator = (self.full_cfg or {}).get("fixed_outbound", {}).get("operator", "玻璃厂生产公用")
+        if operator:
+            self._pick_transfer_ref(anch["operator_open_btn"],
+                                    lambda n: operator in n, "操作人")
+        if out_wh:
+            wh_suffix = out_wh.split("-")[-1] if "-" in out_wh else out_wh
+            self._pick_transfer_ref(
+                anch["out_warehouse_open_btn"],
+                lambda n: ("原料仓库" in n) and (wh_suffix in n),
+                "调拨出库仓库")
+        self._clear_remark()
+        self._shot("transfer_doc_open")
+        return True
+
+    # ---- 录一条明细：复用父类弹窗带回/填件数；补货位；调拨单重量不自动带出时手填 ----
+    def enter_one_inbound(self, item: dict, line_no: int):
+        super().enter_one_inbound(item, line_no)
+        want_w = self._to_float(item.get("weight"))
+        if not (want_w and want_w > 0):
+            return
+        got_w = self._read_in_weight(item.get("batch_no"))
+        if got_w is not None and abs(got_w) >= 1e-9:
+            return  # 重量已自动带出，无需手填
+        rect = self._find_batch_row_rect(item.get("batch_no"))
+        if rect is None:
+            self.warnings.append(f"批次 {item.get('batch_no')} 未定位到明细行，重量请手工补")
+            return
+        qy = (rect.top + rect.bottom) // 2
+        wstr = f"{want_w:.2f}".rstrip("0").rstrip(".")
+        self._fill_qty(self.anc["in_weight_col_x"], qy, wstr)
+        time.sleep(0.4)
+        self._shot(f"transfer_weight_{line_no}")
+        after = self._read_in_weight(item.get("batch_no"))
+        print(f"    [重量手填] {item.get('batch_no')} 重量={after}（清单 {want_w}）")
+        # 手填成功后，移除父类在重量自动带出前产生的“重量不符”时序告警
+        batch = item.get("batch_no")
+        self.warnings = [w for w in self.warnings if not (batch and batch in w and "重量" in w)]
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=DEFAULT_CFG)
+    ap.add_argument("--excel", help="覆盖配置里的 Excel 路径")
+    ap.add_argument("--sheet", help="覆盖页签名")
+    ap.add_argument("--apply", action="store_true", help="真正连接 POC 操作（默认空跑）")
+    ap.add_argument("--save", action="store_true", help="录入后保存单据")
+    ap.add_argument("--approve", action="store_true", help="保存后审核（高风险）")
+    ap.add_argument("--limit", type=int, default=0, help="只录前 N 条（试录用，0=全部）")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    if args.excel:
+        cfg["excel_path"] = args.excel
+    if args.sheet:
+        cfg["sheet_name"] = args.sheet
+    rt = cfg["runtime"]
+    rt["dry_run"] = not args.apply
+    rt["save_document"] = args.save
+    rt["approve_document"] = args.approve
+
+    if not os.path.exists(cfg["excel_path"]):
+        print(f"[阻塞] 找不到出库表文件：{cfg['excel_path']}")
+        sys.exit(2)
+
+    rows = read_outbound_rows(cfg)
+    if args.limit > 0:
+        rows = rows[:args.limit]
+
+    print(f"共解析到 {len(rows)} 条待出库明细：")
+    tp = tw = 0.0
+    for x in rows:
+        print(f"  行{x['row']:>3} {x['brand']:<8} 批号={x['batch_no']:<18} "
+              f"件数={x['pieces']:<6} 重量={x['weight']:<10} {x['spec']} {x['grade']} {x['remark']}")
+        tp += x["pieces"] or 0; tw += x["weight"] or 0
+    print(f"合计：件数 {tp:.2f}，重量 {tw:.2f}")
+
+    checklist = os.path.join(HERE, "出库核对清单.csv")
+    export_checklist(rows, checklist)
+    print(f"核对清单已导出：{checklist}")
+
+    if rt["dry_run"]:
+        print("\n[空跑结束] 未连接 POC。核对清单无误后，先 --apply --limit 1 试录一条。")
+        return
+
+    client = PocClient(rt, ANCHORS, full_cfg=cfg)
+    client.attach()
+    client.open_new_outbound()
+    for i, item in enumerate(rows, 1):
+        client.enter_one(item, i)
+    client.save()
+    client.approve()
+    print("\n[完成] 流程结束。")
+
+
+if __name__ == "__main__":
+    main()

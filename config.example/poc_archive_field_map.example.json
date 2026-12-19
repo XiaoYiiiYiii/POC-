@@ -1,0 +1,31 @@
+{
+  "_说明": "批号/规格自动建档的字段映射。可手工维护；库存表某列没配时用 defaults 兜底。",
+  "fields": {
+    "规格": "spec",
+    "批号": "batch_no",
+    "等级": "grade",
+    "品牌": "brand",
+    "备注": "remark",
+    "件数": "pieces",
+    "重量": "weight",
+    "仓位": "location"
+  },
+  "luster_by_remark": {
+    "半消光": "半消光",
+    "全消光": "全消光",
+    "扁平": "扁平",
+    "阳离子": "阳离子",
+    "大有光": "大有光",
+    "大有光阳离子": "大有光阳离子",
+    "半消光圆孔": "半消光圆孔"
+  },
+  "default_luster": "半消光",
+  "defaults": {
+    "twins": "单股",
+    "unit_weight": "KG",
+    "unit_pieces": "包",
+    "print_name": "",
+    "lock_grade": ""
+  },
+  "_定重说明": "等级 AA/AAA（含过AA）才填『单位换算』= 重量 ÷ 件数；B/C/A 级不填。"
+}

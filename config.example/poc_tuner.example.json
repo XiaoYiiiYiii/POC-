@@ -1,0 +1,51 @@
+{
+  "in_dlg_open": {
+    "delay": 1.6,
+    "floor": 0.3,
+    "cap": 1.6,
+    "hits": 32,
+    "miss": 13
+  },
+  "in_search": {
+    "delay": 1.6,
+    "floor": 0.35,
+    "cap": 1.6,
+    "hits": 5,
+    "miss": 36
+  },
+  "in_check": {
+    "delay": 0.3,
+    "floor": 0.15,
+    "cap": 0.8,
+    "hits": 0,
+    "miss": 0
+  },
+  "in_confirm": {
+    "delay": 1.6,
+    "floor": 0.3,
+    "cap": 1.6,
+    "hits": 38,
+    "miss": 0
+  },
+  "slot_open": {
+    "delay": 0.9408795655116802,
+    "floor": 0.25,
+    "cap": 1.2,
+    "hits": 5,
+    "miss": 3
+  },
+  "slot_pick": {
+    "delay": 0.7960793548646401,
+    "floor": 0.2,
+    "cap": 1.0,
+    "hits": 5,
+    "miss": 3
+  },
+  "ref_popup": {
+    "delay": 1.6,
+    "floor": 0.35,
+    "cap": 1.6,
+    "hits": 2,
+    "miss": 2
+  }
+}

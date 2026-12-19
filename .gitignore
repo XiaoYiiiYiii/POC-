@@ -1,0 +1,30 @@
+# ===== 本机配置（真实文件统一放 data/，绝不入库）=====
+/data/
+poc_outbound_config.json
+poc_supplier_map.json
+poc_ledger.json
+poc_tuner.json
+poc_archive_field_map.json
+poc_adjust_ledger.json
+poc_details_cache.json
+
+# ===== 运行产物 =====
+*.csv
+*.log
+*.err
+*.png
+*.jpg
+__pycache__/
+*.pyc
+debug_shots/
+@AutomationLog.txt
+
+# ===== 备份与一次性探测脚本 =====
+*.bak
+*.bak*
+_*.py
+
+# ===== 系统垃圾 =====
+Thumbs.db
+desktop.ini
+.DS_Store

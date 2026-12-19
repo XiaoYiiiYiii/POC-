@@ -1,0 +1,6 @@
+# 统一换行，避免跨电脑 clone 后 bat 变 LF 导致命令执行异常
+*.py    text eol=lf
+*.md    text eol=lf
+*.json  text eol=lf
+*.txt   text eol=lf
+*.bat   text eol=crlf
