@@ -49,6 +49,19 @@ except Exception:
 DEFAULT_CFG = _cfg_path("poc_outbound_config.json")
 DEBUG_DIR = os.path.join(HERE, "debug_shots")
 
+
+class StockReadIncompleteError(RuntimeError):
+    """POC『原料库存查询』读取不完整（行号/合计对不上或没读到底）。
+    界面必须禁用『执行补平』并提示手动导入 POC 导出表。"""
+
+    def __init__(self, msg, info=None):
+        super().__init__(msg)
+        self.info = info or {}
+
+
+class AdjustDocOpenError(RuntimeError):
+    """补平单据窗未能弹出（已按包含式标题匹配 + 超时 + 重试）。"""
+
 # ---------- 坐标锚点（按 1920×1080、POC 最大化实测；分辨率变化需重校） ----------
 ANCHORS = {
     "menu_direct": (1021, 347),     # 圆形菜单“直接出库”（文字中心，最大化 1920×1080 实测）
@@ -206,7 +219,7 @@ def export_checklist(rows, out_path: str):
 
 
 # ---------- Win32 按标题找窗口 ----------
-def find_window_by_title(title: str):
+def find_window_by_title(title: str, contains: bool = False):
     user32 = ctypes.windll.user32
     found = []
     EP = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -217,7 +230,8 @@ def find_window_by_title(title: str):
             if n > 0:
                 buf = ctypes.create_unicode_buffer(n + 1)
                 user32.GetWindowTextW(hwnd, buf, n + 1)
-                if buf.value == title:
+                hit = (title in buf.value) if contains else (buf.value == title)
+                if hit:
                     found.append(hwnd)
         return True
 
@@ -238,6 +252,9 @@ class PocClient:
         self.doc_anc = anchors.get("out_doc", {})   # 单据基础信息锚点（入库子类会换成 in_doc）
         self.tuner = AdaptiveTuner()
         self.doc_date = ""      # 单据日期强校验口径（助手选定的业务日期），空表示不校验
+        # 库存读取结果诊断（read_stock 写入；界面据此展示完整性信息）
+        self.stock_read_ok = None
+        self.stock_read_info = {}
 
     # ---- 基础 ----
     def attach(self):
@@ -512,14 +529,17 @@ class PocClient:
         return target
 
     def _find_child_hwnd(self, title: str):
-        """按标题取窗口句柄：优先在主窗 UIA 树内找 MDI 子窗（单据窗常是主窗子窗，
-        EnumWindows 顶层枚举取不到），找不到再回退顶层枚举。"""
-        child = self._find_mdi_child(title)
-        if child is not None and child.NativeWindowHandle:
-            h = child.NativeWindowHandle
-            if ctypes.windll.user32.IsWindow(h):
-                return h
-        return find_window_by_title(title)
+        """按标题取窗口句柄：优先在主窗 UIA 树内找 MDI 子窗（先精确、再包含式模糊匹配，
+        POC 单据窗标题常带后缀），找不到再回退顶层枚举（精确 → 包含式）。"""
+        for child in (self._find_mdi_child(title), self._find_child(title)):
+            if child is not None and child.NativeWindowHandle:
+                h = child.NativeWindowHandle
+                if ctypes.windll.user32.IsWindow(h):
+                    return h
+        h = find_window_by_title(title)
+        if h:
+            return h
+        return find_window_by_title(title, contains=True)
 
     def _click_btn_in(self, scope, name: str):
         btn = scope.ButtonControl(searchDepth=10, Name=name)
@@ -845,36 +865,212 @@ class PocClient:
         pyautogui.press("escape"); time.sleep(0.3)
 
 
-    def _ensure_stock_warehouse(self):
-        """校验仓库为玻璃厂；不符则点参照打开按钮（选仓参照弹窗待实测补全）。"""
-        sq = (self.full_cfg or {}).get("anchors", {}).get("stock_query", {})
-        keyword = sq.get("warehouse_keyword", "玻璃厂")
-        child = self._find_child("库存查询")
-        if child is None:
-            return
-        edit = None
-        def find_edit(ctrl, depth=0):
-            nonlocal edit
-            if depth > 10 or edit:
+    @staticmethod
+    def _find_desc(ctrl, ctype=None, name=None, aid=None, contains=False, depth=12):
+        """在 ctrl 子树里找第一个满足类型/名称/AutomationId 条件的控件；找不到返回 None。"""
+        hit = None
+
+        def walk(x, d=0):
+            nonlocal hit
+            if d > depth or hit is not None:
                 return
             try:
-                if ctrl.ControlTypeName == "EditControl" and "华茂" in (ctrl.Name or ""):
-                    edit = ctrl; return
-                for ch in ctrl.GetChildren():
-                    find_edit(ch, depth + 1)
+                if ctype is None or x.ControlTypeName == ctype:
+                    nm = x.Name or ""
+                    ok_name = True if name is None else ((name in nm) if contains else (nm == name))
+                    ok_aid = True if aid is None else (x.AutomationId == aid)
+                    if ok_name and ok_aid:
+                        hit = x
+                        return
+                for k in x.GetChildren():
+                    walk(k, d + 1)
             except Exception:
                 pass
-        find_edit(child)
-        if edit is not None and keyword not in (edit.Name or ""):
-            ox, oy = sq.get("warehouse_open_btn") or [283, 270]
-            import pyautogui
-            pyautogui.click(ox, oy); time.sleep(0.8)
-            print("  仓库非玻璃厂，已打开参照（选仓动作待实测）")
+        if ctrl is not None:
+            walk(ctrl)
+        return hit
+
+    def _stock_child(self):
+        """当前『原料库存查询』MDI 子窗；没有返回 None。"""
+        return self._find_child("库存查询")
+
+    def _stock_edit_value(self, edit) -> str:
+        """读编辑框当前值（优先 ValuePattern，回退 Name）。"""
+        if edit is None:
+            return ""
+        try:
+            v = edit.GetValuePattern().Value
+            if v is not None:
+                return str(v)
+        except Exception:
+            pass
+        return str(getattr(edit, "Name", "") or "")
+
+    def _clear_stock_filter_edit(self, child, aid: str, label: str, log):
+        """清空库存查询的某个筛选编辑框（存货分类/存货名称/搜索文本）；清不掉直接报错，绝不带旧条件继续查。"""
+        import pyautogui
+        edit = self._find_desc(child, "EditControl", aid=aid)
+        if edit is None:
+            return True
+        val = self._stock_edit_value(edit).strip()
+        if not val:
+            return True
+        # 1) 优先 ValuePattern 置空
+        try:
+            edit.GetValuePattern().SetValue("")
+            time.sleep(0.15)
+        except Exception:
+            pass
+        if not self._stock_edit_value(edit).strip():
+            log(f"  [筛选复位] 已清空{label}（原值={val!r}）")
+            return True
+        # 2) 点编辑框右侧的清除按钮(X)
+        try:
+            r = edit.BoundingRectangle
+            y = (r.top + r.bottom) // 2
+            for dx in (22, 30, 14):
+                x = r.right + dx
+                c = self.ua.ControlFromPoint(x, y)
+                if c is not None and c.ControlTypeName == "ButtonControl" and not (c.Name or "").strip():
+                    pyautogui.click(x, y)
+                    time.sleep(0.2)
+                    if not self._stock_edit_value(edit).strip():
+                        log(f"  [筛选复位] 已清空{label}（原值={val!r}）")
+                        return True
+        except Exception:
+            pass
+        # 3) 兜底：点进编辑框 Ctrl+A 删除
+        try:
+            r = edit.BoundingRectangle
+            pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+            time.sleep(0.15)
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.08)
+            pyautogui.press("delete")
+            time.sleep(0.15)
+        except Exception:
+            pass
+        left = self._stock_edit_value(edit).strip()
+        if left:
+            raise RuntimeError(f"库存查询筛选条件「{label}」清不掉（当前仍为 {left!r}），"
+                               f"请先在 POC 手工清空后再读")
+        log(f"  [筛选复位] 已清空{label}（原值={val!r}）")
+        return True
+
+    def _ensure_stock_checkbox(self, child, aid: str, want: int, label: str, log):
+        """把库存查询复选框（显示零库存 / 按生产日期）复位到指定勾选状态（1 勾选 / 0 取消）。"""
+        import pyautogui
+        box = self._find_desc(child, "CheckBoxControl", aid=aid)
+        if box is None:
+            return
+        try:
+            st = int(box.GetTogglePattern().ToggleState)
+        except Exception:
+            return
+        if st == want:
+            return
+        r = box.BoundingRectangle
+        pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        time.sleep(0.25)
+        try:
+            st2 = int(box.GetTogglePattern().ToggleState)
+        except Exception:
+            st2 = want
+        if st2 != want:
+            raise RuntimeError(f"库存查询「{label}」复选框状态复位失败，已停止读取")
+        log(f"  [筛选复位] 「{label}」已{'勾选' if want else '取消勾选'}")
+
+    def _ensure_stock_warehouse(self, child=None, log=None):
+        """校验库存查询『仓库』筛选为玻璃厂仓库；不是就停止读取并明确提示，绝不拿错仓数据比对。"""
+        log = log or print
+        sq = (self.full_cfg or {}).get("anchors", {}).get("stock_query", {})
+        warehouse = sq.get("warehouse", "华茂原料仓库-玻璃厂")
+        keyword = sq.get("warehouse_keyword", "玻璃厂")
+        child = child or self._stock_child()
+        if child is None:
+            raise RuntimeError("未打开「原料库存查询」页面")
+        edit = self._find_desc(child, "EditControl", aid="tWare")
+        cur = self._stock_edit_value(edit).strip()
+        if keyword in cur:
+            return True
+        raise RuntimeError(f"库存查询仓库筛选不是「{warehouse}」（当前={cur or '空'!r}），"
+                           f"已停止读取：请先在 POC 里把仓库选为「{warehouse}」再重试")
+
+    def _reset_stock_filters(self, child=None, log=None):
+        """读取前把『原料库存查询』筛选条件复位到与导出表同口径：
+        仓库=华茂原料仓库-玻璃厂；存货分类/存货名称/搜索文本清空；
+        不勾『显示零库存』『按生产日期』（这两项勾了会和导出表口径不一致）。"""
+        import pyautogui
+        log = log or print
+        child = child or self._stock_child()
+        if child is None:
+            raise RuntimeError("未打开「原料库存查询」页面")
+        self._ensure_stock_warehouse(child, log)
+        self._clear_stock_filter_edit(child, "tType", "存货分类", log)
+        self._clear_stock_filter_edit(child, "tBookS", "存货名称", log)
+        self._clear_stock_filter_edit(child, "teFind", "搜索文本", log)
+        # 搜索框自带『清除』按钮，文本若还在再点一次保险
+        te = self._find_desc(child, "EditControl", aid="teFind")
+        if te is not None and self._stock_edit_value(te).strip():
+            bt = self._find_desc(child, "ButtonControl", aid="btClear")
+            if bt is not None:
+                r = bt.BoundingRectangle
+                if r.right > r.left:
+                    pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                    time.sleep(0.25)
+            if self._stock_edit_value(te).strip():
+                raise RuntimeError("库存查询搜索框清不掉，已停止读取")
+        self._ensure_stock_checkbox(child, "checkStock", 0, "显示零库存", log)
+        self._ensure_stock_checkbox(child, "checkByDate", 0, "按生产日期", log)
+        return True
+
+    def _read_stock_footer_totals(self, child=None):
+        """读库存列表底部『合计栏』的件数/重量汇总（POC 自己算的全表合计，用来校验有没有读全）。
+        取不到返回 (None, None)。"""
+        child = child or self._stock_child()
+        if child is None:
+            return None, None
+        fp = self._find_desc(child, "CustomControl", name="Footer Panel")
+        if fp is None:
+            return None, None
+        pcs = wt = None
+        for k in fp.GetChildren():
+            try:
+                nm = (k.Name or "").strip()
+                if nm not in ("件数", "重量"):
+                    continue
+                v = None
+                try:
+                    v = k.GetValuePattern().Value
+                except Exception:
+                    v = None
+                if v is None or str(v).strip() == "":
+                    try:
+                        v = k.GetLegacyIAccessiblePattern().Value
+                    except Exception:
+                        v = None
+                if v is None or str(v).strip() == "":
+                    continue
+                num = self._to_float(v)
+                if nm == "件数":
+                    pcs = num
+                else:
+                    wt = num
+            except Exception:
+                continue
+        return pcs, wt
 
     def _read_stock_page(self):
-        """读当前可视行，返回 [(行号, 批号, 件数, 重量), ...]。"""
-        child = self._find_child("库存查询")
-        scope = child or self.main
+        """读当前可视屏的库存行，返回 [(绝对行号, 批号, 件数, 重量, 全行单元格dict), ...]。
+
+        实测（POC V3.2.3）：DevExpress 网格的 DataItem 名称是『列名 row 绝对行号』，
+        行号从 0 起、整个列表连续编号、不随滚动重置（滚一行后首行变 row 1）；
+        单元格文本放在 ValuePattern（部分列在 LegacyIAccessible）里。"""
+        child = self._stock_child()
+        if child is None:
+            return []
+        panel = self._find_desc(child, "CustomControl", name="数据面板")
+        scope = panel or child
         cells = {}
 
         def collect(ctrl, depth=0):
@@ -894,109 +1090,226 @@ class PocClient:
                             val = ctrl.GetValuePattern().Value
                         except Exception:
                             val = None
+                        if val in (None, ""):
+                            try:
+                                val = ctrl.GetLegacyIAccessiblePattern().Value
+                            except Exception:
+                                pass
                         cells.setdefault(idx, {})[col] = val
                 for ch in ctrl.GetChildren():
                     collect(ch, depth + 1)
             except Exception:
                 pass
         collect(scope)
-
         rows = []
-        for idx, r in cells.items():
+        for idx in sorted(cells):
+            r = cells[idx]
             batch = r.get("批号")
+            batch = str(batch).strip() if batch is not None else ""
             if not batch:
                 continue
-            rows.append((idx, str(batch).strip(), self._to_float(r.get("件数")),
-                         self._to_float(r.get("重量"))))
+            rows.append((idx, batch, self._to_float(r.get("件数")), self._to_float(r.get("重量")), r))
         return rows
 
-    def _stock_next_row(self) -> None:
-        """坐标点击『向下一行』逐行下移。
-
-        DevExpress 按钮在 grid 刷新后 UIA 引用会失效（Invoke/Click 变空操作），
-        因此这里直接用固定坐标鼠标点击，不依赖 UIA 按钮对象。"""
-        self.main.SetActive()
-        time.sleep(0.1)
-        sq = (self.full_cfg or {}).get("anchors", {}).get("stock_query", {})
-        nx, ny = sq.get("next_row_btn") or [1133, 585]
+    def _stock_scroll_page(self, child=None) -> bool:
+        """点库存列表纵向滚动条的『下一页』翻一屏（实测每屏下移约 16 行）。
+        已到底（按钮不可见/矩形为空）返回 False。"""
         import pyautogui
-        pyautogui.click(nx, ny)
-        time.sleep(0.3)
+        child = child or self._stock_child()
+        if child is None:
+            return False
+        btn = self._find_desc(child, "ButtonControl", name="下一页")
+        if btn is None:
+            return False
+        try:
+            r = btn.BoundingRectangle
+            if r.right <= r.left or r.bottom <= r.top:
+                return False
+            pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+            return True
+        except Exception:
+            return False
 
-    def read_stock(self) -> dict:
-        """读取前固定步骤（用户定）：
-        1. 先关闭已打开的旧『原料库存查询』页签，重新点进列表以刷新最新库存；
-        2. 仓库=华茂原料仓库-玻璃厂；3. 点【搜索】；4. 逐行读 批号/件数/重量。
-        注意：列表为分页+虚拟滚动，UIA 仅枚举当前可视行；全量遍历的滚动/翻页
-        逻辑待在真实页面实测补全（当前只读当前可视屏）。
-        返回 {批号: {"pieces": float, "weight": float}}。
-        """
-        # 1) 关闭旧页签 → 重进刷新
-        self._close_mdi_child("库存查询")
-        self.navigate_to("原料库存查询")
-        time.sleep(1.0)
-
-        # 2) 校验/选择仓库玻璃厂
-        self._ensure_stock_warehouse()
+    def _stock_go_top(self, child=None) -> None:
+        """把焦点切回库存表格并 Ctrl+Home 回到首行（搜索后可能停在原来的滚动位置）。"""
+        import pyautogui
+        child = child or self._stock_child()
+        if child is None:
+            return
+        panel = self._find_desc(child, "CustomControl", name="数据面板")
+        try:
+            if panel is not None:
+                r = panel.BoundingRectangle
+                pyautogui.click(r.left + 120, r.top + 30)
+            else:
+                child.SetActive()
+        except Exception:
+            pass
+        time.sleep(0.15)
+        pyautogui.hotkey("ctrl", "home")
         time.sleep(0.4)
 
-        # 3) 点【搜索】刷新查询结果
-        child = self._find_child("库存查询")
-        if child is not None:
-            search = child.ButtonControl(searchDepth=10, Name="搜索")
-            if search.Exists(1):
-                search.Click(); time.sleep(1.0)
-
-        # 4) 逐行滚动遍历：按物理行号去重（重叠行不重复加），再按批号聚合累加；
-        #    行号最大值连续不增长即到底
-        stock = {}
-        seen_rows = set()
-        prev_max = -1
+    def _stock_read_once(self, log):
+        """执行一次完整库存读取：复位筛选 → 搜索 → 回顶逐屏滚到底 → 汇总校验。
+        返回 (stock, info, problems)；problems 为空才算读全。"""
+        import pyautogui
+        child = self._stock_child()
+        if child is None:
+            return None, {}, ["未找到「原料库存查询」页面"]
+        self._reset_stock_filters(child, log)
+        bt = self._find_desc(child, "ButtonControl", aid="btFind")
+        if bt is None:
+            raise RuntimeError("库存查询页未找到『搜索』按钮")
+        r = bt.BoundingRectangle
+        pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        time.sleep(0.8)
+        child = self._stock_child() or child
+        # 等列表刷新稳定：连续两次读到相同首行（最多约 4 秒）
+        last_first = None
+        for _ in range(10):
+            pg = self._read_stock_page()
+            first = pg[0][1] if pg else None
+            if pg and first == last_first:
+                break
+            last_first = first
+            time.sleep(0.4)
+        foot_pcs, foot_wt = self._read_stock_footer_totals(child)
+        # 回到首行：搜索不会把滚动条归零，必须 Ctrl+Home
+        self._stock_go_top(child)
+        allrows = {}
+        prev_sig = None
         stall = 0
-        max_stall = 3
-        steps = 0
-        max_steps = 2000
-        while True:
-            rows = self._read_stock_page()
-            time.sleep(0.15)  # 等异步渲染补全刚进入可视区的行，再读一遍合并
-            rows2 = self._read_stock_page()
-            seen_idx = {i for i, _, _, _ in rows}
-            for r in rows2:
-                if r[0] not in seen_idx:
-                    rows.append(r); seen_idx.add(r[0])
-
-            idxs = [i for i, _, _, _ in rows]
-            cur_max = max(idxs) if idxs else -1
-            new = 0
-            for idx, batch, pcs, wt in rows:
-                if not batch:
-                    continue
-                batch = batch.upper().strip()
-                if idx in seen_rows:  # 同一物理行滚动重叠，不重复计
-                    continue
-                seen_rows.add(idx)
-                if batch not in stock:
-                    stock[batch] = {"pieces": 0.0, "weight": 0.0}
-                    new += 1
-                stock[batch]["pieces"] += pcs
-                stock[batch]["weight"] += wt
-
-            if cur_max == prev_max:
+        for step in range(80):
+            p1 = self._read_stock_page()
+            time.sleep(0.18)
+            p2 = self._read_stock_page()
+            pg = {rr[0]: rr for rr in p1}
+            pg.update({rr[0]: rr for rr in p2})
+            allrows.update(pg)
+            sig = tuple(sorted(pg))
+            if not pg or sig == prev_sig:
                 stall += 1
             else:
                 stall = 0
-            prev_max = cur_max
-            steps += 1
-            if steps % 20 == 1:
-                print(f"  遍历第{steps}步，行号max={cur_max}，累计批号 {len(stock)}，本屏新增 {new}，停滞 {stall}")
-            if stall >= max_stall:
-                print(f"  行号连续 {max_stall} 屏未增长，判定到底（共 {steps} 步，最大行号 {cur_max}）")
+            prev_sig = sig
+            if stall >= 2:
                 break
-            if steps > max_steps:
-                print("  达到最大步数上限，停止遍历")
+            if not self._stock_scroll_page(child):
+                # 『下一页』不见了 = 已滚到底；再读一屏收尾
+                time.sleep(0.25)
+                for rr in self._read_stock_page():
+                    allrows.setdefault(rr[0], rr)
                 break
-            self._stock_next_row()
-        return stock
+            time.sleep(0.4)
+
+        idxs = sorted(allrows)
+        n_rows = len(idxs)
+        max_idx = idxs[-1] if idxs else -1
+        missing_idx = [i for i in range(max_idx + 1) if i not in allrows] if idxs else []
+        sum_pcs = round(sum(rr[2] for rr in allrows.values()), 2)
+        sum_wt = round(sum(rr[3] for rr in allrows.values()), 2)
+        # 按批号聚合（同批号多等级合成一条，与 read_poc_export 口径一致）
+        stock = {}
+        for idx in idxs:
+            _, batch, pcs, wt, cells = allrows[idx]
+            b = batch.strip().upper()
+            if b not in stock:
+                stock[b] = {"pieces": 0.0, "weight": 0.0, "unit_weight": None, "brand": ""}
+            stock[b]["pieces"] += pcs
+            stock[b]["weight"] += wt
+            unit = self._to_float(cells.get("单件重"))
+            if unit > 0 and stock[b]["unit_weight"] is None:
+                stock[b]["unit_weight"] = round(unit, 2)
+            brand = str(cells.get("品牌") or "").strip()
+            if brand and not stock[b]["brand"]:
+                stock[b]["brand"] = brand
+        for v in stock.values():
+            v["pieces"] = round(v["pieces"], 2)
+            v["weight"] = round(v["weight"], 2)
+
+        info = {"rows": n_rows, "max_idx": max_idx, "missing_idx": len(missing_idx),
+                "batches": len(stock), "sum_pieces": sum_pcs, "sum_weight": sum_wt,
+                "footer_pieces": foot_pcs, "footer_weight": foot_wt}
+        problems = []
+        if n_rows == 0:
+            problems.append("未读到任何库存行")
+        if idxs and idxs[0] != 0:
+            problems.append(f"行号不是从 0 开始（首行号={idxs[0]}），可能漏读开头")
+        if missing_idx:
+            problems.append(f"行号不连续，缺 {len(missing_idx)} 行（如 {missing_idx[:5]}）")
+        if foot_pcs is None or foot_wt is None:
+            problems.append("未读到列表底部合计（件数/重量），无法确认是否读全")
+        else:
+            if abs(sum_pcs - foot_pcs) > 0.01:
+                problems.append(f"件数合计对不上：读到 {sum_pcs}，列表底部合计 {foot_pcs}")
+            tol_w = max(0.05, abs(foot_wt) * 1e-6)
+            if abs(sum_wt - foot_wt) > tol_w:
+                problems.append(f"重量合计对不上：读到 {sum_wt}，列表底部合计 {foot_wt}")
+        return stock, info, problems
+
+    def read_stock(self, retries: int = 3, log=None) -> dict:
+        """读取 POC『原料库存查询』全量库存（筛选复位 + 滚动到底 + 合计校验 + 自动重试）。
+
+        每次尝试：关旧页签重进 → 复位筛选（仓库=玻璃厂；清空存货分类/名称/搜索文本；
+        取消『显示零库存』『按生产日期』）→ 点【搜索】→ Ctrl+Home 回顶 → 点滚动条『下一页』
+        逐屏滚到底（按绝对行号去重）→ 校验行号 0..N 连续无缺、累计件数/重量 == 列表底部合计栏。
+
+        校验不过自动重试（默认 3 次）；仍不完整抛 StockReadIncompleteError（界面据此禁用
+        『执行补平』并提示手动导入 POC 导出表）。
+        返回 {批号: {"pieces", "weight", "unit_weight", "brand"}}（与 read_poc_export 同结构）。
+        """
+        log = log or print
+        retries = max(1, int(retries))
+        last_problems, last_info = [], {}
+        self.stock_read_ok = False
+        self.stock_read_info = {}
+        for attempt in range(1, retries + 1):
+            try:
+                self._close_mdi_child("库存查询")
+                self.navigate_to("原料库存查询")
+                t0 = time.time()
+                child = None
+                for _ in range(40):
+                    child = self._stock_child()
+                    if child is not None and self._find_desc(child, "ButtonControl", aid="btFind") is not None:
+                        break
+                    time.sleep(0.25)
+                if child is None:
+                    raise RuntimeError("未打开「原料库存查询」页面")
+                time.sleep(0.5)
+                log(f"  [库存读取] 第 {attempt}/{retries} 次：复位筛选→搜索→滚动到底→核对底部合计…")
+                stock, info, problems = self._stock_read_once(log)
+                info["attempts"] = attempt
+                info["elapsed"] = round(time.time() - t0, 1)
+                self.stock_read_info = dict(info)
+                if not problems:
+                    self.stock_read_ok = True
+                    log(f"  [库存读取] 第 {attempt} 次成功：{info['rows']} 行 / {info['batches']} 个批号，"
+                        f"合计 {info['sum_pieces']} 件 / {info['sum_weight']} kg，"
+                        f"与列表底部合计（{info['footer_pieces']} 件 / {info['footer_weight']} kg）一致，"
+                        f"耗时 {info['elapsed']}s")
+                    return stock
+                last_problems, last_info = problems, info
+                log(f"  [库存读取] 第 {attempt}/{retries} 次不完整：{'；'.join(problems)}"
+                    f"（读到 {info.get('rows', 0)} 行 / {info.get('batches', 0)} 个批号）")
+            except StockReadIncompleteError:
+                raise
+            except Exception as e:
+                last_problems = [f"{type(e).__name__}: {e}"]
+                last_info = {}
+                log(f"  [库存读取] 第 {attempt}/{retries} 次异常：{type(e).__name__}: {e}")
+            time.sleep(0.6)
+
+        self.stock_read_ok = False
+        info = dict(last_info)
+        info["problems"] = list(last_problems)
+        info["attempts"] = retries
+        self.stock_read_info = info
+        msg = (f"POC 库存读取不完整（已自动重试 {retries} 次）：" + "；".join(str(p) for p in last_problems)
+               + f"。读到 {info.get('rows', 0)} 行 / {info.get('batches', 0)} 个批号。"
+               + "已禁止用该结果做补平：请在 POC『原料库存查询』页点【导出】，"
+                 "再点本工具『导入 POC 导出表』手动导入导出表。")
+        raise StockReadIncompleteError(msg, info)
 
     # ---- 单据明细回读（录后自审用）----
     # 剪贴板整行列序：货位 类别 存货名称 规格 批号 等级 品牌 单件重 件数 重量 备注 生产日期
@@ -2006,43 +2319,112 @@ class PocClient:
         pyautogui.click((l + r) // 2, (t + b) // 2)
         time.sleep(0.2)
 
-    def open_adjust_doc(self, kind: str):
-        """打开一张其他入库(补入)/其他出库(调减)单，选好操作人与类型。kind: inbound/outbound。"""
+    def _doc_window_alive(self, win) -> bool:
+        """判断 UIA 窗口控件句柄是否仍然有效。"""
+        try:
+            h = win.NativeWindowHandle
+            return bool(h) and bool(ctypes.windll.user32.IsWindow(h))
+        except Exception:
+            return False
+
+    def _wait_adjust_doc(self, win_title: str, timeout: float = 8.0):
+        """等补平单据窗弹出：超时轮询 + 标题包含式模糊匹配（POC 单据窗标题常带后缀），
+        且要求窗口句柄有效。找到返回窗口控件，超时返回 None。"""
+        box = {}
+
+        def probe():
+            w = self._find_child(win_title)
+            if w is not None and self._doc_window_alive(w):
+                box["win"] = w
+                return True
+            h = find_window_by_title(win_title) or find_window_by_title(win_title, contains=True)
+            if h and ctypes.windll.user32.IsWindow(h):
+                box["hwnd"] = h
+                return True
+            return False
+
+        if self._wait(probe, timeout, interval=0.25):
+            if "win" in box:
+                return box["win"]
+            if "hwnd" in box:
+                try:
+                    return self.ua.ControlFromHandle(box["hwnd"])
+                except Exception:
+                    return None
+        return None
+
+    def open_adjust_doc(self, kind: str, attempts: int = 3, wait_sec: float = 8.0,
+                        on_fail_shot=None):
+        """打开一张其他入库(补入)/其他出库(调减)单，选好操作人与类型。kind: inbound/outbound。
+
+        等待单据窗弹出：超时轮询 + 包含式模糊标题匹配（POC 标题常带后缀），失败自动重试
+        attempts 次；每次失败回调 on_fail_shot(原因) 留证。全部失败抛 AdjustDocOpenError，
+        由上层把当前条目标失败、跳过继续下一条。
+        """
         import pyautogui
         is_in = kind == "inbound"
         anch_key = "other_in_doc" if is_in else "other_out_doc"
         anch = self.full_cfg["anchors"][anch_key]
         list_name = "原料其它入库列表" if is_in else "原料其它出库列表"
+        win_title = anch["window_title"]
+        last_err = ""
+        attempts = max(1, int(attempts))
+        for attempt in range(1, attempts + 1):
+            self.adjust_doc = None
+            self.doc_hwnd = None
+            try:
+                self._close_doc_windows()
+                self.navigate_to(list_name)
+                child = self._find_mdi_child(list_name)
+                if child is None:
+                    for _ in range(16):
+                        time.sleep(0.25)
+                        child = self._find_mdi_child(list_name)
+                        if child is not None:
+                            break
+                if child is None:
+                    raise RuntimeError(f"未打开『{list_name}』页面")
+                # 从别的列表切过来时本页签可能在后台，不前置点新增会落到前台另一张表、单据窗弹不出来
+                self._force_front(child.NativeWindowHandle, maximize=False)
+                time.sleep(0.4)
+                child.SetActive()
+                time.sleep(self._step())
 
-        self._close_doc_windows()
-        self.navigate_to(list_name)
-        child = self._find_mdi_child(list_name)
-        if child is None:
-            raise RuntimeError(f"未打开『{list_name}』页面")
-        # 从别的列表切过来时本页签可能在后台，不前置点新增会落到前台另一张表、单据窗弹不出来
-        self._force_front(child.NativeWindowHandle, maximize=False)
-        time.sleep(0.4)
-        child.SetActive(); time.sleep(self._step())
+                add = self.full_cfg["anchors"]["list_add_btn"][list_name]
+                pyautogui.click(*add)
+                doc = self._wait_adjust_doc(win_title, timeout=wait_sec)
+                if doc is None:
+                    raise RuntimeError(f"未弹出单据窗『{win_title}』"
+                                       f"（等待 {wait_sec:.0f}s 超时，第 {attempt}/{attempts} 次）")
 
-        add = self.full_cfg["anchors"]["list_add_btn"][list_name]
-        pyautogui.click(*add)
-        if not self._wait_child(anch["window_title"], 5.0):
-            raise RuntimeError(f"未弹出单据窗『{anch['window_title']}』")
+                doc.SetActive()
+                time.sleep(self._step())
+                self.adjust_doc = doc
+                self.doc_hwnd = doc.NativeWindowHandle
+                self.adjust_anch = anch
+                self.adjust_kind = kind
+                self._adjust_line = 0
 
-        doc = self._find_child(anch["window_title"])
-        doc.SetActive(); time.sleep(self._step())
-
-        self.adjust_doc = doc
-        self.doc_hwnd = doc.NativeWindowHandle
-        self.adjust_anch = anch
-        self.adjust_kind = kind
-        self._adjust_line = 0
-
-        self._pick_adjust_operator(anch)
-        self._pick_adjust_type(anch, kind)
-        self._ensure_adjust_date()
-        self._shot(f"adjust_{kind}_open")
-        return anch
+                self._pick_adjust_operator(anch)
+                self._pick_adjust_type(anch, kind)
+                self._ensure_adjust_date()
+                self._shot(f"adjust_{kind}_open")
+                print(f"  单据窗已打开：{doc.Name}（第 {attempt} 次成功）")
+                return anch
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                print(f"  [补平开单] 第 {attempt}/{attempts} 次失败：{last_err}")
+                try:
+                    if callable(on_fail_shot):
+                        on_fail_shot(f"开单失败_第{attempt}次：{last_err}")
+                except Exception:
+                    pass
+                try:
+                    self._close_doc_windows()
+                except Exception:
+                    pass
+                time.sleep(0.8)
+        raise AdjustDocOpenError(f"未弹出单据窗『{win_title}』（已重试 {attempts} 次）：{last_err}")
 
     # ---- 补平单的日期/数量强校验 ----
     def _ensure_adjust_date(self):
@@ -2399,6 +2781,39 @@ class PocClient:
                          "pieces": self._to_float(pieces), "weight": self._to_float(weight),
                          "status": status, "supplier": supplier, "detail_rect": detail_rect})
         return rows
+
+    def list_unapproved_adjust(self, kind: str) -> dict:
+        """开单前防重：查『原料其它入库列表/原料其它出库列表』里同方向的未审核单明细。
+        返回 {批号(upper): [{"doc_no","status","pieces"}, ...]}。
+        状态含『审核通过/已审/作废/关闭/删除』的视为已完结，不计入；空状态也按未审核处理（宁可多拦）。
+        读取失败返回 {}（不阻塞流程，由调用方记日志）。"""
+        is_in = kind == "inbound"
+        list_name = "原料其它入库列表" if is_in else "原料其它出库列表"
+        try:
+            self.navigate_to(list_name)
+            time.sleep(0.8)
+            child = self._find_mdi_child(list_name)
+            if child is not None:
+                self._force_front(child.NativeWindowHandle, maximize=False)
+                time.sleep(0.3)
+            rows = self._list_doc_rows_for(list_name)
+        except Exception as e:
+            print(f"  [防重] 读取 {list_name} 失败: {type(e).__name__}: {e}")
+            return {}
+        out = {}
+        for r in rows:
+            b = self._norm_batch(r.get("batch"))
+            if not b:
+                continue
+            st = str(r.get("status") or "").strip()
+            if any(k in st for k in ("审核通过", "已审", "作废", "关闭", "删除")):
+                continue
+            out.setdefault(b, []).append({
+                "doc_no": str(r.get("doc_no") or "").strip(),
+                "status": st or "未审核(空状态)",
+                "pieces": r.get("pieces"),
+            })
+        return out
 
     def read_adjust_details(self, kind: str) -> list:
         """回读其他入库(补入)/其他出库(调减)列表今日单据明细，供录后核对。

@@ -145,6 +145,13 @@ class AssistantApp:
         # 补平：当前计划 / 失败待重跑条目（两段式执行用）
         self._adjust_plan = None
         self._adjust_fail_plan = {"inbound": [], "outbound": []}
+        self._adjust_running = False
+        # POC 库存基准是否可信：只有「导入 POC 导出表」或「界面完整回读（行号连续+合计一致+与导出表交叉核对）」才可信；
+        # 读取不完整 / 与导出表差异过大 / 补平后重读失败 → 一票否决，直接禁用『执行补平』。
+        self.poc_stock_valid = False
+        self.poc_stock_source = ""          # "export" 导出表 / "poc_ui" 界面完整回读
+        self.poc_stock_invalid_reason = ""
+        self._stock_busy = False
         self.poc_export_var = tk.StringVar()
         self.sort_col = None
         self.sort_reverse = False
@@ -717,7 +724,8 @@ class AssistantApp:
         bar.pack(fill="x", **pad)
         ttk.Button(bar, text="刷新", command=self.refresh_all).pack(side="left", padx=6)
         ttk.Button(bar, text="读取表格结存", command=self.read_balance).pack(side="left", padx=6)
-        ttk.Button(bar, text="从 POC 取库存", command=self.fetch_poc_stock).pack(side="left", padx=6)
+        self.fetch_btn = ttk.Button(bar, text="从 POC 取库存", command=self.fetch_poc_stock)
+        self.fetch_btn.pack(side="left", padx=6)
         ttk.Button(bar, text="导入 POC 导出表", command=self.import_poc_export).pack(side="left", padx=6)
         ttk.Button(bar, text="重新比对", command=self.reconcile).pack(side="left", padx=6)
         ttk.Button(bar, text="生成补平清单", command=self.build_adjust).pack(side="left", padx=6)
@@ -731,17 +739,19 @@ class AssistantApp:
         adjf = ttk.LabelFrame(parent, text="连接 POC 补平（默认空跑，不碰 POC）")
         adjf.pack(fill="x", **pad)
         self.adj_apply_var = tk.BooleanVar(value=False)
-        self.adj_save_var = tk.BooleanVar(value=False)
+        # 默认只保存草稿、不自动审核（审核需二次确认并强制先保存）
+        self.adj_save_var = tk.BooleanVar(value=True)
         self.adj_approve_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(adjf, text="连接 POC 补平", variable=self.adj_apply_var).pack(side="left", padx=8)
         ttk.Checkbutton(adjf, text="保存草稿(待审核)", variable=self.adj_save_var).pack(side="left", padx=8)
-        ttk.Checkbutton(adjf, text="审核(高风险)", variable=self.adj_approve_var).pack(side="left", padx=8)
-        self.adj_btn = ttk.Button(adjf, text="执行补平", command=self.start_adjust)
+        ttk.Checkbutton(adjf, text="审核(高风险)", variable=self.adj_approve_var,
+                        command=self._on_approve_toggle).pack(side="left", padx=8)
+        self.adj_btn = ttk.Button(adjf, text="执行补平", command=self.start_adjust, state="disabled")
         self.adj_btn.pack(side="left", padx=12)
         self.retry_btn = ttk.Button(adjf, text="重跑失败条目", command=self.retry_failed_adjust,
                                     state="disabled")
         self.retry_btn.pack(side="left", padx=6)
-        self.adj_stat = tk.StringVar(value="")
+        self.adj_stat = tk.StringVar(value="⛔ 禁止补平：POC 库存尚未完整读取/导入导出表")
         ttk.Label(adjf, textvariable=self.adj_stat, foreground="#b00").pack(side="left", padx=10)
 
         bf = ttk.Frame(parent)
@@ -2029,7 +2039,11 @@ class AssistantApp:
         if ep and os.path.exists(ep):
             try:
                 self.poc_stock = core.read_poc_export(ep)
+                self.poc_stock_valid = True
+                self.poc_stock_source = "export"
+                self.poc_stock_invalid_reason = ""
                 self.cfg["poc_export_path"] = ep
+                self._update_adjust_buttons()
             except Exception as e:
                 self._log(f"读取 POC 导出表失败（厂家反查跳过）: {e}")
 
@@ -2294,6 +2308,9 @@ class AssistantApp:
         if ep and os.path.exists(ep):
             try:
                 self.poc_stock = core.read_poc_export(ep)
+                self.poc_stock_valid = True
+                self.poc_stock_source = "export"
+                self.poc_stock_invalid_reason = ""
                 self.cfg["poc_export_path"] = ep
                 self._save_cfg()
                 self._log(f"已重读 POC 导出表：{len(self.poc_stock)} 批号")
@@ -2307,23 +2324,146 @@ class AssistantApp:
         # 3) 重新比对
         self.reconcile()
 
+    # ---------- POC 库存完整性校验（禁止不完整数据补平） ----------
+    def _on_approve_toggle(self):
+        """审核是高风险管理动作：勾选必须二次确认，且必须先勾『保存草稿』。"""
+        if not self.adj_approve_var.get():
+            return
+        if not messagebox.askyesno(
+                "高风险确认",
+                "「审核(高风险)」会让补平单在 POC 直接审核通过，界面无法撤回。\n"
+                "建议默认只保存草稿，人工复核无误后再到 POC 审核。\n\n确定要自动审核吗？"):
+            self.adj_approve_var.set(False)
+            return
+        if not self.adj_save_var.get():
+            messagebox.showwarning("提示", "审核前必须先保存单据：已同时勾选「保存草稿(待审核)」。")
+            self.adj_save_var.set(True)
+
+    def _update_adjust_buttons(self, busy: bool = False):
+        """按『POC 库存基准是否可信』刷新『执行补平』按钮和红字提示（不可信一律禁用）。"""
+        try:
+            if busy or self._adjust_running:
+                self.adj_btn.configure(state="disabled", text="补平中…")
+                return
+            if self.poc_stock_valid:
+                self.adj_btn.configure(state="normal", text="执行补平")
+                cur = self.adj_stat.get()
+                if cur.startswith(("⛔", "补平中", "正在")):
+                    self.adj_stat.set("")
+            else:
+                self.adj_btn.configure(state="disabled", text="执行补平")
+                why = self.poc_stock_invalid_reason or "POC 库存尚未完整读取/导入导出表"
+                self.adj_stat.set("⛔ 禁止补平：" + why)
+        except Exception:
+            pass
+
+    def _stock_vs_export_check(self, ui_stock: dict):
+        """界面回读结果 vs 本机 POC 导出表基准交叉核对；差异过大返回 (False, 原因)（一律禁止补平）。
+        注意：本方法会在后台线程调用，只读 self.cfg，不碰 tk 变量。"""
+        ep = str(self.cfg.get("poc_export_path", "") or "").strip()
+        if not ep or not os.path.exists(ep):
+            return True, ""
+        try:
+            ex = core.read_poc_export(ep)
+        except Exception as e:
+            self._log(f"[POC读取] 导出表基准暂时读不了（跳过交叉核对）：{e}")
+            return True, ""
+        if not ex:
+            return True, ""
+        ui_b, ex_b = set(ui_stock), set(ex)
+        missing = sorted(ex_b - ui_b)
+        extra = sorted(ui_b - ex_b)
+        limit = max(3, int(len(ex_b) * 0.10))
+        ui_pcs = sum(float(v.get("pieces") or 0) for v in ui_stock.values())
+        ex_pcs = sum(float(v.get("pieces") or 0) for v in ex.values())
+        ui_wt = sum(float(v.get("weight") or 0) for v in ui_stock.values())
+        ex_wt = sum(float(v.get("weight") or 0) for v in ex.values())
+        bad = []
+        if len(ui_b) < len(ex_b) * 0.8:
+            bad.append(f"界面回读 {len(ui_b)} 个批号，远少于导出表 {len(ex_b)} 个")
+        if len(missing) > limit:
+            bad.append(f"导出表有而界面缺 {len(missing)} 个批号（如 {', '.join(missing[:5])}），超过容忍上限 {limit}")
+        if abs(ui_pcs - ex_pcs) > max(5.0, abs(ex_pcs) * 0.02):
+            bad.append(f"件数合计差异过大（界面 {round(ui_pcs, 2)}，导出表 {round(ex_pcs, 2)}）")
+        if abs(ui_wt - ex_wt) > max(50.0, abs(ex_wt) * 0.02):
+            bad.append(f"重量合计差异过大（界面 {round(ui_wt, 2)}，导出表 {round(ex_wt, 2)}）")
+        if bad:
+            return False, "；".join(bad)
+        if missing or extra:
+            self._log(f"[POC读取] 与导出表基准交叉核对通过：缺 {len(missing)} 个、多 {len(extra)} 个，在容忍范围内")
+        else:
+            self._log(f"[POC读取] 与导出表基准交叉核对通过：{len(ex_b)} 个批号完全一致，件数/重量合计一致")
+        return True, ""
+
+    def _on_poc_read_failed(self, msg: str):
+        """UI 线程：POC 库存读取失败/不完整 → 禁用补平 + 红字提示 + 引导手动导入导出表。"""
+        self.reconcile()
+        self._update_adjust_buttons()
+        messagebox.showwarning(
+            "POC 库存读取不完整",
+            f"{msg}\n\n已禁用「执行补平」。\n"
+            f"请到 POC『原料库存查询』页点【导出】，再点本工具『导入 POC 导出表』手动导入导出表。")
+
+    def _finish_fetch_stock(self):
+        try:
+            self.fetch_btn.configure(state="normal", text="从 POC 取库存")
+        except Exception:
+            pass
+        self._update_adjust_buttons()
+
     def fetch_poc_stock(self):
-        """从 POC 原料库存查询读取结存。POC 读取方法待接入实测。"""
+        """从 POC 原料库存查询完整读取结存：复位筛选→滚动到底→核对底部合计，失败自动重试 3 次。"""
         if not self.balance_rows:
             messagebox.showinfo("提示", "请先读取表格结存")
             return
+        if self._stock_busy:
+            return
+        self._stock_busy = True
         try:
-            from poc_outbound import PocClient, ANCHORS
-            client = PocClient(self.cfg["runtime"], ANCHORS, full_cfg=self.cfg)
-            client.attach()
-            if not hasattr(client, "read_stock"):
-                raise RuntimeError("PocClient 尚未实现 read_stock()（待接入库存查询列表读取）")
-            self.poc_stock = client.read_stock()
-            self._log(f"从 POC 读取到 {len(self.poc_stock)} 条库存")
-            self.reconcile()
-        except Exception as e:
-            self._log(f"读取 POC 库存失败: {e}")
-            messagebox.showwarning("待接入", f"POC 库存读取尚未打通:\n{e}")
+            self.fetch_btn.configure(state="disabled", text="取库存中…")
+        except Exception:
+            pass
+        self.adj_stat.set("正在从 POC 完整读取库存（复位筛选→滚动到底→核对合计）…")
+        self._log("从 POC 取库存：复位筛选 → 搜索 → 逐屏滚动到底 → 与列表底部合计核对（最多 3 次）…")
+
+        def job():
+            try:
+                from poc_outbound import PocClient, ANCHORS
+                rt = dict(self.cfg["runtime"])
+                rt["dry_run"] = False
+                client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
+                client.attach()
+                stock = client.read_stock(retries=3, log=self._log)
+                info = dict(getattr(client, "stock_read_info", {}) or {})
+                self._log(f"[POC读取] 完整读全：{info.get('rows')} 行 / {len(stock)} 个批号，"
+                          f"合计 {info.get('sum_pieces')} 件 / {info.get('sum_weight')} kg，"
+                          f"底部合计 {info.get('footer_pieces')} 件 / {info.get('footer_weight')} kg（一致）")
+                # 与导出表基准交叉核对：差异过大一律禁止补平
+                ok, why = self._stock_vs_export_check(stock)
+                if not ok:
+                    self._log(f"[POC读取] 与导出表基准差异过大，禁止补平：{why}")
+                    self.poc_stock_invalid_reason = "与导出表差异过大：" + why
+                    self.poc_stock_valid = False
+                    self.poc_stock_source = ""
+                    self._ui(self._on_poc_read_failed, "界面回读与导出表差异过大：" + why)
+                    return
+                self.poc_stock = stock
+                self.poc_stock_source = "poc_ui"
+                self.poc_stock_valid = True
+                self.poc_stock_invalid_reason = ""
+                self._log(f"从 POC 读取到 {len(stock)} 个批号（完整性校验通过）")
+                self._ui(self.reconcile)
+            except Exception as e:
+                why = str(e)
+                self._log(f"[POC读取] 失败：{type(e).__name__}: {why}")
+                self.poc_stock_valid = False
+                self.poc_stock_source = ""
+                self.poc_stock_invalid_reason = why
+                self._ui(self._on_poc_read_failed, why)
+            finally:
+                self._stock_busy = False
+                self._ui(self._finish_fetch_stock)
+        threading.Thread(target=self._com_thread(job, "读取POC库存"), daemon=True).start()
 
     def _browse_poc_export(self):
         p = filedialog.askopenfilename(
@@ -2348,8 +2488,11 @@ class AssistantApp:
             return
         try:
             self.poc_stock = core.read_poc_export(path)
+            self.poc_stock_valid = True
+            self.poc_stock_source = "export"
+            self.poc_stock_invalid_reason = ""
             self.cfg["poc_export_path"] = path
-            self._log(f"已导入 POC 导出表：{os.path.basename(path)}，共 {len(self.poc_stock)} 个批号")
+            self._log(f"已导入 POC 导出表：{os.path.basename(path)}，共 {len(self.poc_stock)} 个批号（补平基准可信）")
             if self.rows:
                 self._backfill_supplier()
                 self._render()
@@ -2367,7 +2510,15 @@ class AssistantApp:
         self.diff_rows = core.diff_balance(self.balance_rows, self.poc_stock)
         self._render_diff()
         diffs = [d for d in self.diff_rows if d["direction"] != "一致"]
-        self.bal_stat.set(f"结存 {len(self.balance_rows)} 批号；差异 {len(diffs)} 条")
+        extra = ""
+        if self.poc_stock_source == "poc_ui":
+            extra = "（POC 界面完整回读）"
+        elif self.poc_stock_source == "export":
+            extra = "（POC 导出表）"
+        if not self.poc_stock_valid and self.poc_stock_invalid_reason:
+            extra += " ⚠基准不可信"
+        self.bal_stat.set(f"结存 {len(self.balance_rows)} 批号；差异 {len(diffs)} 条{extra}")
+        self._update_adjust_buttons()
 
     # 差异表列 → 数据字段，及哪些列按数值排序
     _DIFF_FIELD = {
@@ -2523,14 +2674,16 @@ class AssistantApp:
     # ---------- 补平：计划 / 预览 / 执行 ----------
     @staticmethod
     def _adjust_need_manual(x: dict, direction: str) -> bool:
-        """判断是否跳过、交人工核实。
+        """判断是否跳过、交人工核实（不自动开单）。
 
         - 无批号：无法定位，跳过。
         - 补入(inbound)：品牌/规格/等级全缺时，参照里定位不到，跳过。
-        - 调减(outbound)：POC 独有批号（表格无此批号）按批号在 POC 参照出清，
-          信息不全也允许；同批号多档歧义时由匹配环节交人工。
+        - 「表格无此批号」（POC 独有批号）：一律不进自动开单，单独列出交人工核对。
+        - 调减(outbound)：其余行按批号在 POC 参照出清；同批号多档歧义时由匹配环节交人工。
         """
         if not x.get("batch_no"):
+            return True
+        if x.get("poc_only") or x.get("note", "") == "表格无此批号":
             return True
         if direction == "inbound":
             return not (x.get("brand") or x.get("spec") or x.get("grade"))
@@ -2554,6 +2707,12 @@ class AssistantApp:
             adj_kind = "in" if kind == "inbound" else "out"
             for x in items:
                 pcs = abs(float(x.get("pieces") or 0))
+                direction_txt = "其他入库(补入)" if kind == "inbound" else "其他出库(调减)"
+                # 安全措施：『表格无此批号』(POC 独有批号) 绝不自动开单，单独列出交人工核对
+                if x.get("poc_only") or x.get("note", "") == "表格无此批号":
+                    manual.append({**x, "direction": direction_txt,
+                                   "manual_reason": "表格无此批号，需人工核对（不自动开单）"})
+                    continue
                 if pcs <= tol:
                     if x["batch_no"] not in tail_batch:
                         tail_batch.add(x["batch_no"])
@@ -2566,8 +2725,8 @@ class AssistantApp:
                         })
                     continue
                 if self._adjust_need_manual(x, kind):
-                    manual.append({**x, "direction": "其他入库(补入)" if kind == "inbound"
-                                   else "其他出库(调减)"})
+                    manual.append({**x, "direction": direction_txt,
+                                   "manual_reason": "信息不全，需人工核实"})
                     continue
                 # 先查本地补平台账：今天已经建过同样件数的单就不再重复提
                 prev = adj_ledger_get(biz_date, adj_kind, x["batch_no"], x.get("grade", "")) \
@@ -2612,6 +2771,11 @@ class AssistantApp:
                 for x in plan["outbound"]:
                     w.writerow(["其他出库(调减)", x["batch_no"], x["brand"], x["spec"],
                                 x["grade"], x["pieces"], x["weight"], x["note"]])
+                for x in plan.get("manual", []):
+                    w.writerow(["待人工·不建单", x["batch_no"], x.get("brand", ""),
+                                x.get("spec", ""), x.get("grade", ""), x.get("pieces", ""),
+                                x.get("weight", ""),
+                                x.get("manual_reason") or "需人工核对"])
         self._log(f"已导出: {path}")
 
     def _show_adjust_plan(self, plan: dict, can_execute: bool = True):
@@ -2629,10 +2793,15 @@ class AssistantApp:
         win.geometry("1080x600")
         win.transient(self.root)
 
+        manual_poc_only = [x for x in manual if str(x.get("manual_reason", "")).startswith("表格无此批号")]
         summary = (f"将新增：其他入库(补入) {len(ins)} 张 共 {ins_pcs} 件 / {ins_wt} kg；"
                    f"其他出库(调减) {len(outs)} 张 共 {outs_pcs} 件 / {outs_wt} kg\n"
-                   f"重量尾差 {len(tail)} 条【只导出，不建单】；待人工 {len(manual)} 条【跳过】"
-                   + (f"；本日台账已录 {len(done)} 条【自动跳过】" if done else ""))
+                   f"重量尾差 {len(tail)} 条【只导出，不建单】；待人工 {len(manual)} 条【跳过，不自动开单】"
+                   + (f"（其中「表格无此批号」{len(manual_poc_only)} 条，请人工核对）" if manual_poc_only else "")
+                   + (f"；本日台账已录 {len(done)} 条【自动跳过】" if done else "")
+                   + f"\n当前设置：保存草稿={self.adj_save_var.get()}，"
+                     f"自动审核={self.adj_approve_var.get()}"
+                     + ("（默认只保存草稿，不自动审核）" if not self.adj_approve_var.get() else "（高风险！）"))
         tk.Label(win, text=summary, justify="left", anchor="w",
                  font=("Microsoft YaHei", 10, "bold"), fg="#0a5").pack(fill="x", padx=10, pady=8)
 
@@ -2655,6 +2824,7 @@ class AssistantApp:
         tv.tag_configure("in", foreground="#0a5")
         tv.tag_configure("out", foreground="#b00")
         tv.tag_configure("tail", foreground="#9a6a00")
+        tv.tag_configure("manual", foreground="#b00")
         for x in ins:
             tv.insert("", "end", values=("其他入库(补入)", x["batch_no"], x["brand"], x["spec"],
                                          x["grade"], x["pieces"], x["weight"], x.get("note", "")),
@@ -2667,10 +2837,15 @@ class AssistantApp:
             tv.insert("", "end", values=("重量尾差·不建单", x["batch_no"], x["brand"], x["spec"],
                                          x["grade"], "-", x["weight"], x["reason"]), tags=("tail",))
         for x in manual:
-            tv.insert("", "end", values=("待人工·跳过", x["batch_no"], x.get("brand", ""),
+            reason = x.get("manual_reason") or "信息不全，需人工核实"
+            if reason.startswith("表格无此批号"):
+                act = "表格无此批号·待人工"
+            else:
+                act = "待人工·跳过"
+            tv.insert("", "end", values=(act, x["batch_no"], x.get("brand", ""),
                                          x.get("spec", ""), x.get("grade", ""),
                                          x.get("pieces", ""), x.get("weight", ""),
-                                         "信息不全，需人工核实"), tags=("tail",))
+                                         reason + "（不自动开单）"), tags=("manual",))
         for x in done:
             tv.insert("", "end", values=(f"{x['direction']}·已录", x["batch_no"],
                                          x.get("brand", ""), x.get("spec", ""),
@@ -2696,18 +2871,34 @@ class AssistantApp:
         ttk.Button(btns, text="关闭", command=win.destroy).pack(side="right", padx=4)
 
         def _execute():
+            if not self.poc_stock_valid:
+                messagebox.showwarning(
+                    "禁止补平",
+                    "当前 POC 库存基准不可信，已禁止补平：\n"
+                    f"{self.poc_stock_invalid_reason or '请先完整读取/导入 POC 库存'}", parent=win)
+                return
             if not self.adj_apply_var.get():
                 messagebox.showwarning(
                     "空跑模式",
                     "未勾选「连接 POC 补平」，本次只出计划、不会在 POC 建单。\n"
                     "确实要连 POC 执行请先勾上该复选框。", parent=win)
                 return
+            if self.adj_approve_var.get() and not self.adj_save_var.get():
+                messagebox.showwarning(
+                    "安全设置",
+                    "已勾选『审核』但未勾选『保存草稿』。\n审核前必须先保存单据：请先勾选『保存草稿(待审核)』，或取消『审核』。",
+                    parent=win)
+                return
+            manual_tip = f"；待人工 {len(manual)} 条不自动开单"
+            if manual_poc_only:
+                manual_tip += f"（含表格无此批号 {len(manual_poc_only)} 条）"
             if not messagebox.askyesno(
                     "确认执行补平",
                     f"即将连 POC 建单：\n其他入库(补入) {len(ins)} 张 / {ins_pcs} 件\n"
                     f"其他出库(调减) {len(outs)} 张 / {outs_pcs} 件\n"
-                    f"保存草稿={self.adj_save_var.get()}，审核={self.adj_approve_var.get()}\n"
-                    f"重量尾差 {len(tail)} 条不建单。\n\n确认执行？", parent=win):
+                    f"保存草稿={self.adj_save_var.get()}，审核={self.adj_approve_var.get()}"
+                    + ("（默认只保存草稿，不自动审核）" if not self.adj_approve_var.get() else "（高风险！）")
+                    + f"\n重量尾差 {len(tail)} 条不建单{manual_tip}。\n\n确认执行？", parent=win):
                 return
             win.destroy()
             self._do_adjust(plan)
@@ -2723,6 +2914,17 @@ class AssistantApp:
         if not self.diff_rows:
             messagebox.showinfo("提示", "请先读取结存并比对")
             return
+        # 安全闸门：POC 库存基准不可信（读取不完整 / 与导出表差异过大 / 补平后重读失败）一律禁止补平
+        if not self.poc_stock_valid:
+            why = self.poc_stock_invalid_reason or "POC 库存尚未完整读取/导入导出表"
+            self._log(f"[禁止补平] {why}")
+            self._update_adjust_buttons()
+            messagebox.showwarning(
+                "禁止补平",
+                f"当前 POC 库存基准不可信，已禁止补平：\n{why}\n\n"
+                "请点『从 POC 取库存』等完整性校验通过，或到 POC『原料库存查询』页点【导出】后"
+                "点本工具『导入 POC 导出表』。")
+            return
         self._log("生成补平计划（不建单）…")
         plan = self._build_adjust_plan()
         ins, outs, tail, manual = (plan["inbound"], plan["outbound"],
@@ -2734,15 +2936,66 @@ class AssistantApp:
         ins_pcs = round(sum(x["pieces"] for x in ins), 2)
         outs_pcs = round(sum(x["pieces"] for x in outs), 2)
         self._log(f"补平计划：补入 {len(ins)} 条/{ins_pcs} 件，调减 {len(outs)} 条/{outs_pcs} 件，"
-                  f"重量尾差 {len(tail)} 条（只导出不建单），待人工 {len(manual)} 条")
+                  f"重量尾差 {len(tail)} 条（只导出不建单），待人工 {len(manual)} 条（不自动开单）")
         self._adjust_plan = plan
         self._show_adjust_plan(plan, can_execute=True)
 
+    def _adjust_fail_shot(self, batch: str, reason: str) -> str:
+        """补平失败留证：自动截屏存到 adjust_error.log 同目录（程序根目录），
+        并把 时间/批号/原因/截图路径 追加进 adjust_error.log。返回截图路径（失败为空串）。"""
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_b = re.sub(r'[\\/:*?"<>|\s]+', "_", str(batch or "未知批号"))[:40]
+        safe_r = re.sub(r'[\\/:*?"<>|\s]+', "_", str(reason or ""))[:40]
+        path = os.path.join(HERE, f"补平失败_{stamp}_{safe_b}_{safe_r}.png")
+        try:
+            from PIL import ImageGrab
+            ImageGrab.grab().save(path)
+        except Exception as e:
+            path = ""
+            self._log(f"  [补平失败截屏失败] {type(e).__name__}: {e}")
+        try:
+            with open(os.path.join(HERE, "adjust_error.log"), "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} [补平失败] "
+                        f"批号={batch} 原因={reason} 截图={path or '(截屏失败)'}\n")
+        except Exception:
+            pass
+        return path
+
+    def _adjust_mark_done(self, kind: str, item: dict):
+        """把条目从『失败待重跑』清单移除（已成功保存 / 已按台账或未审核单跳过的都移出）。"""
+        lst = self._adjust_fail_plan.get(kind, [])
+        try:
+            lst.remove(item)
+            return
+        except ValueError:
+            pass
+        for i, x in enumerate(lst):
+            if (str(x.get("batch_no")) == str(item.get("batch_no"))
+                    and str(x.get("grade", "")) == str(item.get("grade", ""))):
+                lst.pop(i)
+                return
+
     def _do_adjust(self, plan: dict):
         """第二段：按钮置灰 + 进度反馈，后台线程里连 POC 建单（线程内做 COM 初始化）。"""
-        self.adj_btn.configure(state="disabled", text="补平中…")
+        if not self.poc_stock_valid:
+            messagebox.showwarning("禁止补平",
+                                   f"当前 POC 库存基准不可信，已禁止补平：\n{self.poc_stock_invalid_reason or ''}")
+            self._update_adjust_buttons()
+            return
+        if self.adj_approve_var.get() and not self.adj_save_var.get():
+            messagebox.showwarning("安全设置", "已勾选『审核』但未勾选『保存草稿』：审核前必须先保存单据。")
+            return
+        self._adjust_running = True
+        # 在 UI 线程拍下本次执行的开关快照，后台线程不再读 tk 变量
+        self._adjust_run_save = bool(self.adj_save_var.get())
+        self._adjust_run_approve = bool(self.adj_approve_var.get() and self._adjust_run_save)
+        self._update_adjust_buttons(busy=True)
         self.adj_stat.set("补平中… 正在连接 POC")
-        self._adjust_fail_plan = {"inbound": [], "outbound": []}
+        # 待重跑清单 = 本次计划全部条目；成功一条移出一条，任何中断/单条失败都会精确留在里面
+        self._adjust_fail_plan = {
+            "inbound": list(plan.get("inbound", [])),
+            "outbound": list(plan.get("outbound", [])),
+        }
         try:
             self.retry_btn.configure(state="disabled")
         except Exception:
@@ -2765,8 +3018,13 @@ class AssistantApp:
             from poc_outbound import PocClient, ANCHORS
             rt = dict(self.cfg["runtime"])
             rt["dry_run"] = False
-            rt["save_document"] = self.adj_save_var.get()
-            rt["approve_document"] = self.adj_approve_var.get()
+            want_save = bool(getattr(self, "_adjust_run_save", False))
+            want_approve = bool(getattr(self, "_adjust_run_approve", False)) and want_save
+            rt["save_document"] = want_save
+            # 默认只保存草稿不自动审核：未勾『保存草稿』时强制关闭审核
+            rt["approve_document"] = want_approve
+            if want_approve and not want_save:
+                self._log("[安全] 未勾选保存草稿，已强制关闭『审核』（默认只保存草稿）。")
             client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
             client.doc_date = biz_date
@@ -2799,12 +3057,32 @@ class AssistantApp:
                     return "；".join(prob) + f" {tail}".rstrip()
                 return f"已核对 {g['pieces']}件/{g['weight']}kg {tail}".strip()
 
+            def _fail_item(kind, item, reason, shot=True):
+                """标记单条失败：自动截屏（存 adjust_error.log 同目录）+ 写日志 + 留在待重跑清单里。"""
+                path = self._adjust_fail_shot(item.get("batch_no", ""), reason) if shot else ""
+                self._log(f"  [补平失败] {item.get('batch_no')}（{item.get('grade', '')}）"
+                          f"{item.get('pieces')}件：{reason}"
+                          + (f"  截图={os.path.basename(path)}" if path else ""))
+                failed.append((item["batch_no"], f"{reason}"
+                               + (f"｜截图={os.path.basename(path)}" if path else "")))
+
+            def _ensure_doc(kind, item):
+                """确保当前单据窗已打开；未打开则带重试（3 次、包含式标题匹配、超时 8s）打开。
+                每次重试失败都会截屏+记 adjust_error.log；3 次都失败抛 AdjustDocOpenError。"""
+                cur = getattr(client, "adjust_doc", None)
+                if (cur is not None and client._doc_window_alive(cur)
+                        and getattr(client, "adjust_kind", "") == kind):
+                    return
+                client.open_adjust_doc(kind, attempts=3, wait_sec=8.0,
+                                       on_fail_shot=lambda why, b=item.get("batch_no", ""):
+                                           self._adjust_fail_shot(b, why))
+
             def _process(kind, items):
                 nonlocal seq, no
                 if not items:
                     return
                 tag = "补入" if kind == "inbound" else "调减"
-                # 台账去重：今天已经补平过的批号（同方向同件数）不再重复建单
+                # 1) 台账去重：今天已经补平过的批号（同方向同件数）不再重复建单
                 keep = []
                 adj_kind = "in" if kind == "inbound" else "out"
                 for it in items:
@@ -2813,48 +3091,113 @@ class AssistantApp:
                         self._log(f"  [补平台账已存在] {it['batch_no']} {it['pieces']}件 已于 "
                                   f"{prev.get('ts')} 补平（单号 {prev.get('doc_no')}），跳过不重复建单")
                         skipped.append((it["batch_no"], f"台账已有单号 {prev.get('doc_no')}"))
+                        self._adjust_mark_done(kind, it)
                         continue
                     keep.append(it)
                 items = keep
                 if not items:
                     self._log(f"  {tag}条目全部已在台账里，跳过建单。")
                     return
-                self._log(f"开{'其他入库' if kind == 'inbound' else '其他出库'}单，录 {len(items)} 条…")
+                # 2) 防重复开单：开单前先查 POC『同方向列表』里是否已有同批号未审核单
+                try:
+                    pending = client.list_unapproved_adjust(kind)
+                except Exception as e:
+                    pending = {}
+                    self._log(f"  [防重] 查询 {tag} 列表未审核单失败（继续，但不能保证无重复）: {type(e).__name__}: {e}")
+                if pending:
+                    self._log(f"  [防重] {tag}列表发现未审核单 {len(pending)} 个批号："
+                              + "、".join(f"{b}({v[0].get('doc_no') or '无单号'})"
+                                         for b, v in list(pending.items())[:8]))
+                keep = []
+                for it in items:
+                    b = client._norm_batch(it["batch_no"])
+                    hits = pending.get(b)
+                    if hits:
+                        d0 = hits[0]
+                        self._log(f"  [防重·已有未审核单] {it['batch_no']} 已有同方向未审核单 "
+                                  f"{d0.get('doc_no') or '(无单号)'}（状态={d0.get('status')}），跳过不重复开单")
+                        skipped.append((it["batch_no"], f"已有同向未审核单 {d0.get('doc_no') or '(无单号)'}，跳过"))
+                        self._adjust_mark_done(kind, it)
+                        continue
+                    keep.append(it)
+                items = keep
+                if not items:
+                    self._log(f"  {tag}条目均已有未审核单/台账记录，跳过建单。")
+                    return
+
+                self._log(f"准备开{'其他入库' if kind == 'inbound' else '其他出库'}单，录 {len(items)} 条…")
                 client.warnings = []
-                client.open_adjust_doc(kind)     # 内含：开单后立刻写日期并回读断言
                 ok_items = []
+                doc_fail_streak = 0
                 for i, item in enumerate(items, 1):
                     seq += 1
                     msg_i = f"补平中… {seq}/{total}  {tag} {item['batch_no']} {item['pieces']}件"
                     self._ui(lambda s=msg_i: self.adj_stat.set(s))
                     self._log(f"  {tag} {i}/{len(items)}（总 {seq}/{total}）："
                               f"{item['batch_no']} {item['pieces']} 件 / {item['weight']} kg")
+                    # 2.1) 确保单据窗已打开；3 次重试仍失败 → 这一条标失败跳过，继续下一条
+                    try:
+                        _ensure_doc(kind, item)
+                        doc_fail_streak = 0
+                    except Exception as e:
+                        doc_fail_streak += 1
+                        why = f"{type(e).__name__}: {e}"
+                        _fail_item(kind, item, f"开单窗口失败→跳过本条：{why}")
+                        if doc_fail_streak >= 2:
+                            # 连续两条都开不出单据窗：剩余条目直接标失败，不再空耗时间
+                            for rest in items[i:]:
+                                _fail_item(kind, rest, f"连续开单失败，剩余条目跳过：{why}")
+                            break
+                        continue
+                    # 2.2) 录一条；单条失败只标这一条，继续跑下一条，绝不中断整批
                     try:
                         if client.add_adjust_detail(item):   # 内含 件数>0 重量>0 断言
                             ok_items.append(item)
-                            done.append(item["batch_no"])
                         else:
-                            failed.append((item["batch_no"], "参照未唯一匹配，已跳过"))
-                            self._adjust_fail_plan[kind].append(item)
+                            _fail_item(kind, item, "POC 存货参照未唯一匹配，已跳过，请人工核实")
                     except Exception as e:
                         tb = traceback.format_exc()
                         self._log(f"  单条失败 {item['batch_no']}: {type(e).__name__}: {e!r}\n{tb}")
-                        failed.append((item["batch_no"], f"{type(e).__name__}: {e!r}"))
-                        self._adjust_fail_plan[kind].append(item)
+                        _fail_item(kind, item, f"录入明细失败：{type(e).__name__}: {e}")
+                        try:
+                            # 关掉残留的存货参照弹窗，避免影响下一条
+                            popup = client._topmost_popup()
+                            if popup is not None:
+                                btn = client._popup_btn(
+                                    popup, "关闭",
+                                    (client.adjust_anch.get("detail_popup") or {}).get("close_btn"))
+                                if btn:
+                                    import pyautogui
+                                    pyautogui.click(*btn)
+                                    time.sleep(0.3)
+                        except Exception:
+                            pass
+                        continue
+
                 if ok_items:
+                    saved_ok = False
                     try:
-                        client.save_adjust()        # 保存前断言日期
+                        client.save_adjust()        # 保存前断言日期（未勾保存草稿则为空操作）
                         no = client.read_adjust_doc_no()
                         doc_nos.append(no)
-                        self._log(f"  {tag}单已保存，单号={no or '(未读到)'}")
-                        client.approve_adjust()     # 审核前断言日期
+                        self._log(f"  {tag}单已保存，单号={no or '(未读到)'}"
+                                  + ("" if client.cfg["save_document"] else "（未勾保存草稿，仅停留草稿）"))
+                        client.approve_adjust()     # 审核前断言日期；默认不勾审核=空操作
                         ledger_ok = list(ok_items)  # 关单后补单号再落台账
+                        saved_ok = True
                     except Exception as e:
                         tb = traceback.format_exc()
                         self._log(f"  保存/审核失败: {type(e).__name__}: {e!r}\n{tb}")
-                        failed.extend([(x["batch_no"], "保存/审核未完成") for x in ok_items])
-                        self._adjust_fail_plan[kind].extend(ok_items)
+                        ledger_ok = []
+                        for x in ok_items:
+                            _fail_item(kind, x, f"保存/审核未完成：{type(e).__name__}: {e}", shot=False)
                         ok_items = []
+                    if saved_ok:
+                        for x in ok_items:
+                            done.append(x["batch_no"])
+                            self._adjust_mark_done(kind, x)
+                else:
+                    ledger_ok = []
                 client.close_adjust_doc()
                 # 单据窗读不到单号时，用列表（批号+件数）兜底，台账里必须留下单号
                 if ledger_ok and not no:
@@ -2903,19 +3246,23 @@ class AssistantApp:
             _process("outbound", outs)
 
             msg = (f"补平结束：成功 {len(done)} 条，失败 {len(failed)} 条，"
-                   f"台账已存在跳过 {len(skipped)} 条，"
+                   f"台账已有/已有未审核单跳过 {len(skipped)} 条，"
                    f"重量尾差 {len(plan['weight_tail'])} 条未处理。")
             if doc_nos:
                 msg += "\n单号：" + "、".join(n or "(未读到)" for n in doc_nos)
             if skipped:
                 msg += "\n跳过：" + "、".join(f"{b}（{r}）" for b, r in skipped)
             if failed:
-                msg += "\n" + "\n".join(f"  · {b}：{r}" for b, r in failed)
+                msg += "\n失败明细（截图与原因已记入 adjust_error.log）：\n" + "\n".join(
+                    f"  · {b}：{r}" for b, r in failed)
             if checks:
                 bad = [c for c in checks if not c[1].startswith("已核对")]
                 msg += f"\n回读核对 {len(checks)} 条，相符 {len(checks) - len(bad)} 条，待查 {len(bad)} 条。"
                 if bad:
                     msg += "\n" + "\n".join(f"  · {b}：{r}" for b, r in bad)
+            n_rem = sum(len(v) for v in self._adjust_fail_plan.values())
+            if n_rem:
+                msg += f"\n\n还有 {n_rem} 条未完成/失败，可点『重跑失败条目』只重跑这些行。"
             self._log(msg)
             self._ui(lambda: messagebox.showinfo("补平完成", msg))
         except Exception as e:
@@ -2929,27 +3276,36 @@ class AssistantApp:
             self._log(f"[补平失败] {why}\n{type(e).__name__}: {e!r}\n{tb}")
             try:
                 with open(os.path.join(HERE, "adjust_error.log"), "a", encoding="utf-8") as f:
-                    f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n" + tb + "\n\n")
+                    f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n" + tb + "\n\n")
             except Exception:
                 pass
-            self._ui(lambda: messagebox.showerror(
+            rem = [x for k in ("inbound", "outbound") for x in self._adjust_fail_plan.get(k, [])]
+            if rem:
+                self._log(f"[补平中断] 剩余 {len(rem)} 条未完成，已保留在『重跑失败条目』清单："
+                          + "、".join(str(x.get("batch_no", "")) for x in rem[:30]))
+            self._ui(lambda r=len(rem): messagebox.showerror(
                 "补平出错",
-                f"补平任务失败，未完成的条目请重跑：\n{why}\n\n详细堆栈已写入日志与 adjust_error.log"))
+                f"补平任务中断，剩余 {r} 条未完成，可点『重跑失败条目』只重跑这些行：\n{why}\n\n"
+                f"详细堆栈已写入日志与 adjust_error.log（失败截图也在同目录）"))
         finally:
-            has_fail = any(self._adjust_fail_plan.values())
-            self._ui(lambda: self._finish_adjust(has_fail))
+            remaining = [x for k in ("inbound", "outbound") for x in self._adjust_fail_plan.get(k, [])]
+            self._ui(lambda: self._finish_adjust(bool(remaining), len(remaining)))
 
-    def _finish_adjust(self, has_fail: bool):
-        """收尾（UI 线程）：按钮恢复、失败条目可重跑、自动重新取库存比对。"""
-        self.adj_btn.configure(state="normal", text="执行补平")
-        self.adj_stat.set("")
+    def _finish_adjust(self, has_fail: bool, n_fail: int = 0):
+        """收尾（UI 线程）：按钮恢复、失败条目可重跑、自动完整重读库存并重新比对。"""
+        self._adjust_running = False
         try:
             self.retry_btn.configure(state="normal" if has_fail else "disabled")
         except Exception:
             pass
         if has_fail:
-            n = sum(len(v) for v in self._adjust_fail_plan.values())
-            self._log(f"有 {n} 条失败/待重跑，可点『重跑失败条目』再补一次。")
+            self._log(f"有 {n_fail} 条失败/待重跑，可点『重跑失败条目』只重跑这些行。")
+        # 补平后旧库存基准已过期：先标记不可信并禁用『执行补平』，等完整重读校验通过再放开
+        self.poc_stock_valid = False
+        self.poc_stock_invalid_reason = "补平后正在重新读取 POC 库存，校验完成前禁止再次补平"
+        self._update_adjust_buttons()
+        if has_fail:
+            self.adj_stat.set(f"有 {n_fail} 条失败，可点『重跑失败条目』；正在重读 POC 库存")
         self._refresh_after_adjust()
 
     def retry_failed_adjust(self):
@@ -2958,40 +3314,72 @@ class AssistantApp:
         if not ins and not outs:
             messagebox.showinfo("提示", "没有失败条目需要重跑。")
             return
+        if not self.poc_stock_valid:
+            self._update_adjust_buttons()
+            messagebox.showwarning(
+                "禁止补平",
+                f"当前 POC 库存基准不可信，暂不能重跑：\n{self.poc_stock_invalid_reason or '请先重新读取/导入 POC 库存'}")
+            return
         if not self.adj_apply_var.get():
             messagebox.showwarning("空跑模式", "未勾选「连接 POC 补平」，不能重跑。")
             return
-        if not messagebox.askyesno("重跑失败条目",
-                                   f"重跑 补入 {len(ins)} 条 / 调减 {len(outs)} 条？"):
+        if self.adj_approve_var.get() and not self.adj_save_var.get():
+            messagebox.showwarning("安全设置", "已勾选『审核』但未勾选『保存草稿』：审核前必须先保存单据。\n请先勾选『保存草稿(待审核)』或取消『审核』。")
             return
-        self._do_adjust({"inbound": ins, "outbound": outs,
+        lines = [f"  · {x.get('batch_no')} {x.get('grade', '')} {x.get('pieces', '')}件"
+                 for x in (list(ins) + list(outs))[:15]]
+        more = f"\n  …共 {len(ins) + len(outs)} 条" if len(ins) + len(outs) > 15 else ""
+        if not messagebox.askyesno(
+                "重跑失败条目",
+                f"只重跑失败/未完成的行：补入 {len(ins)} 条 / 调减 {len(outs)} 条\n"
+                + "\n".join(lines) + more
+                + "\n\n重跑前会先查 POC 同批号同方向的未审核单，避免重复开单；\n"
+                  "单条仍失败只标该条、跳过继续下一条。\n确认重跑？"):
+            return
+        self._log(f"[重跑] 只重跑失败/未完成条目：补入 {len(ins)} 条，调减 {len(outs)} 条")
+        self._do_adjust({"inbound": list(ins), "outbound": list(outs),
                          "weight_tail": [], "manual": []})
 
     def _refresh_after_adjust(self):
-        """补平后自动从 POC 重取库存并重新比对；新库存明显不完整时拒绝替换，避免造出假差额。"""
+        """补平后自动完整重读 POC 库存（滚动到底+合计校验+导出表交叉核对）并重新比对；
+        读不完整/差异过大时保留原基准不替换，并禁用补平提示重新导入导出表。"""
         def job():
-            old_n = len(self.poc_stock or {})
             try:
                 from poc_outbound import PocClient, ANCHORS
                 rt = dict(self.cfg["runtime"])
                 rt["dry_run"] = False
                 client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
                 client.attach()
-                stock = client.read_stock()
-                new_n = len(stock)
-                # 『原料库存查询』默认只列有库存的批次，和 POC 导出表口径不同（今天实测 15 vs 77）。
-                # 数量掉太多就说明只是读到一部分，绝不能拿它替换现有比对基准。
-                if old_n and new_n < max(5, int(old_n * 0.6)):
-                    self._log(f"[警告] 补平后从 POC 库存查询只读到 {new_n} 个批次，"
-                              f"远少于现有 {old_n} 个，判定为读取不完整：保留原基准不替换。"
-                              f"请重新「导入 POC 导出表」再刷新，差异才是准的。")
-                else:
-                    self.poc_stock = stock
-                    self._log(f"补平后已重新从 POC 取库存：{new_n} 批号")
+                stock = client.read_stock(retries=3, log=self._log)
+                ok, why = self._stock_vs_export_check(stock)
+                if not ok:
+                    raise RuntimeError("与导出表差异过大：" + why)
+                self.poc_stock = stock
+                self.poc_stock_source = "poc_ui"
+                self.poc_stock_valid = True
+                self.poc_stock_invalid_reason = ""
+                info = dict(getattr(client, "stock_read_info", {}) or {})
+                self._log(f"补平后已完整重读 POC 库存：{len(stock)} 批号 / {info.get('rows')} 行"
+                          f"（合计校验通过）")
             except Exception as e:
-                self._log(f"补平后重取 POC 库存失败（请手动点『从 POC 取库存』）: {type(e).__name__}: {e}")
-            self._ui(self.reconcile)
+                # 保留原基准不替换，并禁用补平
+                self.poc_stock_valid = False
+                self.poc_stock_invalid_reason = f"补平后重读 POC 库存不完整：{e}"
+                self._log(f"[警告] 补平后重读 POC 库存不完整，保留原基准不替换，已禁用补平：{type(e).__name__}: {e}")
+            self._ui(self._after_refresh_stock)
         threading.Thread(target=self._com_thread(job, "补平后重取库存"), daemon=True).start()
+
+    def _after_refresh_stock(self):
+        self.reconcile()          # 内含 _update_adjust_buttons（不完整会禁用执行补平+红字提示）
+        if self.poc_stock_valid:
+            n = sum(len(v) for v in self._adjust_fail_plan.values())
+            self.adj_stat.set(f"有 {n} 条失败，可点『重跑失败条目』只重跑这些行" if n else "")
+            return
+        self._update_adjust_buttons()
+        messagebox.showwarning(
+            "补平后库存重读不完整",
+            f"{self.poc_stock_invalid_reason}\n\n已禁用「执行补平」。\n"
+            "请到 POC『原料库存查询』页点【导出】，再点本工具『导入 POC 导出表』。")
 
     # ---------- 清单导出 ----------
     def export_csv(self):
