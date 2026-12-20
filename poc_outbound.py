@@ -24,6 +24,7 @@ POC 原料领用出库 半自动录入脚本
 import argparse
 import csv
 import ctypes
+import functools
 import json
 import os
 import re
@@ -48,6 +49,29 @@ except Exception:
 
 DEFAULT_CFG = _cfg_path("poc_outbound_config.json")
 DEBUG_DIR = os.path.join(HERE, "debug_shots")
+
+
+def _tuned_step(key: str):
+    """装饰器：记录某操作步骤（开单/选表头/录入一行/保存/审核等）的耗时与成败，
+    反馈给 AdaptiveTuner 按步长自动提速或失败回退（校验类方法不要用此装饰器）。"""
+    def _deco(fn):
+        @functools.wraps(fn)
+        def _wrap(self, *args, **kwargs):
+            t0 = time.time()
+            ok = False
+            try:
+                r = fn(self, *args, **kwargs)
+                ok = True
+                return r
+            finally:
+                try:
+                    tuner = getattr(self, "tuner", None)
+                    if tuner is not None:
+                        tuner.record(key, time.time() - t0, ok)
+                except Exception:
+                    pass
+        return _wrap
+    return _deco
 
 
 class StockReadIncompleteError(RuntimeError):
@@ -251,6 +275,10 @@ class PocClient:
         self.warnings = []      # 录入过程中需要人工复核的提示（回传给界面日志）
         self.doc_anc = anchors.get("out_doc", {})   # 单据基础信息锚点（入库子类会换成 in_doc）
         self.tuner = AdaptiveTuner()
+        self.pause_check = None   # 可调用：POC 看门狗检查（异常/返回字符串即暂停）；由助手注入
+        self.health_check = None  # 兼容别名
+        self.on_heartbeat = None  # 可调用：每次心跳通知看门狗（防止“长时间无进展”误判）
+        self._last_heartbeat = time.time()
         self.doc_date = ""      # 单据日期强校验口径（助手选定的业务日期），空表示不校验
         # 库存读取结果诊断（read_stock 写入；界面据此展示完整性信息）
         self.stock_read_ok = None
@@ -476,12 +504,33 @@ class PocClient:
         """基础步骤延迟（秒），取自 runtime.step_delay_ms，默认 0.18。"""
         return (self.cfg.get("step_delay_ms", 180) or 180) / 1000
 
+    def _heartbeat(self):
+        """刷新心跳并执行 POC 健康检查；看门狗判定无响应时抛 PocPauseError 暂停。"""
+        self._last_heartbeat = time.time()
+        try:
+            if self.on_heartbeat is not None:
+                self.on_heartbeat()
+        except Exception:
+            pass
+        chk = self.pause_check or self.health_check
+        if chk is not None:
+            r = chk()
+            if r:
+                try:
+                    from poc_resume import PocPauseError
+                    raise PocPauseError(str(r))
+                except ImportError:
+                    raise RuntimeError(str(r))
+
     def _wait(self, predicate, timeout: float = 3.0, interval: float = 0.15) -> bool:
-        """轮询 predicate() 为真立即返回 True；超时返回 False。"""
+        """轮询 predicate() 为真立即返回 True；超时返回 False。
+        每轮先心跳+健康检查：POC 卡死/消失立刻抛 PocPauseError 暂停，不硬点。"""
         deadline = time.time() + timeout
         while time.time() < deadline:
+            self._heartbeat()
             try:
                 if predicate():
+                    self._last_heartbeat = time.time()
                     return True
             except Exception:
                 pass
@@ -490,11 +539,15 @@ class PocClient:
 
     # ---- 自适应节奏：按实测就绪时间学习提速，失败自动回退 ----
     def _t_wait(self, key: str, predicate, timeout: float = 3.0, interval: float = 0.1) -> bool:
-        """带学习的轮询等待；就绪耗时反馈给 tuner 收敛档位。"""
-        return self.tuner.wait(key, predicate, timeout=timeout, interval=interval)
+        """带学习的轮询等待；就绪耗时反馈给 tuner 收敛档位。前后做 POC 健康检查。"""
+        self._heartbeat()
+        r = self.tuner.wait(key, predicate, timeout=timeout, interval=interval)
+        self._heartbeat()
+        return r
 
     def _t_sleep(self, key: str):
-        """纯盲等点：按当前档位等待（不含探测）。"""
+        """纯盲等点：按当前档位等待（不含探测）。先确认 POC 健康再等。"""
+        self._heartbeat()
         self.tuner.sleep(key)
 
     def _t_report(self, key: str, ok: bool):
@@ -502,8 +555,16 @@ class PocClient:
         self.tuner.report(key, ok)
 
     def _wait_popup(self, timeout: float = 3.0):
-        """等参照/存货浮窗子窗出现。"""
-        return self._wait(lambda: self._topmost_popup() is not None, timeout)
+        """等参照/存货浮窗子窗出现（走自适应档位 popup_wait：连续成功提速，失败加大一档）。"""
+        try:
+            return self._t_wait("popup_wait", lambda: self._topmost_popup() is not None,
+                                timeout=max(timeout, 3.0), interval=0.1)
+        except Exception:
+            return self._wait(lambda: self._topmost_popup() is not None, timeout)
+
+    def _verify_wait(self, key: str, predicate, timeout: float = 3.0, interval: float = 0.15) -> bool:
+        """校验/回读专用等待：固定间隔，不参与自适应压缩。"""
+        return self.tuner.verify_wait(key, predicate, timeout=timeout, interval=interval)
 
     def _wait_popup_close(self, timeout: float = 2.0):
         """等浮窗子窗关闭（确认带回后弹窗消失）。"""
@@ -784,11 +845,21 @@ class PocClient:
             self._wait_popup_close(1.2)
             cur = self._ctrl_value(self._doc_ctrl(win, aid))
             if self._norm_txt(cur) == self._norm_txt(keyword) or self._norm_txt(keyword) in self._norm_txt(cur):
+                try:
+                    self.tuner.remember_locator(f"out_header.{aid}", {
+                        "via": "uia_automation_id", "aid": aid,
+                        "popup_wait": round(self.tuner.get("popup_wait"), 3),
+                        "confirmed": True,
+                    })
+                except Exception:
+                    pass
                 return True
             print(f"  [表头] {label} 已点选但回读为『{cur}』，重试（第 {attempt}/2 次）")
         return False
 
+    @_tuned_step("header_pick")
     def fill_base_info(self):
+        self._t_sleep("header_pick")
         """领用出库表头：仓库/领用部门/操作人/领用人/出库类型 全部用 UIA 定位控件并自动选中；
         配置来自 fixed_outbound（助手设置页可改）。"""
         fixed = (self.full_cfg or {}).get("fixed_outbound", {})
@@ -1802,7 +1873,9 @@ class PocClient:
 
 
     # ---- 流程：打开一张直接出库单 ----
+    @_tuned_step("open_doc")
     def open_new_outbound(self):
+        self._t_sleep("open_doc")
         list_name = self.cfg["list_window_name"]
         # 先关闭 POC 里所有残留的列表/旧单据/弹窗，避免占用新增入口
         self._close_all_mdi_children()
@@ -1865,8 +1938,17 @@ class PocClient:
 
     def _make_grid(self, log=None, win=None):
         from poc_docgrid import DocGrid
-        return DocGrid(win if win is not None else self._doc_win(), log=log or print,
+        grid = DocGrid(win if win is not None else self._doc_win(), log=log or print,
                        get_clipboard=self._get_clipboard, set_clipboard=self._set_clipboard)
+        try:
+            # 稳定控件定位方式记入本地配置（下次复用，减少重复识别；不影响任何校验节奏）
+            self.tuner.remember_locator("out_grid", {
+                "via": "uia_automation_id+rect", "aid": "gridControlOut",
+                "popup_wait": round(self.tuner.get("popup_wait"), 3),
+            })
+        except Exception:
+            pass
+        return grid
 
     @staticmethod
     def _row_col(row: dict, *names) -> str:
@@ -2313,7 +2395,9 @@ class PocClient:
                 return rect
         return None
 
+    @_tuned_step("enter_row")
     def enter_one(self, item: dict, line_no: int):
+        self._t_sleep("cell_fill")
         import pyautogui, pyperclip
         rt = self.cfg
 
@@ -2576,7 +2660,9 @@ class PocClient:
                 "rows": rows_by_no, "total": total, "doc_sum": (doc_pcs, doc_wt),
                 "footer": (fp, fw), "expected_sum": (exp_pcs, exp_wt)}
 
+    @_tuned_step("save_click")
     def save(self):
+        self._t_sleep("save_click")
         if not self.cfg["save_document"]:
             print("[跳过] 未开启 --save，单据保持未保存草稿。")
             return
@@ -2593,7 +2679,9 @@ class PocClient:
         self._shot("saved")
         print("[已保存] 单据为待审核状态，未审核。")
 
+    @_tuned_step("approve_click")
     def approve(self):
+        self._t_sleep("approve_click")
         if not self.cfg["approve_document"]:
             return
         missing, _ = self.validate_outbound_header()
@@ -2866,6 +2954,7 @@ class PocClient:
                     return None
         return None
 
+    @_tuned_step("open_doc")
     def open_adjust_doc(self, kind: str, attempts: int = 3, wait_sec: float = 8.0,
                         on_fail_shot=None):
         """打开一张其他入库(补入)/其他出库(调减)单，选好操作人与类型。kind: inbound/outbound。
@@ -3225,7 +3314,9 @@ class PocClient:
                 return lit[0]
         return None
 
+    @_tuned_step("detail_add")
     def add_adjust_detail(self, item: dict):
+        self._t_sleep("detail_add")
         import pyautogui, pyperclip
         self._assert_adjust_amount(item)
         anch = self.adjust_anch
@@ -3319,7 +3410,9 @@ class PocClient:
                                        win=getattr(self, "adjust_doc", None))
         return res
 
+    @_tuned_step("save_click")
     def save_adjust(self):
+        self._t_sleep("save_click")
         if not self.cfg["save_document"]:
             print("[跳过] 未开启保存，补平单保持草稿。")
             return
@@ -3340,7 +3433,9 @@ class PocClient:
             no = ""
         print(f"[已保存] 补平单为待审核状态，单号={no or '(未读到)'}。")
 
+    @_tuned_step("approve_click")
     def approve_adjust(self):
+        self._t_sleep("approve_click")
         if not self.cfg["approve_document"]:
             return
         missing, values = self.validate_adjust_header(getattr(self, "adjust_kind", "outbound"))
@@ -3513,6 +3608,49 @@ class PocClient:
                 "doc_no": str(r.get("doc_no") or "").strip(),
                 "status": st or "未审核(空状态)",
                 "pieces": r.get("pieces"),
+            })
+        return out
+
+    def list_existing_docs(self, direction: str, refresh: bool = True) -> list:
+        """开单前查重（断点续跑防重）：读取指定方向列表里已存在的单据行（不限审核状态，排除作废/删除/关闭）。
+        direction: 'out'(领用出库) / 'adjust_out'(其他出库调减) / 'adjust_in'(其他入库补入) / 'in'(采购入库)
+        返回 [{"batch","doc_no","status","pieces","weight"}]；读取失败返回 []。"""
+        d = str(direction or "out").lower()
+        if d in ("in", "purchase", "purchase_in"):
+            list_name = "原料采购入库列表"
+        elif d in ("adjust_in", "other_in", "补入"):
+            list_name = "原料其它入库列表"
+        elif d in ("adjust_out", "other_out", "调减"):
+            list_name = "原料其它出库列表"
+        else:
+            list_name = str(self.cfg.get("list_window_name") or "原料领用出库列表")
+        try:
+            self.navigate_to(list_name)
+            time.sleep(0.8)
+            child = self._find_mdi_child(list_name)
+            if child is not None:
+                self._force_front(child.NativeWindowHandle, maximize=False)
+                time.sleep(0.3)
+            if refresh:
+                self._click_list_query(list_name)
+            rows = self._list_doc_rows_for(list_name)
+        except Exception as e:
+            print(f"  [查重] 读取 {list_name} 失败: {type(e).__name__}: {e}")
+            return []
+        out = []
+        for r in rows:
+            b = self._norm_batch(r.get("batch"))
+            if not b:
+                continue
+            st = str(r.get("status") or "").strip()
+            if any(k in st for k in ("作废", "删除", "关闭")):
+                continue
+            out.append({
+                "batch": b,
+                "doc_no": str(r.get("doc_no") or "").strip(),
+                "status": st or "未审核(空状态)",
+                "pieces": r.get("pieces"),
+                "weight": r.get("weight"),
             })
         return out
 
