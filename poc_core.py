@@ -786,7 +786,7 @@ def read_balance(cfg: dict, sheet_name: str = None):
 
 
 def _rows_by_header(data):
-    """按表头名定位 批号/件数/重量/单件重/品牌 列，返回 [(批号, 件数, 重量, 单件重, 品牌), ...]。"""
+    """按表头名解析 POC 库存行，返回 [{batch, pieces, weight, unit, brand, spec, grade, warehouse, name}, ...]。"""
     rows = list(data)
     if not rows:
         return []
@@ -798,34 +798,56 @@ def _rows_by_header(data):
                 return i
         return None
 
-    bi, pi, wi, ui, ci = col("批号"), col("件数"), col("重量"), col("单件重"), col("品牌")
+    cols = {k: col(k) for k in ("批号", "件数", "重量", "单件重", "品牌",
+                                "规格", "等级", "仓库", "存货名称")}
+
+    def get(r, name):
+        i = cols.get(name)
+        if i is None or i >= len(r) or r[i] is None:
+            return ""
+        return str(r[i]).strip()
+
+    bi = cols.get("批号")
     out = []
     for r in rows[1:]:
         if bi is None or bi >= len(r):
             continue
         batch = r[bi]
-        pieces = to_number(r[pi]) if pi is not None and pi < len(r) else None
-        weight = to_number(r[wi]) if wi is not None and wi < len(r) else None
-        unit = to_number(r[ui]) if ui is not None and ui < len(r) else None
-        brand = str(r[ci]).strip() if ci is not None and ci < len(r) and r[ci] is not None else ""
-        out.append((batch, pieces, weight, unit, brand))
+        out.append({
+            "batch": batch,
+            "pieces": to_number(r[cols["件数"]]) if cols.get("件数") is not None and cols["件数"] < len(r) else None,
+            "weight": to_number(r[cols["重量"]]) if cols.get("重量") is not None and cols["重量"] < len(r) else None,
+            "unit": to_number(r[cols["单件重"]]) if cols.get("单件重") is not None and cols["单件重"] < len(r) else None,
+            "brand": get(r, "品牌"), "spec": get(r, "规格"), "grade": get(r, "等级"),
+            "warehouse": get(r, "仓库"), "name": get(r, "存货名称"),
+        })
     return out
 
 
 def read_poc_export(path: str) -> dict:
-    """解析 POC 库存查询导出的 Excel/CSV，按批号聚合件数/重量。
+    """解析 POC 库存查询导出的 Excel/CSV，按批号聚合件数/重量，并保留逐行档案字段。
 
     支持 .xls（xlrd）/ .xlsx（openpyxl）/ .csv。
-    返回 {批号(upper): {"pieces": float, "weight": float, "unit_weight": float|None, "brand": str}}，
-    结构与实时读取一致，可直接交给 diff_balance 对账；brand 为 POC 库存里该批号挂的厂家。
+    返回 {批号(upper): {"pieces", "weight", "unit_weight", "brand", "spec", "grade",
+    "warehouse", "name", "rows": [逐行 {batch, pieces, weight, unit_weight, brand, spec, grade, warehouse, name}]}}，
+    结构与实时读取（PocClient.read_stock）一致；brand/spec/grade/warehouse 用于
+    『表格无此批号』账外批次开单时自动补全单据字段。
     """
     ext = os.path.splitext(path)[1].lower()
     if ext == ".csv":
         with open(path, encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f)
             data = [{k.strip(): v for k, v in row.items()} for row in reader]
-        rows = [(d.get("批号"), to_number(d.get("件数")), to_number(d.get("重量")),
-                 to_number(d.get("单件重")), (d.get("品牌") or "")) for d in data]
+        rows = []
+        for d in data:
+            rows.append({
+                "batch": d.get("批号"), "pieces": to_number(d.get("件数")),
+                "weight": to_number(d.get("重量")), "unit": to_number(d.get("单件重")),
+                "brand": str(d.get("品牌") or "").strip(), "spec": str(d.get("规格") or "").strip(),
+                "grade": str(d.get("等级") or "").strip(),
+                "warehouse": str(d.get("仓库") or "").strip(),
+                "name": str(d.get("存货名称") or "").strip(),
+            })
     elif ext == ".xlsx":
         wb = openpyxl.load_workbook(path, data_only=True)
         ws = wb.active
@@ -839,22 +861,48 @@ def read_poc_export(path: str) -> dict:
         rows = _rows_by_header(data)
 
     stock = {}
-    for batch, pieces, weight, unit, brand in rows:
+    for r in rows:
+        batch = r.get("batch")
         if batch is None:
             continue
         b = str(batch).strip().upper()
         if not b:
             continue
         if b not in stock:
-            stock[b] = {"pieces": 0.0, "weight": 0.0, "unit_weight": None, "brand": ""}
-        stock[b]["pieces"] += pieces or 0.0
-        stock[b]["weight"] += weight or 0.0
-        # 单件重取档案给定值（>0），多行取首个有效基准
-        if unit is not None and unit > 0 and stock[b]["unit_weight"] is None:
-            stock[b]["unit_weight"] = round(unit, 2)
-        # 厂家取首个非空品牌
-        if brand and not stock[b]["brand"]:
-            stock[b]["brand"] = str(brand).strip()
+            stock[b] = {"pieces": 0.0, "weight": 0.0, "unit_weight": None, "brand": "",
+                        "spec": "", "grade": "", "warehouse": "", "name": "", "rows": []}
+        e = stock[b]
+        pieces = r.get("pieces") or 0.0
+        weight = r.get("weight") or 0.0
+        unit = r.get("unit")
+        e["pieces"] += pieces
+        e["weight"] += weight
+        if unit is not None and unit > 0 and e["unit_weight"] is None:
+            e["unit_weight"] = round(unit, 2)
+        for key in ("brand", "spec", "grade", "warehouse", "name"):
+            val = str(r.get(key) or "").strip()
+            if val and not e[key]:
+                e[key] = val
+        e["rows"].append({
+            "batch": b, "pieces": round(pieces, 2), "weight": round(weight, 2),
+            "unit_weight": round(unit, 2) if unit is not None and unit > 0 else None,
+            "brand": str(r.get("brand") or "").strip(),
+            "spec": str(r.get("spec") or "").strip(),
+            "grade": str(r.get("grade") or "").strip(),
+            "warehouse": str(r.get("warehouse") or "").strip(),
+            "name": str(r.get("name") or "").strip(),
+        })
+    for e in stock.values():
+        e["pieces"] = round(e["pieces"], 2)
+        e["weight"] = round(e["weight"], 2)
+        # 同批号多等级：展示用等级合并显示；开单时按 rows 逐行处理
+        grades = []
+        for rr in e["rows"]:
+            g = rr.get("grade", "")
+            if g and g not in grades:
+                grades.append(g)
+        if len(grades) > 1:
+            e["grade"] = "/".join(grades)
     return stock
 
 
@@ -942,11 +990,15 @@ def diff_balance(balance_rows, poc_stock: dict, tol_pieces: float = 0.01, tol_we
         else:
             direction = "其他出库(调减)"
         out.append({
-            "batch_no": b, "brand": "", "spec": "", "grade": "",
+            "batch_no": b, "brand": v.get("brand", ""), "spec": v.get("spec", ""),
+            "grade": v.get("grade", ""), "warehouse": v.get("warehouse", ""),
+            "name": v.get("name", ""),
             "table_pieces": None, "table_weight": None,
             "poc_pieces": p_pcs, "poc_weight": p_wt,
             "diff_pieces": d_pcs, "diff_weight": d_wt,
             "direction": direction, "note": "表格无此批号",
+            # 逐行档案（同批号可能多等级）：开单时按行补全 品牌/规格/等级/仓库，全额调减到 0
+            "poc_rows": v.get("rows", []),
         })
     return out
 
@@ -1083,30 +1135,76 @@ def build_adjust_list(diff_rows):
 
     - 其他入库(补入)：表结存 > POC，POC 少货，需补入 → inbound。
     - 其他出库(调减)：表结存 < POC，POC 多货，需调出 → outbound。
-    数量取件差/重差绝对值；POC 独有的批号（表格无此批号）按 POC 结存出清。
+    数量取件差/重差绝对值；POC 独有的批号（表格无此批号，账外批次）按 POC 结存
+    件数/重量全额出清到 0，并自动带回 POC 库存档案里的 品牌/规格/等级/仓库/存货名称；
+    POC 件数为 0 但仍有重量的行（如 E-726080072C）同样全额调减（weight_only=True）。
     定重判定：用 重量÷件数 是否为整数判断（不看等级），整数即定重并记下单包重。
     返回 {"inbound": [...], "outbound": [...]}。
     """
     inbound, outbound = [], []
-    for d in diff_rows:
-        poc_only = d.get("note", "") == "表格无此批号"
-        if d["direction"] == "其他出库(调减)" and poc_only:
-            # 表无 POC 有：按 POC 结存件数/重量出清
-            pieces = round(d.get("poc_pieces") or abs(d["diff_pieces"] or 0), 2)
-            weight = round(d.get("poc_weight") or abs(d["diff_weight"] or 0), 2)
-        else:
-            pieces = round(abs(d["diff_pieces"] or 0), 2)
-            weight = round(abs(d["diff_weight"] or 0), 2)
+
+    def _mk(d, pieces, weight, brand, spec, grade, poc_only, warehouse="", name=""):
+        pieces = round(float(pieces or 0), 2)
+        weight = round(float(weight or 0), 2)
         unit = fixed_pack_weight(pieces, weight)
-        item = {
-            "batch_no": d["batch_no"], "brand": d.get("brand", ""),
-            "spec": d.get("spec", ""), "grade": d.get("grade", ""),
+        offbook = bool(poc_only and d["direction"] == "其他出库(调减)")
+        return {
+            "batch_no": d["batch_no"], "brand": brand or "",
+            "spec": spec or "", "grade": grade or "",
+            "warehouse": warehouse or "", "name": name or "",
             "pieces": pieces, "weight": weight,
             "note": d.get("note", ""),
             "fixed_weight": unit is not None,
             "pack_weight": unit,
-            "poc_only": poc_only,
+            "poc_only": bool(poc_only),
+            "offbook": offbook,
+            "weight_only": bool(offbook and pieces <= 0.01 and weight > 0.02),
         }
+
+    for d in diff_rows:
+        poc_only = d.get("note", "") == "表格无此批号"
+        if d["direction"] == "其他出库(调减)" and poc_only:
+            rows = d.get("poc_rows") or []
+            # 同批号多等级/多行：逐行出一条，保证每条都能在 POC 存货参照里唯一匹配
+            if len(rows) > 1:
+                added = 0
+                for rr in rows:
+                    pcs = round(float(rr.get("pieces") or 0), 2)
+                    wt = round(float(rr.get("weight") or 0), 2)
+                    if pcs <= 0.01 and wt <= 0.02:
+                        continue
+                    outbound.append(_mk(d, pcs, wt, rr.get("brand"), rr.get("spec"),
+                                        rr.get("grade"), True, rr.get("warehouse"), rr.get("name")))
+                    added += 1
+                if added:
+                    continue
+            r0 = rows[0] if rows else {}
+            if r0.get("pieces") is not None:
+                pieces = round(float(r0.get("pieces") or 0), 2)
+            elif d.get("poc_pieces") is not None:
+                pieces = round(float(d.get("poc_pieces") or 0), 2)
+            else:
+                pieces = round(abs(d.get("diff_pieces") or 0), 2)
+            if r0.get("weight") is not None:
+                weight = round(float(r0.get("weight") or 0), 2)
+            elif d.get("poc_weight") is not None:
+                weight = round(float(d.get("poc_weight") or 0), 2)
+            else:
+                weight = round(abs(d.get("diff_weight") or 0), 2)
+            if pieces <= 0.01 and weight <= 0.02:
+                continue
+            outbound.append(_mk(
+                d, pieces, weight,
+                d.get("brand") or r0.get("brand", ""),
+                d.get("spec") or r0.get("spec", ""),
+                d.get("grade") or r0.get("grade", ""),
+                True, d.get("warehouse") or r0.get("warehouse", ""), r0.get("name", "")))
+            continue
+
+        pieces = round(abs(d["diff_pieces"] or 0), 2)
+        weight = round(abs(d["diff_weight"] or 0), 2)
+        item = _mk(d, pieces, weight, d.get("brand", ""), d.get("spec", ""),
+                   d.get("grade", ""), poc_only, d.get("warehouse", ""), d.get("name", ""))
         if d["direction"] == "其他入库(补入)":
             inbound.append(item)
         elif d["direction"] == "其他出库(调减)":

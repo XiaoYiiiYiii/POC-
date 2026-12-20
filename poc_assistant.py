@@ -105,6 +105,12 @@ class AssistantApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("POC 出入库助手")
+        try:
+            _ico = os.path.join(HERE, "app.ico")
+            if os.path.exists(_ico):
+                root.iconbitmap(default=_ico)
+        except Exception:
+            pass
         root.geometry("1280x840")
         root.minsize(1080, 720)
         self.cfg = core.load_config()
@@ -2662,8 +2668,10 @@ class AssistantApp:
         ins, outs, tail = plan["inbound"], plan["outbound"], plan["weight_tail"]
         ins_pcs = round(sum(x["pieces"] for x in ins), 2)
         outs_pcs = round(sum(x["pieces"] for x in outs), 2)
+        off_n = len([x for x in outs if x.get("offbook") or x.get("poc_only")])
         self._log(f"补平清单：其他入库(补入) {len(ins)} 条 / {ins_pcs} 件；"
-                  f"其他出库(调减) {len(outs)} 条 / {outs_pcs} 件；"
+                  f"其他出库(调减) {len(outs)} 条 / {outs_pcs} 件"
+                  + (f"（其中账外批次「表格无此批号」{off_n} 条，全额调减至0）" if off_n else "") + "；"
                   f"重量尾差(只导出不建单) {len(tail)} 条；待人工 {len(plan['manual'])} 条")
         if not ins and not outs and not tail:
             messagebox.showinfo("补平", "没有需要调平的差额。")
@@ -2678,21 +2686,43 @@ class AssistantApp:
 
         - 无批号：无法定位，跳过。
         - 补入(inbound)：品牌/规格/等级全缺时，参照里定位不到，跳过。
-        - 「表格无此批号」（POC 独有批号）：一律不进自动开单，单独列出交人工核对。
-        - 调减(outbound)：其余行按批号在 POC 参照出清；同批号多档歧义时由匹配环节交人工。
+        - 调减(outbound)：按批号在 POC 参照出清；其中「表格无此批号」账外批次
+          属于此前漏做出库、POC 里还挂着的批次，按业务规则同样自动全额调减到 0，不再拦。
         """
         if not x.get("batch_no"):
-            return True
-        if x.get("poc_only") or x.get("note", "") == "表格无此批号":
             return True
         if direction == "inbound":
             return not (x.get("brand") or x.get("spec") or x.get("grade"))
         return False
 
+    def _enrich_offbook_item(self, x: dict):
+        """『表格无此批号』账外批次：报表里没有品牌/规格/等级/仓库，
+        开单前自动从 POC 库存记录（self.poc_stock，已含逐行档案）补全这些字段。"""
+        b = str(x.get("batch_no") or "").strip().upper()
+        rec = (self.poc_stock or {}).get(b) or {}
+        if not rec:
+            return x
+        for key in ("brand", "spec", "warehouse", "name"):
+            if not x.get(key) and rec.get(key):
+                x[key] = rec.get(key)
+        grade = str(x.get("grade") or "")
+        rows = rec.get("rows") or []
+        if (not grade or "/" in grade) and len(rows) == 1:
+            r0 = rows[0]
+            for key in ("brand", "spec", "grade", "warehouse", "name"):
+                if (not x.get(key) or key == "grade") and r0.get(key):
+                    x[key] = r0.get(key)
+        elif not grade and rec.get("grade"):
+            x["grade"] = rec.get("grade")
+        return x
+
     def _build_adjust_plan(self) -> dict:
         """把差异行分成四类：补入 / 调减 / 重量尾差(只导出) / 待人工。
 
         硬规则：件差绝对值 ≤0.01 的行一律不建单（POC 不收 0 件单），只进尾差清单。
+        例外：『表格无此批号』账外批次按 POC 结存全额调减为『其他出库(调减)』，
+        件数=0 但重量>0 的行（如 E-726080072C）同样按重量全额调减，不进尾差、不跳过；
+        开单字段（品牌/规格/等级/仓库）自动从 POC 库存记录带回。
         """
         adj = core.build_adjust_list(self.diff_rows)
         tol = 0.01
@@ -2707,34 +2737,44 @@ class AssistantApp:
             adj_kind = "in" if kind == "inbound" else "out"
             for x in items:
                 pcs = abs(float(x.get("pieces") or 0))
+                wt = abs(float(x.get("weight") or 0))
                 direction_txt = "其他入库(补入)" if kind == "inbound" else "其他出库(调减)"
-                # 安全措施：『表格无此批号』(POC 独有批号) 绝不自动开单，单独列出交人工核对
-                if x.get("poc_only") or x.get("note", "") == "表格无此批号":
-                    manual.append({**x, "direction": direction_txt,
-                                   "manual_reason": "表格无此批号，需人工核对（不自动开单）"})
-                    continue
+                offbook = bool(x.get("offbook") or x.get("poc_only")
+                               or x.get("note", "") == "表格无此批号")
+                if offbook:
+                    self._enrich_offbook_item(x)
+                    x["poc_only"] = True
+                    x["offbook"] = (kind == "outbound")
                 if pcs <= tol:
-                    if x["batch_no"] not in tail_batch:
-                        tail_batch.add(x["batch_no"])
-                        tail.append({
-                            "batch_no": x["batch_no"], "brand": x.get("brand", ""),
-                            "spec": x.get("spec", ""), "grade": x.get("grade", ""),
-                            "direction": "其他入库(补入)" if kind == "inbound" else "其他出库(调减)",
-                            "pieces": 0.0, "weight": abs(float(x.get("weight") or 0)),
-                            "reason": "件差=0，仅重量尾差，POC 不允许 0 件单",
-                        })
-                    continue
+                    if offbook and kind == "outbound" and wt > 0.02:
+                        # 账外批次 POC 件数=0 但仍有重量：按重量全额调减，不归重量尾差
+                        x["weight_only"] = True
+                    else:
+                        if x["batch_no"] not in tail_batch:
+                            tail_batch.add(x["batch_no"])
+                            tail.append({
+                                "batch_no": x["batch_no"], "brand": x.get("brand", ""),
+                                "spec": x.get("spec", ""), "grade": x.get("grade", ""),
+                                "direction": "其他入库(补入)" if kind == "inbound" else "其他出库(调减)",
+                                "pieces": 0.0, "weight": wt,
+                                "reason": "件差=0，仅重量尾差，POC 不允许 0 件单",
+                            })
+                        continue
                 if self._adjust_need_manual(x, kind):
                     manual.append({**x, "direction": direction_txt,
                                    "manual_reason": "信息不全，需人工核实"})
                     continue
-                # 先查本地补平台账：今天已经建过同样件数的单就不再重复提
+                # 先查本地补平台账：今天已经建过同样件数（按重量调减的比重量）的单就不再重复提
                 prev = adj_ledger_get(biz_date, adj_kind, x["batch_no"], x.get("grade", "")) \
                     if biz_date else None
-                if prev and abs(float(prev.get("pieces") or 0) - pcs) <= tol:
-                    done.append({**x, "doc_no": prev.get("doc_no", ""),
-                                 "direction": "其他入库" if kind == "inbound" else "其他出库"})
-                    continue
+                if prev:
+                    same = abs(float(prev.get("pieces") or 0) - pcs) <= tol
+                    if x.get("weight_only"):
+                        same = same and abs(float(prev.get("weight") or 0) - wt) <= max(0.05, wt * 1e-4)
+                    if same:
+                        done.append({**x, "doc_no": prev.get("doc_no", ""),
+                                     "direction": "其他入库" if kind == "inbound" else "其他出库"})
+                        continue
                 (ins if kind == "inbound" else outs).append(x)
 
         # 日报里直接判成「重量尾差」的行也一并列出（可能不含在上面两个方向里）
@@ -2769,8 +2809,12 @@ class AssistantApp:
                     w.writerow(["其他入库(补入)", x["batch_no"], x["brand"], x["spec"],
                                 x["grade"], x["pieces"], x["weight"], x["note"]])
                 for x in plan["outbound"]:
+                    note = x.get("note", "")
+                    if x.get("offbook") or x.get("poc_only"):
+                        note = ("表格无此批号（账外批次，全额调减至0"
+                                + ("，件数0按重量调减" if x.get("weight_only") else "") + "）")
                     w.writerow(["其他出库(调减)", x["batch_no"], x["brand"], x["spec"],
-                                x["grade"], x["pieces"], x["weight"], x["note"]])
+                                x["grade"], x["pieces"], x["weight"], note])
                 for x in plan.get("manual", []):
                     w.writerow(["待人工·不建单", x["batch_no"], x.get("brand", ""),
                                 x.get("spec", ""), x.get("grade", ""), x.get("pieces", ""),
@@ -2794,9 +2838,14 @@ class AssistantApp:
         win.transient(self.root)
 
         manual_poc_only = [x for x in manual if str(x.get("manual_reason", "")).startswith("表格无此批号")]
+        offbooks = [x for x in outs if x.get("offbook") or x.get("poc_only")]
+        offbook_pcs = round(sum(float(x.get("pieces") or 0) for x in offbooks), 2)
+        offbook_wt = round(sum(float(x.get("weight") or 0) for x in offbooks), 2)
         summary = (f"将新增：其他入库(补入) {len(ins)} 张 共 {ins_pcs} 件 / {ins_wt} kg；"
                    f"其他出库(调减) {len(outs)} 张 共 {outs_pcs} 件 / {outs_wt} kg\n"
-                   f"重量尾差 {len(tail)} 条【只导出，不建单】；待人工 {len(manual)} 条【跳过，不自动开单】"
+                   + (f"其中「表格无此批号」账外批次 {len(offbooks)} 条（{offbook_pcs} 件 / {offbook_wt} kg）："
+                      f"按 POC 结存全额调减至 0，品牌/规格/等级/仓库自动从 POC 库存带回\n" if offbooks else "")
+                   + f"重量尾差 {len(tail)} 条【只导出，不建单】；待人工 {len(manual)} 条【跳过，不自动开单】"
                    + (f"（其中「表格无此批号」{len(manual_poc_only)} 条，请人工核对）" if manual_poc_only else "")
                    + (f"；本日台账已录 {len(done)} 条【自动跳过】" if done else "")
                    + f"\n当前设置：保存草稿={self.adj_save_var.get()}，"
@@ -2830,8 +2879,12 @@ class AssistantApp:
                                          x["grade"], x["pieces"], x["weight"], x.get("note", "")),
                       tags=("in",))
         for x in outs:
+            note = x.get("note", "")
+            if x.get("offbook") or x.get("poc_only"):
+                note = ("表格无此批号·账外批次全额调减至0"
+                        + ("（件数0·按重量调减）" if x.get("weight_only") else ""))
             tv.insert("", "end", values=("其他出库(调减)", x["batch_no"], x["brand"], x["spec"],
-                                         x["grade"], x["pieces"], x["weight"], x.get("note", "")),
+                                         x["grade"], x["pieces"], x["weight"], note),
                       tags=("out",))
         for x in tail:
             tv.insert("", "end", values=("重量尾差·不建单", x["batch_no"], x["brand"], x["spec"],
@@ -2935,8 +2988,10 @@ class AssistantApp:
             return
         ins_pcs = round(sum(x["pieces"] for x in ins), 2)
         outs_pcs = round(sum(x["pieces"] for x in outs), 2)
-        self._log(f"补平计划：补入 {len(ins)} 条/{ins_pcs} 件，调减 {len(outs)} 条/{outs_pcs} 件，"
-                  f"重量尾差 {len(tail)} 条（只导出不建单），待人工 {len(manual)} 条（不自动开单）")
+        off_n = len([x for x in outs if x.get("offbook") or x.get("poc_only")])
+        self._log(f"补平计划：补入 {len(ins)} 条/{ins_pcs} 件，调减 {len(outs)} 条/{outs_pcs} 件"
+                  + (f"（含账外批次「表格无此批号」{off_n} 条，其他出库全额调减至0）" if off_n else "")
+                  + f"，重量尾差 {len(tail)} 条（只导出不建单），待人工 {len(manual)} 条（不自动开单）")
         self._adjust_plan = plan
         self._show_adjust_plan(plan, can_execute=True)
 
@@ -2989,6 +3044,16 @@ class AssistantApp:
         # 在 UI 线程拍下本次执行的开关快照，后台线程不再读 tk 变量
         self._adjust_run_save = bool(self.adj_save_var.get())
         self._adjust_run_approve = bool(self.adj_approve_var.get() and self._adjust_run_save)
+        # 补平前的库存基准快照：补平后回读 POC 用来核对「已调减的批号确实扣掉/归零」
+        try:
+            import copy
+            self._adjust_base_stock = copy.deepcopy(self.poc_stock or {})
+        except Exception:
+            self._adjust_base_stock = {}
+        self._prefetched_after_stock = None
+        self._prefetched_after_problems = []
+        self._last_applied_items = []
+        self._offbook_done_items = []
         self._update_adjust_buttons(busy=True)
         self.adj_stat.set("补平中… 正在连接 POC")
         # 待重跑清单 = 本次计划全部条目；成功一条移出一条，任何中断/单条失败都会精确留在里面
@@ -3007,6 +3072,8 @@ class AssistantApp:
         import traceback, datetime
         ins, outs = plan["inbound"], plan["outbound"]
         done, failed, checks, skipped = [], [], [], []
+        applied = []          # 本次保存成功的条目 [(kind, item)]，补平后回读核对预期结存用
+        offbook_done = []     # 本次成功出掉的『表格无此批号』账外批次
         doc_nos = []
         no = ""
         ledger_ok = []
@@ -3034,6 +3101,11 @@ class AssistantApp:
             def _check_one(it, got):
                 wb = client._norm_batch(it["batch_no"])
                 match = [g for g in got if g["batch"] == wb]
+                if match and it.get("grade"):
+                    g_same = [g for g in match
+                              if client._grade_eq(it.get("grade"), g.get("grade"))]
+                    if g_same:
+                        match = g_same
                 if not match:
                     return "未核到：列表里无此批号，可能未保存成功"
                 g = match[0]
@@ -3087,8 +3159,14 @@ class AssistantApp:
                 adj_kind = "in" if kind == "inbound" else "out"
                 for it in items:
                     prev = adj_ledger_get(biz_date, adj_kind, it["batch_no"], it.get("grade", ""))
-                    if (prev and abs(float(prev.get("pieces") or 0) - float(it["pieces"])) <= 0.01):
-                        self._log(f"  [补平台账已存在] {it['batch_no']} {it['pieces']}件 已于 "
+                    same = False
+                    if prev:
+                        same = abs(float(prev.get("pieces") or 0) - float(it["pieces"])) <= 0.01
+                        if it.get("weight_only"):
+                            wt_i = float(it.get("weight") or 0)
+                            same = same and abs(float(prev.get("weight") or 0) - wt_i) <= max(0.05, wt_i * 1e-4)
+                    if same:
+                        self._log(f"  [补平台账已存在] {it['batch_no']} {it['pieces']}件/{it.get('weight')}kg 已于 "
                                   f"{prev.get('ts')} 补平（单号 {prev.get('doc_no')}），跳过不重复建单")
                         skipped.append((it["batch_no"], f"台账已有单号 {prev.get('doc_no')}"))
                         self._adjust_mark_done(kind, it)
@@ -3196,6 +3274,13 @@ class AssistantApp:
                         for x in ok_items:
                             done.append(x["batch_no"])
                             self._adjust_mark_done(kind, x)
+                            applied.append((kind, x))
+                            if kind == "outbound" and (x.get("offbook") or x.get("poc_only")):
+                                offbook_done.append(x)
+                                self._log(f"  [账外批次已出库] 批号={x['batch_no']}（{x.get('grade', '')}）"
+                                          f"调减 {x.get('pieces')} 件 / {x.get('weight')} kg"
+                                          + (f"（单号 {no}）" if no else "")
+                                          + ("（件数0·按重量调减）" if x.get("weight_only") else ""))
                 else:
                     ledger_ok = []
                 client.close_adjust_doc()
@@ -3245,9 +3330,55 @@ class AssistantApp:
             _process("inbound", ins)
             _process("outbound", outs)
 
+            # ===== 补平后回读 POC：完整读取并核对已调减批号结存（账外批次必须归零）=====
+            stock_after = None
+            stock_after_info = {}
+            after_problems, offbook_checks = [], []
+            if applied and want_save:
+                try:
+                    self._log("补平后回读 POC『原料库存查询』（复位筛选→滚动到底→合计校验→核对调减结果）…")
+                    stock_after = client.read_stock(retries=3, log=self._log)
+                    stock_after_info = dict(getattr(client, "stock_read_info", {}) or {})
+                    after_problems, offbook_checks = self._verify_stock_after_adjust(
+                        stock_after, applied, offbook_done)
+                    self._log(f"补平后回读完成：{len(stock_after)} 个批号 / {stock_after_info.get('rows')} 行"
+                              f"（行号与底部合计校验一致）")
+                    for c in offbook_checks:
+                        self._log(f"  [账外批次归零核对] 批号={c['batch']} 调减 {c['pieces']} 件 / {c['weight']} kg → "
+                                  f"回读结存 {c['left_pieces']} 件 / {c['left_weight']} kg："
+                                  + ("已归零 ✔" if c["zero"] else "未归零 ✗"))
+                    for p in after_problems:
+                        self._log(f"  [补平回读差异] {p}")
+                except Exception as e:
+                    self._log(f"[警告] 补平后回读 POC 库存失败（收尾时会再完整重读一次）：{type(e).__name__}: {e}")
+                    stock_after = None
+            elif offbook_done and not want_save:
+                self._log("[提示] 未勾选保存草稿，账外批次未落单，无法回读确认归零。")
+            # 交给 _finish_adjust → _refresh_after_adjust 复用（避免再读 50 秒）；回读失败则留空让收尾重试
+            self._prefetched_after_stock = stock_after
+            self._prefetched_after_problems = list(after_problems)
+            self._last_applied_items = list(applied)
+            self._offbook_done_items = list(offbook_done)
+
             msg = (f"补平结束：成功 {len(done)} 条，失败 {len(failed)} 条，"
                    f"台账已有/已有未审核单跳过 {len(skipped)} 条，"
                    f"重量尾差 {len(plan['weight_tail'])} 条未处理。")
+            if offbook_done:
+                chk_map = {c["batch"]: c for c in offbook_checks}
+                msg += f"\n\n【账外批次已出库】表格无此批号，其他出库全额调减 {len(offbook_done)} 条："
+                for it in offbook_done:
+                    b = str(it.get("batch_no", "")).strip().upper()
+                    line = (f"\n  · {b}（{it.get('grade', '')}）：调减 {it.get('pieces')} 件 / "
+                            f"{it.get('weight')} kg")
+                    if it.get("weight_only"):
+                        line += "（POC 件数0，按重量调减）"
+                    c = chk_map.get(b)
+                    if c:
+                        line += (f" → 回读结存 {c['left_pieces']} 件 / {c['left_weight']} kg"
+                                 + ("（已归零 ✔）" if c["zero"] else "（未归零 ⚠）"))
+                    elif stock_after is None:
+                        line += "（回读待确认）"
+                    msg += line
             if doc_nos:
                 msg += "\n单号：" + "、".join(n or "(未读到)" for n in doc_nos)
             if skipped:
@@ -3340,9 +3471,86 @@ class AssistantApp:
         self._do_adjust({"inbound": list(ins), "outbound": list(outs),
                          "weight_tail": [], "manual": []})
 
+    def _verify_stock_after_adjust(self, stock: dict, applied: list, offbook_done: list):
+        """补平后回读核对：以补平前基准 ± 已成功条目 算预期结存，与回读比对；
+        账外批次（表格无此批号）必须结存归零。返回 (problems, offbook_checks)。"""
+        tol_p = 0.01
+        problems, checks = [], []
+        base = getattr(self, "_adjust_base_stock", {}) or {}
+
+        def fnum(v):
+            try:
+                return float(v or 0)
+            except Exception:
+                return 0.0
+
+        for kind, it in (applied or []):
+            b = str(it.get("batch_no", "")).strip().upper()
+            got = stock.get(b) or {}
+            gp, gw = fnum(got.get("pieces")), fnum(got.get("weight"))
+            pcs, wt = fnum(it.get("pieces")), fnum(it.get("weight"))
+            if b in base:
+                bp = fnum(base[b].get("pieces"))
+                bw = fnum(base[b].get("weight"))
+                want_p = bp + pcs if kind == "inbound" else bp - pcs
+                want_w = bw + wt if kind == "inbound" else bw - wt
+            else:
+                # 无基准：不对该条强判（账外批次仍由下面归零核对兜底）
+                continue
+            if want_p < 0 and want_p > -0.02:
+                want_p = 0.0
+            if want_w < 0 and want_w > -0.05:
+                want_w = 0.0
+            tol_w = max(0.05, abs(wt) * 1e-4)
+            if abs(gp - want_p) > tol_p or abs(gw - want_w) > tol_w:
+                problems.append(
+                    f"{b} 回读结存 {round(gp, 2)} 件 / {round(gw, 2)} kg，"
+                    f"预期 {round(want_p, 2)} 件 / {round(want_w, 2)} kg")
+
+        seen = set()
+        for it in (offbook_done or []):
+            b = str(it.get("batch_no", "")).strip().upper()
+            got = stock.get(b) or {}
+            gp, gw = fnum(got.get("pieces")), fnum(got.get("weight"))
+            zero = gp <= tol_p and gw <= 0.02
+            key = b
+            if key in seen:
+                continue
+            seen.add(key)
+            checks.append({
+                "batch": b, "grade": it.get("grade", ""),
+                "pieces": it.get("pieces"), "weight": it.get("weight"),
+                "left_pieces": round(gp, 2), "left_weight": round(gw, 2), "zero": zero,
+            })
+            if not zero:
+                problems.append(f"账外批次 {b} 回读结存未归零：{round(gp, 2)} 件 / {round(gw, 2)} kg")
+        return problems, checks
+
+    def _apply_post_stock(self, stock: dict, problems: list, tag: str):
+        """UI 线程：把补平后回读的完整库存作为新基准（与预期不符则保留旧基准并禁用补平）。"""
+        if problems:
+            self.poc_stock_valid = False
+            self.poc_stock_invalid_reason = "补平后回读与预期不符：" + "；".join(str(p) for p in problems[:5])
+            self._log(f"[警告] {tag}完整但结果与预期不符，保留原基准并禁用补平：{self.poc_stock_invalid_reason}")
+        else:
+            self.poc_stock = stock
+            self.poc_stock_source = "poc_ui"
+            self.poc_stock_valid = True
+            self.poc_stock_invalid_reason = ""
+            self._log(f"{tag}校验通过：{len(stock)} 个批号（已更新库存基准）")
+        self._after_refresh_stock()
+
     def _refresh_after_adjust(self):
-        """补平后自动完整重读 POC 库存（滚动到底+合计校验+导出表交叉核对）并重新比对；
-        读不完整/差异过大时保留原基准不替换，并禁用补平提示重新导入导出表。"""
+        """补平后自动完整重读 POC 库存并重新比对：优先复用 _run_adjust 里刚做完的回读；
+        没有则后台完整重读（滚动到底+合计校验），再与「补平前基准 ± 已成功条目」核对，
+        不一致 / 账外批次未归零 / 读取不完整 → 保留原基准并禁用补平。"""
+        pre = getattr(self, "_prefetched_after_stock", None)
+        if pre is not None:
+            self._prefetched_after_stock = None
+            problems = list(getattr(self, "_prefetched_after_problems", []) or [])
+            self._apply_post_stock(pre, problems, "补平后回读")
+            return
+
         def job():
             try:
                 from poc_outbound import PocClient, ANCHORS
@@ -3351,22 +3559,34 @@ class AssistantApp:
                 client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
                 client.attach()
                 stock = client.read_stock(retries=3, log=self._log)
-                ok, why = self._stock_vs_export_check(stock)
-                if not ok:
-                    raise RuntimeError("与导出表差异过大：" + why)
-                self.poc_stock = stock
-                self.poc_stock_source = "poc_ui"
-                self.poc_stock_valid = True
-                self.poc_stock_invalid_reason = ""
+                applied = list(getattr(self, "_last_applied_items", []) or [])
+                offbook = list(getattr(self, "_offbook_done_items", []) or [])
+                problems, checks = ([], [])
+                if applied:
+                    problems, checks = self._verify_stock_after_adjust(stock, applied, offbook)
+                    for c in checks:
+                        self._log(f"  [账外批次归零核对] 批号={c['batch']} 调减 {c['pieces']} 件 / {c['weight']} kg → "
+                                  f"回读结存 {c['left_pieces']} 件 / {c['left_weight']} kg："
+                                  + ("已归零 ✔" if c["zero"] else "未归零 ✗"))
+                    for p in problems:
+                        self._log(f"  [补平回读差异] {p}")
                 info = dict(getattr(client, "stock_read_info", {}) or {})
-                self._log(f"补平后已完整重读 POC 库存：{len(stock)} 批号 / {info.get('rows')} 行"
-                          f"（合计校验通过）")
+                self._log(f"补平后已完整重读 POC 库存：{len(stock)} 批号 / {info.get('rows')} 行（合计校验通过）")
+                self._prefetched_post = (stock, problems)
             except Exception as e:
-                # 保留原基准不替换，并禁用补平
+                self._prefetched_post = None
                 self.poc_stock_valid = False
                 self.poc_stock_invalid_reason = f"补平后重读 POC 库存不完整：{e}"
                 self._log(f"[警告] 补平后重读 POC 库存不完整，保留原基准不替换，已禁用补平：{type(e).__name__}: {e}")
-            self._ui(self._after_refresh_stock)
+
+            def apply():
+                got = getattr(self, "_prefetched_post", None)
+                if got is not None:
+                    self._prefetched_post = None
+                    self._apply_post_stock(got[0], list(got[1]), "补平后重读")
+                else:
+                    self._after_refresh_stock()
+            self._ui(apply)
         threading.Thread(target=self._com_thread(job, "补平后重取库存"), daemon=True).start()
 
     def _after_refresh_stock(self):

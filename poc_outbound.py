@@ -1208,24 +1208,42 @@ class PocClient:
         missing_idx = [i for i in range(max_idx + 1) if i not in allrows] if idxs else []
         sum_pcs = round(sum(rr[2] for rr in allrows.values()), 2)
         sum_wt = round(sum(rr[3] for rr in allrows.values()), 2)
-        # 按批号聚合（同批号多等级合成一条，与 read_poc_export 口径一致）
+        # 按批号聚合（同批号多等级合成一条，与 read_poc_export 口径一致）；
+        # 同时保留逐行档案（品牌/规格/等级/仓库/存货名称），供『表格无此批号』账外批次补全单据字段。
         stock = {}
         for idx in idxs:
             _, batch, pcs, wt, cells = allrows[idx]
             b = batch.strip().upper()
             if b not in stock:
-                stock[b] = {"pieces": 0.0, "weight": 0.0, "unit_weight": None, "brand": ""}
-            stock[b]["pieces"] += pcs
-            stock[b]["weight"] += wt
+                stock[b] = {"pieces": 0.0, "weight": 0.0, "unit_weight": None, "brand": "",
+                            "spec": "", "grade": "", "warehouse": "", "name": "", "rows": []}
+            e = stock[b]
+            e["pieces"] += pcs
+            e["weight"] += wt
             unit = self._to_float(cells.get("单件重"))
-            if unit > 0 and stock[b]["unit_weight"] is None:
-                stock[b]["unit_weight"] = round(unit, 2)
-            brand = str(cells.get("品牌") or "").strip()
-            if brand and not stock[b]["brand"]:
-                stock[b]["brand"] = brand
-        for v in stock.values():
-            v["pieces"] = round(v["pieces"], 2)
-            v["weight"] = round(v["weight"], 2)
+            if unit > 0 and e["unit_weight"] is None:
+                e["unit_weight"] = round(unit, 2)
+            vals = {}
+            for key, col in (("brand", "品牌"), ("spec", "规格"), ("grade", "等级"),
+                             ("warehouse", "仓库"), ("name", "存货名称")):
+                vals[key] = str(cells.get(col) or "").strip()
+                if vals[key] and not e[key]:
+                    e[key] = vals[key]
+            e["rows"].append({
+                "batch": b, "pieces": round(pcs, 2), "weight": round(wt, 2),
+                "unit_weight": round(unit, 2) if unit > 0 else None,
+                **vals,
+            })
+        for e in stock.values():
+            e["pieces"] = round(e["pieces"], 2)
+            e["weight"] = round(e["weight"], 2)
+            grades = []
+            for rr in e["rows"]:
+                g = rr.get("grade", "")
+                if g and g not in grades:
+                    grades.append(g)
+            if len(grades) > 1:
+                e["grade"] = "/".join(grades)
 
         info = {"rows": n_rows, "max_idx": max_idx, "missing_idx": len(missing_idx),
                 "batches": len(stock), "sum_pieces": sum_pcs, "sum_weight": sum_wt,
@@ -2444,10 +2462,18 @@ class PocClient:
 
     @staticmethod
     def _assert_adjust_amount(item: dict):
-        """件数>0、重量>0 才允许建单（POC 不接受 0 件单；重量尾差不该走建单）。"""
+        """件数/重量强校验。
+        - 普通补平：件数>0、重量>0 才允许建单（POC 不接受 0 件单；重量尾差不该走建单）。
+        - 账外批次按重量调减（weight_only，POC 库存件数=0 但有重量，如 E-726080072C）：
+          实测 POC 其他出库单允许该存货行『件数 0.00 / 重量 5040.00』直接带入并保存，
+          所以件数为 0 不拦，但重量必须 >0。"""
         pcs = PocClient._to_float(item.get("pieces"))
         wt = PocClient._to_float(item.get("weight"))
-        if pcs is None or pcs <= 0:
+        if item.get("weight_only"):
+            if pcs is None or pcs < -0.01:
+                raise RuntimeError(
+                    f"按重量调减的账外批次件数异常（{item.get('batch_no')} 件数={item.get('pieces')}）")
+        elif pcs is None or pcs <= 0:
             raise RuntimeError(
                 f"补平件数必须大于 0（{item.get('batch_no')} 件数={item.get('pieces')}），"
                 f"禁止建单：件差为 0 的只能进重量尾差清单")
@@ -2627,11 +2653,16 @@ class PocClient:
             wx = anch["detail_weight_col_x"]
             wy = qy
         qty = item["pieces"]
-        qty_str = str(int(qty)) if float(qty).is_integer() else str(qty)
-        pyautogui.doubleClick(qx, qy); time.sleep(0.3)
-        pyautogui.hotkey("ctrl", "a"); time.sleep(0.08)
-        self._set_clipboard(qty_str); pyautogui.hotkey("ctrl", "v"); time.sleep(0.15)
-        pyautogui.press("enter"); time.sleep(0.45)
+        if item.get("weight_only") or (self._to_float(qty) or 0) <= 0.01:
+            # 账外批次 POC 库存件数=0、仅有重量：实测 POC 带入该存货行时本身就是『件数 0.00 / 重量 5040.00』，
+            # 直接保留系统带入的 0 件，只按下面逻辑把重量填成全额调减值即可。
+            print(f"  账外批次 {item.get('batch_no')} POC 件数为 0：保留 0 件，按重量 {item.get('weight')} 全额调减")
+        else:
+            qty_str = str(int(qty)) if float(qty).is_integer() else str(qty)
+            pyautogui.doubleClick(qx, qy); time.sleep(0.3)
+            pyautogui.hotkey("ctrl", "a"); time.sleep(0.08)
+            self._set_clipboard(qty_str); pyautogui.hotkey("ctrl", "v"); time.sleep(0.15)
+            pyautogui.press("enter"); time.sleep(0.45)
         # 重量覆写：定重（重量÷件数=整数）按 件数×单件重 由系统带出，不覆写；
         # 非定重才按清单重量覆写（表格重量是实际磅重，与单件重口径不同）。
         weight = item.get("weight")

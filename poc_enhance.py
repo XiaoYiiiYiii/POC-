@@ -210,7 +210,10 @@ class HeaderMapper:
 
 # ---------------------------------------------------------------- 数据清洗
 def clean_rows(rows: list) -> tuple:
-    """过滤空行/无效数据：批号为空、件数非正、纯备注行。返回 (有效行, 跳过数)。"""
+    """过滤空行/无效数据：批号为空、件数与重量都为 0、纯备注行。返回 (有效行, 跳过数)。
+
+    规则同步：件数为 0 但重量 > 0 的行（如账外批次 E-726080072C，POC 件数 0、重量 5040）
+    不再被清洗拦掉，保留并标 weight_only=True，后续按 POC 允许的『0 件 + 全额重量』处理。"""
     good, skipped = [], 0
     for x in rows or []:
         batch = str(x.get("batch_no") or "").strip()
@@ -219,9 +222,16 @@ def clean_rows(rows: list) -> tuple:
             p = float(pieces) if pieces not in (None, "") else 0
         except (TypeError, ValueError):
             p = 0
-        if not batch or p <= 0:
+        try:
+            w = float(x.get("weight") or 0)
+        except (TypeError, ValueError):
+            w = 0
+        if not batch or (p <= 0 and w <= 0):
             skipped += 1
             continue
+        if p <= 0 and w > 0:
+            x = dict(x)
+            x["weight_only"] = True
         good.append(x)
     return good, skipped
 
