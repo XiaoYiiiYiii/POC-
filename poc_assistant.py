@@ -114,6 +114,23 @@ class AssistantApp:
         root.geometry("1280x840")
         root.minsize(1080, 720)
         self.cfg = core.load_config()
+        # 领用出库/其他出库默认表头配置：操作人、领用人（POC 参照里的『名称』，需能精确匹配）
+        _fo = self.cfg.get("fixed_outbound") or {}
+        _changed = False
+        if not str(_fo.get("operator") or "").strip():
+            _fo["operator"] = "玻璃厂生产公用"; _changed = True
+        # 旧默认『生产部』在 POC 领用人参照中不存在（只有 华恒生产部 / 抱古生产部），迁移为 华恒生产部
+        if str(_fo.get("receiver") or "").strip() in ("", "生产部"):
+            _fo["receiver"] = "华恒生产部"; _changed = True
+        self.cfg["fixed_outbound"] = _fo
+        if _changed:
+            try:
+                core.save_config(dict(self.cfg, sheet_name=""))
+            except Exception:
+                pass
+        self.out_operator_var = tk.StringVar(value=str(_fo.get("operator") or "玻璃厂生产公用"))
+        self.out_receiver_var = tk.StringVar(value=str(_fo.get("receiver") or "华恒生产部"))
+        self.max_rows_var = tk.StringVar(value=str(_fo.get("max_rows_per_doc") or 30))
         self.rows = []
         self.direction = tk.StringVar(value="inbound_mixed")
         # 开始录入的“录入类型”下拉（采购+调拨入库 / 采购入库 / 领用出库 / 调拨入库），与单据方向单选联动
@@ -252,17 +269,78 @@ class AssistantApp:
         self.tab_fix = ttk.Frame(nb)
         self.tab_auto = ttk.Frame(nb)
         self.tab_req = ttk.Frame(nb)
+        self.tab_set = ttk.Frame(nb)
         nb.add(self.tab_list, text="出入库清单")
         nb.add(self.tab_bal, text="结存对账")
         nb.add(self.tab_fix, text="定重校验")
         nb.add(self.tab_req, text="申请单核对")
         nb.add(self.tab_auto, text="⚡ 一键自动化")
+        nb.add(self.tab_set, text="助手设置")
 
         self._build_list_tab(self.tab_list)
         self._build_balance_tab(self.tab_bal)
         self._build_fix_tab(self.tab_fix)
         self._build_req_tab(self.tab_req)
         self._build_auto_tab(self.tab_auto)
+        self._build_settings_tab(self.tab_set)
+
+    # ===== 页签六：助手设置 =====
+    def _build_settings_tab(self, parent):
+        pad = {"padx": 10, "pady": 6}
+        hdr = ttk.LabelFrame(parent, text="领用出库 / 其他出库(调减) 单 默认表头（开单时自动在 POC 下拉参照中选中）")
+        hdr.pack(fill="x", **pad)
+        ttk.Label(hdr, text="操作人:", width=10).grid(row=0, column=0, sticky="e", padx=(8, 4), pady=8)
+        self.out_operator_combo = ttk.Combobox(
+            hdr, textvariable=self.out_operator_var, width=34, state="normal",
+            values=["玻璃厂生产公用", "华恒生产部", "抱古生产部"])
+        self.out_operator_combo.grid(row=0, column=1, sticky="w", pady=8)
+        ttk.Label(hdr, text="领用人:", width=10).grid(row=1, column=0, sticky="e", padx=(8, 4), pady=8)
+        self.out_receiver_combo = ttk.Combobox(
+            hdr, textvariable=self.out_receiver_var, width=34, state="normal",
+            values=["华恒生产部", "抱古生产部", "华恒（玻璃厂）"])
+        self.out_receiver_combo.grid(row=1, column=1, sticky="w", pady=8)
+        ttk.Label(hdr, text="说明：填写的名称必须与 POC 参照弹窗里的『名称』一致（可下拉选，也可直接输入）；"
+                            "保存前会校验仓库/领用部门/操作人/领用人/出库类型/日期，任一为空禁止保存。",
+                  foreground="#666", wraplength=820, justify="left").grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 8))
+
+        splitf = ttk.LabelFrame(parent, text="出库单拆单与安全")
+        splitf.pack(fill="x", **pad)
+        ttk.Label(splitf, text="单张出库单明细行数上限:").grid(row=0, column=0, sticky="e", padx=(8, 4), pady=8)
+        ttk.Entry(splitf, textvariable=self.max_rows_var, width=8).grid(row=0, column=1, sticky="w", pady=8)
+        ttk.Label(splitf, text="条（超出自动拆成多张单，每张单都自动带全操作人/领用人等表头；"
+                               "POC 单张行数上限变小时改这里）", foreground="#666").grid(
+            row=0, column=2, sticky="w", padx=6, pady=8)
+
+        bf = ttk.Frame(parent)
+        bf.pack(fill="x", **pad)
+        ttk.Button(bf, text="保存助手设置", command=self._save_assistant_settings).pack(side="left", padx=4)
+
+        self.set_status_var = tk.StringVar(value="")
+        ttk.Label(parent, textvariable=self.set_status_var, foreground="#1f6f3f").pack(anchor="w", padx=14, pady=6)
+
+    def _save_assistant_settings(self):
+        op = self.out_operator_var.get().strip()
+        rc = self.out_receiver_var.get().strip()
+        if not op or not rc:
+            messagebox.showwarning("提示", "操作人、领用人都不能为空。")
+            return
+        try:
+            mr = int(float(self.max_rows_var.get().strip() or "30"))
+            if mr <= 0:
+                raise ValueError
+        except Exception:
+            messagebox.showwarning("提示", "单张行数上限必须是正整数。")
+            return
+        fo = dict(self.cfg.get("fixed_outbound") or {})
+        fo.update({"operator": op, "receiver": rc, "max_rows_per_doc": mr})
+        self.cfg["fixed_outbound"] = fo
+        try:
+            core.save_config(dict(self.cfg, sheet_name=""))
+            self.set_status_var.set(f"已保存：操作人={op}，领用人={rc}，单张行数上限={mr} 条（已写入配置文件）")
+            self._log(f"[助手设置] 已保存 操作人={op} 领用人={rc} 单张行数上限={mr}")
+        except Exception as e:
+            messagebox.showerror("保存失败", f"配置写入失败：{e}")
 
     # ===== 页签一：出入库清单 =====
     def _build_list_tab(self, parent):
@@ -619,12 +697,41 @@ class AssistantApp:
         else:
             client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
-            client.open_new_outbound()
+            try:
+                client.doc_date = self._target_date()
+            except Exception:
+                pass
             total = len(pending)
-            for idx, item in enumerate(pending, 1):
-                step(item, idx, total, client, client.enter_one)
-            client.save()
-            client.approve()
+
+            def _out_prog(idx, tot, item):
+                if runner.cancelled():
+                    raise KeyboardInterrupt("用户紧急停止")
+                runner.progress.update(stage="录入 POC", index=idx, total=tot,
+                                       message=f"{idx}/{tot} {item.get('batch_no','')}")
+                self.root.after(0, lambda: self.enh_status.set(
+                    f"录入中 {idx}/{tot}：{item.get('batch_no','')}"))
+                self.root.after(0, lambda: self.pbar.configure(value=int(idx / max(1, tot) * 100)))
+                try:
+                    ok_max, fixed = client._ensure_main_maximized()
+                    if fixed:
+                        self._log("  [窗口] 检测到 POC 主窗不是最大化，已自动最大化后继续录入")
+                except Exception:
+                    pass
+
+            res = self._process_outbound_docs(client, pending, tag="领用出库", progress_cb=_out_prog)
+            for it in res["success"]:
+                ck.mark_done(it)
+                enh.OperationLog().write_item(sess_id, it, "成功")
+                success += 1
+            for it, why in res["failed"]:
+                failed += 1
+                errors.append(f"{it.get('batch_no')}: {why}")
+                ck.mark_failed(it, why)
+                enh.OperationLog().write_item(sess_id, it, "失败", why)
+                self._log(f"  [失败] {it.get('batch_no')}: {why}")
+            self._log(f"[一键] 出库共保存 {len(res['docs'])} 张单："
+                      + "、".join(f"{d['doc_no'] or '(无单号)'}({d['rows']}行/{d['pieces']}件/{d['weight']}kg)"
+                                 for d in res["docs"]))
         if not runner.cancelled():
             ck.complete()
         return {"success": success, "failed": failed, "errors": errors, "skipped": len(rows) - len(pending)}
@@ -3209,64 +3316,120 @@ class AssistantApp:
                     self._log(f"  {tag}条目均已有未审核单/台账记录，跳过建单。")
                     return
 
-                self._log(f"准备开{'其他入库' if kind == 'inbound' else '其他出库'}单，录 {len(items)} 条…")
-                client.warnings = []
-                ok_items = []
-                doc_fail_streak = 0
-                for i, item in enumerate(items, 1):
-                    seq += 1
-                    msg_i = f"补平中… {seq}/{total}  {tag} {item['batch_no']} {item['pieces']}件"
-                    self._ui(lambda s=msg_i: self.adj_stat.set(s))
-                    self._log(f"  {tag} {i}/{len(items)}（总 {seq}/{total}）："
-                              f"{item['batch_no']} {item['pieces']} 件 / {item['weight']} kg")
-                    # 2.1) 确保单据窗已打开；3 次重试仍失败 → 这一条标失败跳过，继续下一条
-                    try:
-                        _ensure_doc(kind, item)
-                        doc_fail_streak = 0
-                    except Exception as e:
-                        doc_fail_streak += 1
-                        why = f"{type(e).__name__}: {e}"
-                        _fail_item(kind, item, f"开单窗口失败→跳过本条：{why}")
-                        if doc_fail_streak >= 2:
-                            # 连续两条都开不出单据窗：剩余条目直接标失败，不再空耗时间
-                            for rest in items[i:]:
-                                _fail_item(kind, rest, f"连续开单失败，剩余条目跳过：{why}")
-                            break
-                        continue
-                    # 2.2) 录一条；单条失败只标这一条，继续跑下一条，绝不中断整批
-                    try:
-                        if client.add_adjust_detail(item):   # 内含 件数>0 重量>0 断言
-                            ok_items.append(item)
-                        else:
-                            _fail_item(kind, item, "POC 存货参照未唯一匹配，已跳过，请人工核实")
-                    except Exception as e:
-                        tb = traceback.format_exc()
-                        self._log(f"  单条失败 {item['batch_no']}: {type(e).__name__}: {e!r}\n{tb}")
-                        _fail_item(kind, item, f"录入明细失败：{type(e).__name__}: {e}")
+                max_rows = self._outbound_max_rows()
+                if max_rows <= 0 or max_rows > len(items):
+                    chunks = [items]
+                else:
+                    chunks = [items[i:i + max_rows] for i in range(0, len(items), max_rows)]
+                if len(chunks) > 1:
+                    self._log(f"  [拆单] {tag}共 {len(items)} 条，超过单张上限 {max_rows} 条，"
+                              f"自动拆成 {len(chunks)} 张单："
+                              + "、".join(f"第{k}张{len(c)}条" for k, c in enumerate(chunks, 1)))
+                self._log(f"准备开{'其他入库' if kind == 'inbound' else '其他出库'}单，共 {len(items)} 条"
+                          + (f"，分 {len(chunks)} 张单" if len(chunks) > 1 else "") + "…")
+                all_ok_items = []
+                for ci, chunk in enumerate(chunks, 1):
+                    part_tag = f"{tag}单第{ci}/{len(chunks)}张" if len(chunks) > 1 else f"{tag}单"
+                    self._log(f"  ===== {part_tag}：{len(chunk)} 条 =====")
+                    client.warnings = []
+                    ok_items = []
+                    doc_fail_streak = 0
+                    for i, item in enumerate(chunk, 1):
+                        seq += 1
+                        msg_i = f"补平中… {seq}/{total}  {tag} {item['batch_no']} {item['pieces']}件"
+                        self._ui(lambda s=msg_i: self.adj_stat.set(s))
+                        self._log(f"  {tag} {i}/{len(chunk)}（总 {seq}/{total}）："
+                                  f"{item['batch_no']} {item['pieces']} 件 / {item['weight']} kg")
+                        # 2.1) 确保单据窗已打开；3 次重试仍失败 → 这一条标失败跳过，继续下一条
                         try:
-                            # 关掉残留的存货参照弹窗，避免影响下一条
-                            popup = client._topmost_popup()
-                            if popup is not None:
-                                btn = client._popup_btn(
-                                    popup, "关闭",
-                                    (client.adjust_anch.get("detail_popup") or {}).get("close_btn"))
-                                if btn:
-                                    import pyautogui
-                                    pyautogui.click(*btn)
-                                    time.sleep(0.3)
+                            _ensure_doc(kind, item)
+                            doc_fail_streak = 0
+                        except Exception as e:
+                            doc_fail_streak += 1
+                            why = f"{type(e).__name__}: {e}"
+                            _fail_item(kind, item, f"开单窗口失败→跳过本条：{why}")
+                            if doc_fail_streak >= 2:
+                                for rest in chunk[i:]:
+                                    _fail_item(kind, rest, f"连续开单失败，剩余条目跳过：{why}")
+                                break
+                            continue
+                        # 2.2) 录一条；单条失败只标这一条，继续跑下一条，绝不中断整批
+                        try:
+                            if client.add_adjust_detail(item):   # 内含 件数>0 重量>0 断言
+                                ok_items.append(item)
+                            else:
+                                _fail_item(kind, item, "POC 存货参照未唯一匹配，已跳过，请人工核实")
+                        except Exception as e:
+                            tb = traceback.format_exc()
+                            self._log(f"  单条失败 {item['batch_no']}: {type(e).__name__}: {e!r}\n{tb}")
+                            _fail_item(kind, item, f"录入明细失败：{type(e).__name__}: {e}")
+                            try:
+                                # 关掉残留的存货参照弹窗，避免影响下一条
+                                popup = client._topmost_popup()
+                                if popup is not None:
+                                    btn = client._popup_btn(
+                                        popup, "关闭",
+                                        (client.adjust_anch.get("detail_popup") or {}).get("close_btn"))
+                                    if btn:
+                                        import pyautogui
+                                        pyautogui.click(*btn)
+                                        time.sleep(0.3)
+                            except Exception:
+                                pass
+                            continue
+
+                    if not ok_items:
+                        ledger_ok = []
+                        try:
+                            client.close_adjust_doc()
                         except Exception:
                             pass
                         continue
 
-                if ok_items:
-                    saved_ok = False
+                    # 2.3) 保存前整单复核：行数、逐行批号/规格/等级/件数/重量、底部合计，任一不符禁止保存/审核
                     try:
-                        client.save_adjust()        # 保存前断言日期（未勾保存草稿则为空操作）
+                        rev = client.review_adjust_doc(ok_items, log=self._log)
+                    except Exception as e:
+                        tb = traceback.format_exc()
+                        rev = {"ok": False, "problems": [f"整单复核异常：{type(e).__name__}: {e}"],
+                               "doc_sum": (0.0, 0.0), "footer": (None, None)}
+                        self._log(f"  整单复核异常: {type(e).__name__}: {e!r}\n{tb}")
+                    if not rev.get("ok"):
+                        probs = rev.get("problems") or ["未知差异"]
+                        self._log(f"  [整单复核未通过] {part_tag}禁止保存和审核，本张 {len(ok_items)} 条标记失败，"
+                                  f"差异 {len(probs)} 项：")
+                        for p in probs:
+                            self._log(f"    - {p}")
+                        _pops = list(probs); _k = kind
+                        self._ui(lambda pp=_pops, k=_k: messagebox.showerror(
+                            "整单复核未通过，已禁止保存",
+                            f"{'其他入库' if k == 'inbound' else '其他出库'}单整单复核未通过，已禁止保存和审核。\n"
+                            f"差异明细（共 {len(pp)} 项）：\n" + "\n".join(f"· {x}" for x in pp[:20])
+                            + ("\n……其余见日志" if len(pp) > 20 else "")))
+                        for x in ok_items:
+                            _fail_item(kind, x, "整单复核未通过，已禁止保存：" + "；".join(probs[:3]), shot=False)
+                        try:
+                            client.close_adjust_doc()
+                        except Exception:
+                            pass
+                        ledger_ok = []
+                        continue
+                    dpcs, dwt = rev.get("doc_sum", (0.0, 0.0))
+                    ftr = rev.get("footer", (None, None))
+                    self._log(f"  [整单复核通过] {part_tag} 行数={len(ok_items)} 合计={dpcs}件/{dwt}kg "
+                              f"底部合计OCR={ftr[0]}件/{ftr[1]}kg 逐行回读全部一致")
+
+                    saved_ok = False
+                    no = ""
+                    try:
+                        client.save_adjust()        # 保存前校验表头必填+复核闸门+日期（未勾保存草稿则为空操作）
                         no = client.read_adjust_doc_no()
                         doc_nos.append(no)
-                        self._log(f"  {tag}单已保存，单号={no or '(未读到)'}"
+                        self._log(f"  [整单汇总] {part_tag} 单号={no or '(未读到)'} 行数={len(ok_items)} "
+                                  f"合计={dpcs}件/{dwt}kg 逐行回读校验=通过"
+                                  + (f"（拆单第{ci}/{len(chunks)}张）" if len(chunks) > 1 else "")
                                   + ("" if client.cfg["save_document"] else "（未勾保存草稿，仅停留草稿）"))
-                        client.approve_adjust()     # 审核前断言日期；默认不勾审核=空操作
+                        client.approve_adjust()     # 审核前校验表头+复核闸门+日期；默认不勾审核=空操作
                         ledger_ok = list(ok_items)  # 关单后补单号再落台账
                         saved_ok = True
                     except Exception as e:
@@ -3287,35 +3450,37 @@ class AssistantApp:
                                           f"调减 {x.get('pieces')} 件 / {x.get('weight')} kg"
                                           + (f"（单号 {no}）" if no else "")
                                           + ("（件数0·按重量调减）" if x.get("weight_only") else ""))
-                else:
-                    ledger_ok = []
-                client.close_adjust_doc()
-                # 单据窗读不到单号时，用列表（批号+件数）兜底，台账里必须留下单号
-                if ledger_ok and not no:
+                        all_ok_items.extend(ok_items)
                     try:
-                        det = client.read_adjust_details(kind)
-                        for x in ledger_ok:
-                            hit = next((d for d in det
-                                        if str(d.get("doc_no") or "").strip()
-                                        and str(d.get("batch") or "").strip().upper()
-                                        == str(x["batch_no"]).strip().upper()), None)
-                            if hit:
-                                no = str(hit["doc_no"]).strip()
-                                self._log(f"  [单号兜底] 从列表取到单号 {no}")
-                                break
-                    except Exception as e:
-                        self._log(f"  [单号兜底] 列表读取失败: {type(e).__name__}: {e}")
-                if ledger_ok:
-                    try:
-                        ak = "in" if kind == "inbound" else "out"
-                        for x in ledger_ok:
-                            adj_ledger_put(biz_date, ak, x["batch_no"], x.get("grade", ""),
-                                           no, x.get("pieces"), x.get("weight"))
-                    except Exception as e:
-                        self._log(f"  [台账] 写入失败: {type(e).__name__}: {e}")
-                for w in client.warnings:
-                    self._log(f"  [提示] {w}")
-
+                        client.close_adjust_doc()
+                    except Exception:
+                        pass
+                    # 单据窗读不到单号时，用列表（批号+件数）兜底，台账里必须留下单号
+                    if ledger_ok and not no:
+                        try:
+                            det = client.read_adjust_details(kind)
+                            for x in ledger_ok:
+                                hit = next((d for d in det
+                                            if str(d.get("doc_no") or "").strip()
+                                            and str(d.get("batch") or "").strip().upper()
+                                            == str(x["batch_no"]).strip().upper()), None)
+                                if hit:
+                                    no = str(hit["doc_no"]).strip()
+                                    self._log(f"  [单号兜底] 从列表取到单号 {no}")
+                                    break
+                        except Exception as e:
+                            self._log(f"  [单号兜底] 列表读取失败: {type(e).__name__}: {e}")
+                    if ledger_ok:
+                        try:
+                            ak = "in" if kind == "inbound" else "out"
+                            for x in ledger_ok:
+                                adj_ledger_put(biz_date, ak, x["batch_no"], x.get("grade", ""),
+                                               no, x.get("pieces"), x.get("weight"))
+                        except Exception as e:
+                            self._log(f"  [台账] 写入失败: {type(e).__name__}: {e}")
+                    for w in client.warnings:
+                        self._log(f"  [提示] {w}")
+                ok_items = all_ok_items
                 if not ok_items:
                     return
                 if not client.cfg["save_document"]:
@@ -3981,47 +4146,176 @@ class AssistantApp:
         finally:
             self.root.after(0, lambda: self.run_btn.configure(state="normal"))
 
+    def _outbound_max_rows(self) -> int:
+        """单张出库单明细行数上限（可配置）：fixed_outbound.max_rows_per_doc 或 runtime.max_rows_per_doc。"""
+        for src in (self.cfg.get("fixed_outbound") or {}, self.cfg.get("runtime") or {}, self.cfg):
+            try:
+                v = src.get("max_rows_per_doc")
+                if v is not None and str(v).strip() != "":
+                    iv = int(float(v))
+                    if iv > 0:
+                        return iv
+            except Exception:
+                continue
+        return 30
+
+    def _process_outbound_docs(self, client, rows, tag="领用出库", progress_cb=None):
+        """领用出库统一流程：按行数上限拆单 → 每张开单并自动填表头 → 逐行录入（逐行回读）→
+        保存前整单复核（行数/逐行/底部合计）→ 通过才保存/审核 → 记录单号/行数/合计/校验结果。
+        返回 {"success": [items], "failed": [(item, reason)], "docs": [...], "aborted": bool}。"""
+        import traceback
+        max_rows = self._outbound_max_rows()
+        if max_rows <= 0 or max_rows >= len(rows):
+            chunks = [list(rows)]
+        else:
+            chunks = [list(rows[i:i + max_rows]) for i in range(0, len(rows), max_rows)]
+        if len(chunks) > 1:
+            self._log(f"[拆单] {tag}共 {len(rows)} 条，超过单张上限 {max_rows} 条，自动拆成 {len(chunks)} 张单："
+                      + "、".join(f"第{k}张{len(c)}条" for k, c in enumerate(chunks, 1)))
+        else:
+            self._log(f"[{tag}] 共 {len(rows)} 条，单张上限 {max_rows} 条，开 1 张单。")
+        success, failed, docs = [], [], []
+        idx_all = 0
+        for ci, chunk in enumerate(chunks, 1):
+            part = f"{tag}单第{ci}/{len(chunks)}张" if len(chunks) > 1 else f"{tag}单"
+            self._log(f"===== {part}：{len(chunk)} 条 =====")
+            try:
+                self._log("已连接 POC，导航到出库列表并开单…")
+                client.open_new_outbound()
+                for w in getattr(client, "warnings", []):
+                    self._log("  [需人工补] " + w)
+                missing, values = client.validate_outbound_header()
+                if missing:
+                    detail = "、".join(f"{m}={values.get(m, '') or '空'}" for m in missing)
+                    raise RuntimeError(f"出库单表头必填项不完整：{detail}；已禁止保存")
+                self._log("  [表头] " + "，".join(f"{k}={v}" for k, v in values.items() if k != "日期" and v)
+                          + f"，日期={values.get('日期', client.doc_date)} 校验通过 ✔")
+                ok_items = []
+                for i, item in enumerate(chunk, 1):
+                    idx_all += 1
+                    self._log(f"录入第 {i}/{len(chunk)} 条（第 {idx_all}/{len(rows)} 条）："
+                              f"{item['batch_no']} {item['pieces']} 件 / {item.get('weight')} kg")
+                    if progress_cb:
+                        try:
+                            progress_cb(idx_all, len(rows), item)
+                        except Exception:
+                            pass
+                    client.enter_one(item, i)
+                    ok_items.append(item)
+            except Exception as e:
+                tb = traceback.format_exc()
+                self._log(f"[{part} 失败] {type(e).__name__}: {e}\n{tb}")
+                reason = f"{type(e).__name__}: {e}"
+                for it in chunk:
+                    if it not in success and all(it is not x[0] for x in failed):
+                        failed.append((it, reason))
+                try:
+                    client.close_doc()
+                except Exception:
+                    pass
+                continue
+
+            # 保存前整单复核：滚回顶部逐屏回读全部行 + 底部合计
+            try:
+                rev = client.review_outbound_doc(ok_items, log=self._log)
+            except Exception as e:
+                tb = traceback.format_exc()
+                self._log(f"[{part} 整单复核异常] {type(e).__name__}: {e}\n{tb}")
+                rev = {"ok": False, "problems": [f"整单复核异常：{type(e).__name__}: {e}"],
+                       "doc_sum": (0.0, 0.0), "footer": (None, None)}
+            if not rev.get("ok"):
+                probs = rev.get("problems") or ["未知差异"]
+                self._log(f"[{part} 整单复核未通过] 已禁止保存和审核，差异 {len(probs)} 项：")
+                for p in probs:
+                    self._log(f"  [禁止保存] {p}")
+                _pp = list(probs)
+                self._ui(lambda pp=_pp: messagebox.showerror(
+                    "整单复核未通过，已禁止保存",
+                    f"{tag}单整单复核未通过，已禁止保存和审核。\n差异明细（共 {len(pp)} 项）：\n"
+                    + "\n".join(f"· {x}" for x in pp[:20]) + ("\n……其余见日志" if len(pp) > 20 else "")))
+                for it in ok_items:
+                    failed.append((it, "整单复核未通过，已禁止保存：" + "；".join(probs[:3])))
+                try:
+                    client.close_doc()
+                except Exception:
+                    pass
+                return {"success": success, "failed": failed, "docs": docs, "aborted": True}
+
+            dpcs, dwt = rev.get("doc_sum", (0.0, 0.0))
+            ftr = rev.get("footer", (None, None))
+            self._log(f"[整单复核通过] {part} 行数={len(ok_items)} 合计={dpcs}件/{dwt}kg "
+                      f"底部合计OCR={ftr[0]}件/{ftr[1]}kg 逐行回读全部一致 ✔")
+            try:
+                client.save()
+            except Exception as e:
+                tb = traceback.format_exc()
+                self._log(f"[{part} 保存被拦截/失败] {type(e).__name__}: {e}\n{tb}")
+                _ee = f"{type(e).__name__}: {e}"
+                self._ui(lambda msg=_ee: messagebox.showerror("保存被拦截", f"{tag}单保存失败，未保存：\n{msg}"))
+                for it in ok_items:
+                    failed.append((it, f"保存失败：{e}"))
+                try:
+                    client.close_doc()
+                except Exception:
+                    pass
+                return {"success": success, "failed": failed, "docs": docs, "aborted": True}
+            doc_no = ""
+            try:
+                doc_no = client.read_doc_no() or ""
+            except Exception:
+                doc_no = ""
+            self._log(f"[整单汇总] {part} 单号={doc_no or '(未读到)'} 行数={len(ok_items)} "
+                      f"合计={dpcs}件/{dwt}kg 逐行回读校验=通过"
+                      + (f"（拆单第{ci}/{len(chunks)}张）" if len(chunks) > 1 else "")
+                      + ("（未勾保存草稿，仅停留草稿）" if not client.cfg["save_document"] else ""))
+            try:
+                client.approve()
+                if client.cfg.get("approve_document"):
+                    self._log(f"  [审核] {part} 单号={doc_no or '(未读到)'} 已审核")
+            except Exception as e:
+                tb = traceback.format_exc()
+                self._log(f"[{part} 审核失败] {type(e).__name__}: {e}\n{tb}")
+                for it in ok_items:
+                    failed.append((it, f"已保存草稿（单号 {doc_no or '未知'}）但审核失败：{e}"))
+                try:
+                    client.close_doc()
+                except Exception:
+                    pass
+                continue
+            docs.append({"doc_no": doc_no, "rows": len(ok_items), "pieces": dpcs, "weight": dwt,
+                         "part": part, "items": list(ok_items)})
+            success.extend(ok_items)
+            try:
+                client.close_doc()
+            except Exception:
+                pass
+        return {"success": success, "failed": failed, "docs": docs, "aborted": False}
+
     def _run_outbound(self, rows):
         try:
             from poc_outbound import PocClient, ANCHORS
             rt = dict(self.cfg["runtime"])
             rt["dry_run"] = False
             rt["save_document"] = self.save_var.get()
-            rt["approve_document"] = self.approve_var.get()
+            rt["approve_document"] = self.approve_var.get() and self.save_var.get()
             client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
-            self._log("已连接 POC，导航到出库列表并开单…")
-            client.open_new_outbound()
-            for w in getattr(client, "warnings", []):
-                self._log("  [需人工补] " + w)
-            for i, item in enumerate(rows, 1):
-                self._log(f"录入第 {i}/{len(rows)} 条：{item['batch_no']} {item['pieces']} 件")
-                client.enter_one(item, i)
-            # 录后自审：回读单据明细与清单逐条核对
-            self._log("录入完成，开始自审回读核对…")
-            audit = client.audit_outbound(rows)
-            self._log(f"自审：回读 {len(audit['doc'])} 行，一致 {len(audit['ok'])}，"
-                      f"件数不符 {len(audit['mismatch'])}，单据缺 {len(audit['missing'])}，"
-                      f"单据多 {len(audit['extra'])}")
-            for m in audit["mismatch"]:
-                self._log(f"  [不符] {m['batch']} 单据 {m['doc_pieces']} 件 / 应 {m['want_pieces']} 件")
-            for m in audit["missing"]:
-                self._log(f"  [缺失] {m['batch']} {m.get('grade','')} 应 {m['pieces']} 件，单据未录到")
-            for m in audit["extra"]:
-                self._log(f"  [多余] row {m['row']} {m['batch']} {m['pieces']} 件，清单无对应")
-            # 件数不符的行自动改填清单件数；批号缺/多属行错位，需人工删行重录
-            if audit["mismatch"]:
-                self._log("正在自动修正件数不符的行…")
-                fixed = client.apply_mismatch_fix(audit["mismatch"])
-                self._log(f"已修正 {fixed} 条；复核中…")
-                audit2 = client.audit_outbound(rows)
-                self._log(f"复核：件数不符 {len(audit2['mismatch'])}，"
-                          f"单据缺 {len(audit2['missing'])}，单据多 {len(audit2['extra'])}")
-                for m in audit2["mismatch"]:
-                    self._log(f"  [仍不符] {m['batch']} 单据 {m['doc_pieces']} / 应 {m['want_pieces']}")
-            client.save()
-            client.approve()
-            self._log("出库流程结束。")
+            try:
+                client.doc_date = self._target_date()
+            except Exception:
+                pass
+            res = self._process_outbound_docs(client, rows, tag="领用出库")
+            ok_n = len(res["success"])
+            fail_n = len(res["failed"])
+            self._log(f"出库流程结束：成功 {ok_n} 条，失败 {fail_n} 条，"
+                      f"共保存 {len(res['docs'])} 张单："
+                      + "、".join(f"{d['doc_no'] or '(无单号)'}({d['rows']}行/{d['pieces']}件/{d['weight']}kg)"
+                                 for d in res["docs"]))
+            if res["failed"]:
+                msg = "\n".join(f"· {it.get('batch_no')}：{r}" for it, r in res["failed"][:20])
+                self._ui(lambda: messagebox.showwarning(
+                    "领用出库部分失败",
+                    f"成功 {ok_n} 条，失败 {fail_n} 条。\n失败明细：\n{msg}"))
         except Exception as e:
             self._log(f"录入出错: {e}")
             self._ui(lambda: messagebox.showerror("错误", f"录入出错:\n{e}"))
