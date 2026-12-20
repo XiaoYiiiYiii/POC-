@@ -2813,6 +2813,39 @@ class PocClient:
                          "status": status, "supplier": supplier, "detail_rect": detail_rect})
         return rows
 
+    def _click_list_query(self, list_name: str, wait: float = 1.5) -> bool:
+        """点列表页签工具栏的【查询】刷新数据（已打开的页签切回来不会自动重查）。
+        优先用 UIA 找 ButtonControl(Name='查询') 取真实坐标，失败不抛异常。"""
+        try:
+            import pyautogui
+            child = self._find_mdi_child(list_name)
+            if child is None:
+                return False
+            hit = [None]
+            def walk(x, d=0):
+                if d > 12 or hit[0] is not None:
+                    return
+                try:
+                    if x.ControlTypeName == "ButtonControl" and (x.Name or "").strip() == "查询":
+                        r = x.BoundingRectangle
+                        if r and r.right > r.left and r.bottom > r.top:
+                            hit[0] = ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                            return
+                    for ch in x.GetChildren():
+                        walk(ch, d + 1)
+                except Exception:
+                    pass
+            walk(child)
+            if hit[0] is None:
+                print(f"  [列表刷新] {list_name} 未找到【查询】按钮，按当前列表内容读取")
+                return False
+            pyautogui.click(*hit[0])
+            time.sleep(wait)
+            return True
+        except Exception as e:
+            print(f"  [列表刷新] {list_name} 点【查询】失败: {type(e).__name__}: {e}")
+            return False
+
     def list_unapproved_adjust(self, kind: str) -> dict:
         """开单前防重：查『原料其它入库列表/原料其它出库列表』里同方向的未审核单明细。
         返回 {批号(upper): [{"doc_no","status","pieces"}, ...]}。
@@ -2827,6 +2860,8 @@ class PocClient:
             if child is not None:
                 self._force_front(child.NativeWindowHandle, maximize=False)
                 time.sleep(0.3)
+            # 已打开的列表页签切回来不会自动重查：必须点一次【查询】，否则读到空列表/旧数据
+            self._click_list_query(list_name)
             rows = self._list_doc_rows_for(list_name)
         except Exception as e:
             print(f"  [防重] 读取 {list_name} 失败: {type(e).__name__}: {e}")
@@ -2858,6 +2893,7 @@ class PocClient:
         if child is not None:
             self._force_front(child.NativeWindowHandle, maximize=False)
             time.sleep(0.4)
+        self._click_list_query(list_name)
         rows = self._list_doc_rows_for(list_name)
         details, seen = [], set()
         for r in rows:
@@ -2869,10 +2905,15 @@ class PocClient:
             if rect is None:
                 continue
             pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-            time.sleep(1.5)
-            h = self._find_child_hwnd(doc_title)
+            h = None
+            for _w in range(12):          # 单据窗打开可能需 2~3 秒，轮询等待
+                time.sleep(0.3)
+                h = self._find_child_hwnd(doc_title)
+                if h:
+                    break
             if not h:
                 continue
+            time.sleep(0.3)
             self.doc_hwnd = h
             for cols in self._detail_cells().values():
                 b = cols.get("批号", {}).get("value")
