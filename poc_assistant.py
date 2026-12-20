@@ -84,6 +84,23 @@ RECORD_TYPES = {
 }
 
 
+class _DateSyncError(RuntimeError):
+    """读取 POC 前日期同步失败（含「当前仍为 X 月 X 日，已停止读取」），调用方必须停止读取。"""
+
+
+def _latest_sheet_name(names):
+    """从页签列表里挑业务日期最大的那一页（如 12月20日）；解析不出日期时退回第一页。"""
+    import poc_preflight as _pf
+    best, best_d = "", ""
+    for n in names or []:
+        d = _pf.parse_date(n)
+        if d and d > best_d:
+            best, best_d = n, d
+    if best:
+        return best
+    return (list(names or [""]) or [""])[0]
+
+
 class AssistantApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -115,7 +132,14 @@ class AssistantApp:
         self.poc_read_error = ""
         self.poc_state = "unknown"      # unknown / ok / fail（fail 时禁止录入）
         self.poc_fail_msg = ""
-        self.auto_mark_var = tk.BooleanVar(value=True)  # 读表后自动比对 POC 已录
+        self.poc_date_sync_failed = False  # 最近一次读取是否因「POC 日期切换失败」被中止
+        # 三个 POC 行为开关（持久化到 data 下配置）：
+        #   启动后自动连接 POC —— 默认关闭；关闭时启动/自动刷新都不碰 POC 任何页面
+        #   自动比对 POC     —— 默认取消勾选；勾选后手动读表才自动复用当天缓存/连接比对
+        #   读取前自动同步 POC 日期 —— 默认勾选；读/录前先把 POC 列表日期对齐到业务日期
+        self.auto_connect_var = tk.BooleanVar(value=bool(self.cfg.get("auto_connect_poc", False)))
+        self.auto_mark_var = tk.BooleanVar(value=bool(self.cfg.get("auto_mark_poc", False)))
+        self.auto_sync_date_var = tk.BooleanVar(value=bool(self.cfg.get("auto_sync_poc_date", True)))
         self.diff_rows = []
         self.only_diff = tk.BooleanVar(value=True)
         # 补平：当前计划 / 失败待重跑条目（两段式执行用）
@@ -152,7 +176,8 @@ class AssistantApp:
         self._build_ui()
         self._load_path_default()
         self._unpin_self()
-        self.root.after(200, self.read_list)
+        # 启动只读本地 Excel 报表：不自动连接/切换/读取 POC（除非用户显式勾选「启动后自动连接 POC」）
+        self.root.after(200, lambda: self.read_list(trigger="startup"))
         self.root.after(2000, self._auto_tick)
 
     def _unpin_self(self):
@@ -277,6 +302,18 @@ class AssistantApp:
         self.limit_var = tk.StringVar(value="0")
         ttk.Entry(optf, textvariable=self.limit_var, width=6).pack(side="left")
 
+        # POC 行为开关：默认「启动后自动连接 POC」关、「自动比对 POC」不勾、「读取前自动同步 POC 日期」勾
+        pocf = ttk.LabelFrame(parent, text="POC 选项（默认：启动不连 POC · 不自动比对 · 读取前自动同步日期）")
+        pocf.pack(side="bottom", fill="x", **pad)
+        ttk.Checkbutton(pocf, text="启动后自动连接 POC", variable=self.auto_connect_var,
+                        command=self._on_poc_opt_change).pack(side="left", padx=8)
+        ttk.Checkbutton(pocf, text="读取前自动同步 POC 日期", variable=self.auto_sync_date_var,
+                        command=self._on_poc_opt_change).pack(side="left", padx=8)
+        ttk.Checkbutton(pocf, text="自动比对 POC", variable=self.auto_mark_var,
+                        command=self._on_poc_opt_change).pack(side="left", padx=8)
+        ttk.Label(pocf, text="说明：启动/自动刷新只读本地 Excel，不连接 POC；需要核对请手动点『比对 POC 已录』或『开始录入』",
+                  foreground="#666").pack(side="left", padx=(12, 0))
+
         btns = ttk.Frame(parent)
         btns.pack(side="bottom", fill="x", **pad)
         ttk.Button(btns, text="导出核对 CSV", command=self.export_csv).pack(side="left", padx=6)
@@ -289,7 +326,6 @@ class AssistantApp:
         self.mark_btn.pack(side="left", padx=6)
         self.recon_btn = ttk.Button(btns, text="重连 POC", command=self.reconnect_poc)
         self.recon_btn.pack(side="left", padx=6)
-        ttk.Checkbutton(btns, text="自动比对 POC", variable=self.auto_mark_var).pack(side="left", padx=6)
         self.clean_btn = ttk.Button(btns, text="清理 POC 多余明细", command=self.start_clean)
         self.clean_btn.pack(side="left", padx=6)
         self.auto_clean_var = tk.BooleanVar(value=False)
@@ -1409,9 +1445,9 @@ class AssistantApp:
             names = core.list_sheets_for(dict(self.cfg, excel_path=path))
             self.sheet_combo["values"] = names
             self._sheet_seen = list(names)
-            # 未手动选页签时始终跟随首个（报表首个即最新日期）
+            # 未手动选页签时默认取报表里业务日期最大的一页（如 12月20日）
             if names and (not self.sheet_var.get().strip() or not self.sheet_manual):
-                self.sheet_var.set(names[0])
+                self.sheet_var.set(_latest_sheet_name(names))
         except Exception as e:
             self._log(f"读取页签失败: {e}")
 
@@ -1431,13 +1467,14 @@ class AssistantApp:
         if not names:
             return False
         self.sheet_combo["values"] = names
-        latest = names[0].strip()
+        latest_name = _latest_sheet_name(names)
+        latest = latest_name.strip()
         old = self.sheet_var.get().strip()
         self._sheet_seen = list(names)
         if self.sheet_manual:
             return False
         if old != latest:
-            self.sheet_var.set(names[0])
+            self.sheet_var.set(latest_name)
             self._log(f"报表日期页签已更新：{old or '空'} → {latest}")
             return True
         return False
@@ -1480,10 +1517,10 @@ class AssistantApp:
         try:
             self.sheet_manual = False      # 点「刷新最新表」= 明确要跟最新日期
             self._fill_sheets(f)
-            # 新表页签刷新后，默认取第一个（报表首个即最新日期），不沿用旧日期页签
+            # 新表页签刷新后，默认取业务日期最大的一页（如 12月20日），不沿用旧日期页签
             names = list(self.sheet_combo["values"])
             if names:
-                self.sheet_var.set(names[0])
+                self.sheet_var.set(_latest_sheet_name(names))
             self.fix_sheet_var.set("")
             self._fill_fix_sheets()
         except Exception as e:
@@ -1576,7 +1613,14 @@ class AssistantApp:
         except Exception:
             self._log("数据源：WPS 客户端未找到库存表，本地副本也未定位到")
 
-    def read_list(self, check_cloud: bool = True):
+    def read_list(self, check_cloud: bool = True, trigger: str = "manual"):
+        """读取本地 Excel 报表清单。
+
+        trigger 区分读取来源（POC 自动连接只允许在用户显式打开对应开关时发生）：
+          startup —— 启动时自动读取：只读本地 Excel，绝不连接/切换/读取 POC；
+          auto    —— 「自动刷新」定时重读：只刷新本地 Excel 数据，绝不触发任何 POC 回读/比对；
+          manual  —— 用户手动点「读取清单/刷新/切换方向」：勾选「自动比对 POC」才自动比对。
+        """
         # 读表前校准日期页签：没手动选历史页签时跟到最新（60 秒节流，避免频繁开簿）
         try:
             import time as _t
@@ -1598,10 +1642,26 @@ class AssistantApp:
         self._ensure_poc_stock()
         self._backfill_supplier()
         self._render()
-        self.auto_annotate()
         self._cache_src_mtime()
+        if trigger == "auto":
+            # 自动刷新：只刷新本地 Excel 清单数据，不连接 POC、不回读、不比对
+            self._log("自动刷新完成：已重读本地 Excel 清单（未连接 POC、未触发比对）")
+        elif trigger == "startup":
+            if bool(self.cfg.get("auto_connect_poc", False)) and self.auto_connect_var.get():
+                self._log("[启动] 已勾选『启动后自动连接 POC』，开始连接 POC 比对已录明细…")
+                self.annotate_poc_records()
+            else:
+                self._log("[启动] 仅读取本地 Excel 报表；未勾选『启动后自动连接 POC』，不连接 POC。"
+                          "需要核对请手动点『比对 POC 已录』或『开始录入』")
+        else:
+            # manual：只有勾选「自动比对 POC」时才自动比对，未勾选则完全不碰 POC
+            if self.auto_mark_var.get():
+                self.auto_annotate()
+            else:
+                self._log("[读取完成] 『自动比对 POC』未勾选，未连接 POC；需要核对请手动点『比对 POC 已录』或『开始录入』")
         if check_cloud:
-            self._check_cloud_freshness()
+            # 云端版本比对是网络请求（最多 6 秒），放后台线程，避免卡住启动/读表界面
+            threading.Thread(target=self._check_cloud_freshness, daemon=True).start()
 
     @staticmethod
     def _nb(v):
@@ -1615,20 +1675,38 @@ class AssistantApp:
 
     def _fetch_poc_details(self, date=""):
         """连接 POC 只读遍历采购/调拨已有单据明细，返回明细列表（含 kind 标记）。
-        传了 date 就只保留单号日期等于该业务日期的单据，避免把前一天的单据当今天核对。
+        传了 date 就只保留单号日期等于该业务日期的单据，避免把前一天的单据当今天核对；
+        同时（默认开启「读取前自动同步 POC 日期」时）读取前先核对 POC 列表查询日期，
+        与业务日期不一致就自动切换并回读校验，切换失败直接停止读取，绝不拿旧日期数据比对。
         整段跑在已初始化 COM 的线程里；任何异常都判「POC 未连通」，由调用方熔断。"""
         import poc_com
+        import poc_preflight as pf
         details = []
         ok_read = True
         self.poc_read_error = ""
+        self.poc_date_sync_failed = False
 
         def _work():
             from poc_outbound import PocInboundClient, PocTransferClient, ANCHORS
             kind_map = {PocInboundClient: "purchase", PocTransferClient: "transfer"}
+            synced = False
             for cls in (PocInboundClient, PocTransferClient):
                 rt = dict(self.cfg["runtime"]); rt["dry_run"] = True
                 cl = cls(rt, ANCHORS, full_cfg=self.cfg)
                 cl.attach()
+                if not synced:
+                    synced = True
+                    if date:
+                        # 线程里读普通 dict 配置，避免跨线程访问 Tk 变量
+                        if bool(self.cfg.get("auto_sync_poc_date", True)):
+                            self._log(f"[日期同步] 读取前核对 POC 列表查询日期（目标业务日期 {date}）…")
+                            ok, msg = pf.sync_read_dates(
+                                cl, ["原料采购入库列表", "原料其它入库列表"], date, self._log)
+                            if not ok:
+                                raise _DateSyncError(msg)
+                        else:
+                            self._log("[日期同步] 『读取前自动同步 POC 日期』未勾选，按 POC 当前页面日期读取"
+                                      f"（目标业务日期 {date}）")
                 det = cl.read_existing_details()
                 for d in det:
                     d["kind"] = kind_map[cls]
@@ -1636,14 +1714,18 @@ class AssistantApp:
 
         try:
             poc_com.run_with_com(_work, self._log, "比对/回读")
+        except _DateSyncError as e:
+            ok_read = False
+            self.poc_read_error = str(e)
+            self.poc_date_sync_failed = True
+            self._log(f"[停止读取] {e}")
         except Exception as e:
             ok_read = False
             self.poc_read_error = poc_com.describe(e)
             self._log(f"连接 POC 失败: {self.poc_read_error}（{type(e).__name__}: {e}）")
         self.poc_read_ok = ok_read
         self.poc_state = "ok" if ok_read else "fail"
-        if date:
-            import poc_preflight as pf
+        if date and ok_read:
             keep, drop = [], 0
             for d in details:
                 dd = pf.doc_date_of(d.get("doc_no"))
@@ -1654,6 +1736,8 @@ class AssistantApp:
             if drop:
                 self._log(f"[按业务日期过滤] 掉 {drop} 条非 {date} 的历史明细，留 {len(keep)} 条")
             details = keep
+        elif date and not ok_read:
+            details = []
         return details
 
     # ---------- POC 连通熔断 ----------
@@ -1855,9 +1939,13 @@ class AssistantApp:
                 self.poc_details = det
                 if not getattr(self, "poc_read_ok", False):
                     self.root.after(0, lambda: self._set_poc_fence(False))
-                    self._ui(lambda: messagebox.showerror(
-                        "重连失败", "连上了 POC，但读取已录明细仍失败：\n"
-                                    f"{getattr(self, 'poc_read_error', '')}"))
+                    if getattr(self, "poc_date_sync_failed", False):
+                        err = self.poc_read_error
+                        self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
+                    else:
+                        self._ui(lambda: messagebox.showerror(
+                            "重连失败", "连上了 POC，但读取已录明细仍失败：\n"
+                                        f"{getattr(self, 'poc_read_error', '')}"))
                     return
                 core.save_details_cache(det, date=date)
                 self.root.after(0, lambda: self._set_poc_fence(True))
@@ -1872,8 +1960,11 @@ class AssistantApp:
 
         threading.Thread(target=self._com_thread(work, "重连POC"), daemon=True).start()
 
-    def annotate_poc_records(self):
-        """手动按钮：后台连接 POC 读取已有明细并回填标记。"""
+    def annotate_poc_records(self, on_done=None):
+        """手动入口（『比对 POC 已录』按钮 / 『开始录入』前置比对）：后台连接 POC 读取已有明细并回填标记。
+        读取前会按「读取前自动同步 POC 日期」开关把 POC 列表查询日期对齐到业务日期；
+        日期切换失败则明确弹窗提示并停止读取（绝不拿旧日期数据比对）。
+        on_done：比对成功后在主线程回调（供『开始录入』自动继续）。"""
         if not self.rows:
             messagebox.showinfo("提示", "请先读取清单")
             return
@@ -1881,6 +1972,7 @@ class AssistantApp:
         self._log("开始比对 POC 已有入库单据…")
 
         def work():
+            ok = False
             try:
                 date = self._target_date()
                 self._log(f"比对口径：业务日期 {date}（其余日期的单据不计入）")
@@ -1888,39 +1980,46 @@ class AssistantApp:
                 self.poc_details = det
                 if not getattr(self, "poc_read_ok", False):
                     self.root.after(0, lambda: self._set_poc_fence(False))
+                    if getattr(self, "poc_date_sync_failed", False):
+                        err = self.poc_read_error
+                        self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
                     return
                 core.save_details_cache(det, date=date)
                 self.root.after(0, lambda: self._set_poc_fence(True))
                 self.root.after(0, lambda: self._apply_record_marks(det))
+                ok = True
             except Exception as e:
                 self._log(f"比对失败: {e}")
                 self.root.after(0, lambda: self._set_poc_fence(False, str(e)))
             finally:
                 self.root.after(0, lambda: self.mark_btn.configure(state="normal"))
+                if ok and on_done is not None:
+                    self.root.after(0, on_done)
 
         threading.Thread(target=work, daemon=True).start()
 
     def auto_annotate(self):
-        """读表后自动比对：有当天本地缓存直接复用标记，无缓存才后台连 POC 读取。"""
+        """手动读表后的自动比对：只在勾选『自动比对 POC』时调用。
+        ① 有当天本地缓存 → 直接复用缓存标记（不连接 POC）；
+        ② 无当天缓存 → 只有同时勾选『启动后自动连接 POC』才连 POC 读取，否则只提示，不碰 POC。"""
         if not self.auto_mark_var.get() or not self.rows:
             return
-        if self.poc_details:
-            tdate = self._target_date()
-            cdate, _s0 = core.details_cache_meta()
-            if cdate and cdate[:10] != tdate[:10]:
-                # 页面切到了另一天：旧明细一律作废，避免拿前一天的单据当今天
-                self.poc_details = []
-                self._log(f"本地明细缓存是 {cdate} 的，与当前业务日期 {tdate} 不一致，已弃用并按 {tdate} 重新比对。")
-                self.annotate_poc_records()
-                return
+        tdate = self._target_date()
+        cur = self._cached_details_for(tdate)
+        if cur:
+            self.poc_details = cur
             self._apply_record_marks(self.poc_details)
             self._set_poc_fence(True)
             _, saved = core.details_cache_meta()
             if saved:
                 self._log(f"已载入当天本地明细缓存 {len(self.poc_details)} 条（保存于 {saved}），"
                           f"本次未重连 POC；若 POC 有变动，点「比对 POC 已录」强制刷新。")
-        else:
-            self.annotate_poc_records()
+            return
+        if not bool(self.cfg.get("auto_connect_poc", False)):
+            self._log(f"[自动比对] {tdate} 没有本地明细缓存；未勾选『启动后自动连接 POC』，"
+                      "本次不连接 POC。需要核对请手动点『比对 POC 已录』。")
+            return
+        self.annotate_poc_records()
 
     def _ensure_poc_stock(self):
         """POC 库存为空时，按配置/界面里的导出表路径加载一次，供批号反查厂家。"""
@@ -1972,9 +2071,10 @@ class AssistantApp:
                     self._src_path = p
                     self._last_mtime = mt
                     self._log("检测到本地报表更新，已自动刷新")
-                    # 表更新后重算日期页签：没手动选历史页签时自动跟到最新日期
+                    # 表更新后重算日期页签：没手动选历史页签时自动跟到最大业务日期
                     self._follow_latest_sheet()
-                    self.read_list(check_cloud=False)
+                    # 自动刷新只重读本地 Excel，不触发任何 POC 回读/比对/连接
+                    self.read_list(check_cloud=False, trigger="auto")
             except Exception:
                 pass
         self.root.after(max(10, self.auto_interval) * 1000, self._auto_tick)
@@ -1986,6 +2086,19 @@ class AssistantApp:
             self._save_cfg()
         except ValueError:
             pass
+
+    def _on_poc_opt_change(self):
+        """POC 三个行为开关变化：立即写回配置持久化（下次启动沿用本机选择）。"""
+        try:
+            self.cfg["auto_connect_poc"] = bool(self.auto_connect_var.get())
+            self.cfg["auto_mark_poc"] = bool(self.auto_mark_var.get())
+            self.cfg["auto_sync_poc_date"] = bool(self.auto_sync_date_var.get())
+            self._save_cfg()
+            self._log(f"[POC选项] 启动后自动连接 POC={'开' if self.cfg['auto_connect_poc'] else '关'}，"
+                      f"自动比对 POC={'开' if self.cfg['auto_mark_poc'] else '关'}，"
+                      f"读取前自动同步 POC 日期={'开' if self.cfg['auto_sync_poc_date'] else '关'}")
+        except Exception as e:
+            self._log(f"保存 POC 选项失败: {e}")
 
     def _check_cloud_freshness(self):
         """比对本地副本大小与云端版本，本地滞后时明确告警，避免把旧数据当最新。"""
@@ -2914,21 +3027,22 @@ class AssistantApp:
         # 按下拉选的类型，从已读清单里挑对应行
         use_rows = [x for x in self.rows if x.get("kind") in kinds]
 
-        # 入库类：POC 没连通就熔断，禁止建单（否则会把已录的全当新增，重复录一遍）
+        # 入库类：录入前必须先核对 POC 已录明细（防重复建单）。
+        # 启动/自动刷新不会自动连 POC，所以点了『开始录入』时如还没比对，先经用户确认后再连接比一次，
+        # 比对成功后自动继续本次录入；比对/日期同步失败则中止，不建任何单。
         if key in ("inbound_purchase", "inbound_transfer", "inbound_mixed"):
             st = getattr(self, "poc_state", "")
-            if st == "fail":
-                messagebox.showerror(
-                    "POC 未连通",
-                    "POC 未连通，核对结果无效，禁止录入。\n\n"
-                    f"原因：{getattr(self, 'poc_fail_msg', '') or '未知'}\n\n"
-                    "请先点『重连 POC』，连通并比对成功后再录入。")
-                return
             if st != "ok":
-                messagebox.showwarning(
-                    "请先比对 POC",
-                    "为避免重复录入，入库类方向必须先完成『比对 POC 已录』。\n\n"
-                    "点一下『比对 POC 已录』（会自动连 POC 并核对），成功后再开始录入。")
+                why = (f"\n上次比对失败原因：{getattr(self, 'poc_fail_msg', '')}" if st == "fail" else "")
+                if not messagebox.askyesno(
+                        "先比对 POC 已录",
+                        "入库类方向为避免重复录入，写入前必须先核对 POC 已录明细。"
+                        f"{why}\n\n"
+                        "是否现在由助手连接 POC 完成比对（读取前会先同步 POC 日期到当前业务日期），"
+                        "比对成功后自动继续本次录入？"):
+                    return
+                self._log("[开始录入] 尚未完成 POC 比对，先连接 POC 比对已录明细，完成后自动继续录入…")
+                self.annotate_poc_records(on_done=self.start_run)
                 return
 
         # 本地台账二次去重：同一天同一批号已经入过账的，直接标已录，不再建单
@@ -3079,13 +3193,24 @@ class AssistantApp:
         self.pf_closed = list(pre.closed)
         self.pf_residues = [r["desc"] for r in pre.residues]
         self.pf_lists = dict(pre.list_dates)
+        if not ok and getattr(pre, "date_error", ""):
+            err = pre.date_error
+            self._log(f"[停止] {err}")
+            self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
         return ok
 
     def _refresh_poc_details_for(self, date):
-        """列表日期已对齐后重新比对 POC 已录，避免拿前一天的单据做核对。"""
+        """列表日期已对齐后重新比对 POC 已录，避免拿前一天的单据做核对。
+        读取前仍会按「读取前自动同步 POC 日期」开关做日期核对；日期切换失败直接停止读取。"""
         try:
             self._log(f"按业务日期 {date} 重新读取 POC 已录明细（比对用）…")
             det = self._fetch_poc_details(date)
+            if not getattr(self, "poc_read_ok", False):
+                err = getattr(self, "poc_read_error", "") or "未知原因"
+                self._log(f"[停止读取] POC 明细读取失败：{err}")
+                if getattr(self, "poc_date_sync_failed", False):
+                    self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
+                return
             self.poc_details = det
             core.save_details_cache(det, date=date)
             self._apply_record_marks(det)

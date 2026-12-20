@@ -47,6 +47,31 @@ def parse_date(text, today=None):
     return ""
 
 
+def fmt_cn(text):
+    """把「2026-12-20」「2026/12/20」之类转成提示用的「12月20日」；解析不了原样返回。"""
+    d = parse_date(text)
+    if d:
+        return f"{int(d[5:7])}月{int(d[8:10])}日"
+    s = str(text or "").strip()
+    return s or "未知日期"
+
+
+def fmt_range(start_raw, end_raw):
+    """把起/止日期原文格式化成提示文本：一致→「12月20日」；不同→「12月19日~12月20日」；
+    某端为空明确写出来（如「起空/止12月20日」），便于日志看出到底哪端没对上。"""
+    s_iso, e_iso = parse_date(start_raw), parse_date(end_raw)
+    s_cn, e_cn = fmt_cn(start_raw), fmt_cn(end_raw)
+    if s_iso and e_iso and s_iso == e_iso:
+        return s_cn
+    if not s_iso and not e_iso:
+        return "空"
+    if not s_iso:
+        return f"起空/止{e_cn}"
+    if not e_iso:
+        return f"起{s_cn}/止空"
+    return f"{s_cn}~{e_cn}"
+
+
 def read_pane_value(ctrl):
     """DevExpress DateEdit 是 PaneControl，值在 Name 上；普通 Edit 走 ValuePattern。"""
     if ctrl is None:
@@ -102,6 +127,137 @@ def write_date_pane(client, ctrl, want, label=""):
     return read_pane_value(ctrl)
 
 
+def read_list_date_controls(client, list_name):
+    """读 POC 某列表查询区 SDate/EDate 当前显示值。列表打不开返回 None。
+
+    返回 {"start": 原文, "end": 原文, "iso_start": "YYYY-MM-DD"|"", "iso_end": ...}
+    """
+    child = client._find_mdi_child(list_name)
+    if child is None:
+        return None
+    out = {}
+    for key, aid in DATE_IDS.items():
+        try:
+            ctrl = child.Control(searchDepth=12, AutomationId=aid)
+            out[key] = read_pane_value(ctrl) if ctrl.Exists(0.5) else ""
+        except Exception:
+            out[key] = ""
+    out["iso_start"] = parse_date(out.get("start") or "")
+    out["iso_end"] = parse_date(out.get("end") or "")
+    return out
+
+
+def _list_rows_and_dates(client, list_name):
+    """读列表当前单据行及单号里的业务日期集合。"""
+    try:
+        rows = client._list_doc_rows(list_name)
+    except Exception:
+        rows = []
+    dates = {doc_date_of(r.get("doc_no")) for r in (rows or [])} - {""}
+    return (rows or []), dates
+
+
+def _poll_ctrl_aligned(child, target, timeout=3.0):
+    """轮询回读列表查询区 SDate/EDate，直到两者都解析为目标日期或超时（控件 Name 偶尔滞后）。
+    返回 (final_dict, ctrl_ok)。"""
+    end = time.time() + timeout
+    final = {}
+    while True:
+        final = {}
+        for key, aid in DATE_IDS.items():
+            try:
+                ctrl = child.Control(searchDepth=12, AutomationId=aid)
+                if ctrl.Exists(0.2):
+                    try:
+                        ctrl.Refresh()
+                    except Exception:
+                        pass
+                    final[key] = read_pane_value(ctrl)
+                else:
+                    final[key] = ""
+            except Exception:
+                final[key] = ""
+        if parse_date(final.get("start")) == target and parse_date(final.get("end")) == target:
+            return final, True
+        if time.time() >= end:
+            return final, False
+        time.sleep(0.4)
+
+
+def sync_read_dates(client, list_names, date_str, log=None):
+    """读取 POC 数据前，把列表查询日期同步到助手选定的业务日期。
+
+    口径（用户要求）：
+      1. 先读 POC 列表查询区 SDate/EDate 当前日期，与业务日期比较；
+      2. 已一致 → 不重复切换，直接允许读取；
+      3. 不一致 → 写起/止日期 → 点查询 → 等刷新 → 回读控件 + 单号日期双重校验，最多 3 轮；
+      4. 仍不一致 → 返回 (False, "POC 日期切换失败，当前仍为 X 月 X 日，已停止读取")，
+         调用方必须停止读取，禁止拿旧日期的数据去比对/录入新日期的报表。
+
+    每个列表固定记一行日志：读取前 POC 原日期 → 切换后日期 → 校验结果。
+    返回 (ok: bool, msg: str)。
+    """
+    log = log or (lambda m: None)
+    target = parse_date(date_str) or str(date_str or "").strip()
+    if not target:
+        return True, ""
+    for list_name in list_names or []:
+        client.navigate_to(list_name)
+        time.sleep(1.0)
+        child = client._find_mdi_child(list_name)
+        if child is None:
+            msg = f"POC 日期切换失败，打不开列表『{list_name}』，当前仍为未知日期，已停止读取"
+            log(f"[日期同步] 『{list_name}』{msg}")
+            return False, msg
+        client._force_front(child.NativeWindowHandle, maximize=False)
+        time.sleep(0.5)
+        before = read_list_date_controls(client, list_name) or {}
+        before_disp = fmt_range(before.get("start"), before.get("end"))
+        rows, dates = _list_rows_and_dates(client, list_name)
+        if (before.get("iso_start") == target and before.get("iso_end") == target
+                and ((not dates) or dates == {target})):
+            log(f"[日期同步] 『{list_name}』读取前 POC 原日期 {before_disp} → 无需切换（已一致） "
+                f"→ 校验结果：一致（目标 {target}，列表 {len(rows)} 张单）")
+            continue
+        final, ok = {}, False
+        for attempt in range(3):
+            for _key, aid in DATE_IDS.items():
+                ctrl = child.Control(searchDepth=12, AutomationId=aid)
+                if not ctrl.Exists(0.5):
+                    msg = (f"POC 日期切换失败，『{list_name}』找不到日期控件 {aid}，"
+                           f"当前仍为 {before_disp}，已停止读取")
+                    log(f"[日期同步] 『{list_name}』{msg}")
+                    return False, msg
+                write_date_pane(client, ctrl, target)
+            btn = child.Control(searchDepth=10, AutomationId="tQuery")
+            if btn.Exists(0.5):
+                r = btn.BoundingRectangle
+                pyautogui.click(r.xcenter(), r.ycenter())
+            time.sleep(2.0)
+            final, ctrl_ok = _poll_ctrl_aligned(child, target)
+            rows, dates = _list_rows_and_dates(client, list_name)
+            ok = ctrl_ok and ((not dates) or dates == {target})
+            log(f"[日期同步] 『{list_name}』第 {attempt + 1} 轮：控件 {final.get('start', '')} ~ "
+                f"{final.get('end', '')}，列表单号日期 {sorted(dates) or '（空）'}，{len(rows)} 张单 → "
+                + ("校验通过" if ok else "仍不是目标日期"))
+            if ok:
+                break
+        after_disp = fmt_range(final.get("start"), final.get("end"))
+        if after_disp in ("空", ""):
+            after_disp = before_disp or "未知日期"
+        if ok:
+            log(f"[日期同步] 『{list_name}』读取前 POC 原日期 {before_disp} → 切换后 {after_disp} "
+                f"→ 校验结果：一致（目标 {target}，列表 {len(rows)} 张单）")
+            continue
+        cur_disp = after_disp
+        if dates and dates != {target}:
+            cur_disp = "、".join(fmt_cn(d) for d in sorted(dates))
+        msg = f"POC 日期切换失败，当前仍为 {cur_disp}，已停止读取"
+        log(f"[日期同步] 『{list_name}』读取前 POC 原日期 {before_disp} → 切换后 {cur_disp} → 校验结果：失败；{msg}")
+        return False, msg
+    return True, ""
+
+
 class Preflight:
     """录入前复位：关残留单据窗 → 列表日期对齐 → 记日志。"""
 
@@ -115,6 +271,7 @@ class Preflight:
         self.closed = []
         self.residues = []
         self.list_dates = {}
+        self.date_error = ""               # 日期切换失败时的明确提示（含「当前仍为 X 月 X 日，已停止读取」）
 
     # ---------- 1. 关掉残留单据编辑窗 ----------
     def _doc_children(self):
@@ -244,55 +401,73 @@ class Preflight:
 
     # ---------- 2. 列表查询日期对齐 ----------
     def set_list_date(self, list_name):
+        """把列表查询区日期对齐到业务日期：先读当前日期，一致不切换；不一致才写日期+查询+回读校验。
+        失败时把明确提示写入 self.date_error，调用方必须停止本次录入/读取。"""
         c = self.c
         if not self.date:
             self.log("  [日期] 没有目标日期，跳过列表日期设置")
             return False
+        target = parse_date(self.date) or self.date
         c.navigate_to(list_name)
         time.sleep(1.0)
         child = c._find_mdi_child(list_name)
         if child is None:
             self.log(f"  [日期] 打不开列表『{list_name}』")
+            self.date_error = f"POC 日期切换失败，打不开列表『{list_name}』，已停止读取"
             return False
         c._force_front(child.NativeWindowHandle, maximize=False)
         time.sleep(0.5)
-        final = {}
+        before = read_list_date_controls(c, list_name) or {}
+        before_disp = fmt_range(before.get("start"), before.get("end"))
+        rows, dates = _list_rows_and_dates(c, list_name)
+        if (before.get("iso_start") == target and before.get("iso_end") == target
+                and ((not dates) or dates == {target})):
+            self.log(f"  [日期] 『{list_name}』读取前 POC 原日期 {before_disp} → 无需切换（已一致） "
+                     f"→ 校验结果：一致（目标 {target}，列表 {len(rows)} 张单）")
+            self.list_dates[list_name] = {"start": before.get("start", ""), "end": before.get("end", ""),
+                                          "ok": True, "docs": len(rows)}
+            return True
+        final, ok = {}, False
         for attempt in range(3):
-            for key, aid in DATE_IDS.items():
+            for _key, aid in DATE_IDS.items():
                 ctrl = child.Control(searchDepth=12, AutomationId=aid)
                 if not ctrl.Exists(0.5):
                     self.log(f"  [日期] 列表『{list_name}』找不到日期控件 {aid}")
+                    self.date_error = (f"POC 日期切换失败，『{list_name}』找不到日期控件 {aid}，"
+                                       f"当前仍为 {before_disp}，已停止读取")
                     return False
-                before = read_pane_value(ctrl)
-                got = write_date_pane(c, ctrl, self.date)
-                self.log(f"  [日期] 『{list_name}』{aid} {before!r} → {got!r}（第 {attempt + 1} 次）")
+                wrote = write_date_pane(c, ctrl, target)
+                self.log(f"  [日期] 『{list_name}』{aid} 写 {target} → 回读 {wrote!r}（第 {attempt + 1} 次）")
             btn = child.Control(searchDepth=10, AutomationId="tQuery")
             if btn.Exists(0.5):
                 r = btn.BoundingRectangle
                 pyautogui.click(r.xcenter(), r.ycenter())
             time.sleep(2.0)
-            final = {}
-            for key, aid in DATE_IDS.items():
-                ctrl = child.Control(searchDepth=12, AutomationId=aid)
-                final[key] = read_pane_value(ctrl) if ctrl.Exists(0.3) else ""
-            # 以查询结果为准：列表里的单号日期必须全部等于目标日期（空列表也算对）
-            try:
-                rows = c._list_doc_rows(list_name)
-            except Exception:
-                rows = []
-            dates = {doc_date_of(r.get("doc_no")) for r in (rows or [])} - {""}
-            ok = (not dates) or dates == {self.date}
-            self.log(f"  [日期] 『{list_name}』查询后 控件 {final['start']} ~ {final['end']}，"
-                     f"列表单号日期 {sorted(dates) or '（空）'}，{len(rows or [])} 张单 → "
+            final, ctrl_ok = _poll_ctrl_aligned(child, target)
+            rows, dates = _list_rows_and_dates(c, list_name)
+            ok = ctrl_ok and ((not dates) or dates == {target})
+            self.log(f"  [日期] 『{list_name}』查询后 控件 {final.get('start', '')} ~ {final.get('end', '')}，"
+                     f"列表单号日期 {sorted(dates) or '（空）'}，{len(rows)} 张单 → "
                      + ("已对齐目标日期" if ok else "仍不是目标日期"))
             if ok:
-                self.list_dates[list_name] = {"start": final["start"], "end": final["end"],
-                                              "ok": True, "docs": len(rows or [])}
-                return True
-        self.list_dates[list_name] = {"start": final.get("start", ""), "end": final.get("end", ""),
-                                      "ok": False}
-        self.log(f"  [日期] 『{list_name}』没能把查询日期改到 {self.date}，"
-                 f"核对时改为按单号日期过滤（口径仍按目标日期）")
+                break
+        after_disp = fmt_range(final.get("start"), final.get("end"))
+        if after_disp in ("空", ""):
+            after_disp = before_disp or "未知日期"
+        if ok:
+            self.list_dates[list_name] = {"start": final.get("start", ""),
+                                          "end": final.get("end", ""), "ok": True, "docs": len(rows)}
+            self.log(f"  [日期] 『{list_name}』读取前 POC 原日期 {before_disp} → 切换后 {after_disp} "
+                     f"→ 校验结果：一致（目标 {target}）")
+            return True
+        cur_disp = after_disp
+        if dates and dates != {target}:
+            cur_disp = "、".join(fmt_cn(d) for d in sorted(dates))
+        self.list_dates[list_name] = {"start": final.get("start", ""),
+                                      "end": final.get("end", ""), "ok": False}
+        self.date_error = f"POC 日期切换失败，当前仍为 {cur_disp}，已停止读取"
+        self.log(f"  [日期] 『{list_name}』读取前 POC 原日期 {before_disp} → 切换后 {cur_disp} "
+                 f"→ 校验结果：不一致；{self.date_error}")
         return False
 
     # ---------- 3. 入口 ----------
@@ -307,11 +482,15 @@ class Preflight:
             if not self.set_list_date(name):
                 date_ok = False
         self.date_filter_needed = not date_ok
-        self.log("=== 复位完成："
-                 + (f"已关窗口 {self.closed}，" if self.closed else "无残留窗口，")
-                 + (f"列表查询日期已对齐 {self.date} ===" if date_ok
-                    else f"列表查询日期没能全部对齐（核对按单号日期 {self.date} 过滤兜底）==="))
-        return True
+        if date_ok:
+            self.log("=== 复位完成："
+                     + (f"已关窗口 {self.closed}，" if self.closed else "无残留窗口，")
+                     + f"列表查询日期已对齐 {self.date} ===")
+            return True
+        self.log("=== 复位失败："
+                 + (self.date_error or "列表查询日期没能对齐目标业务日期")
+                 + "（禁止拿旧日期数据比对/录入）===")
+        return False
 
 
 def assert_doc_date(client, doc_hwnd, date_str, log=None, tag=""):
