@@ -272,6 +272,7 @@ class PocClient:
         self.main = None
         self.doc_hwnd = None
         self._shot_seq = 0
+        self.run_id = ""
         self.warnings = []      # 录入过程中需要人工复核的提示（回传给界面日志）
         self.doc_anc = anchors.get("out_doc", {})   # 单据基础信息锚点（入库子类会换成 in_doc）
         self.tuner = AdaptiveTuner()
@@ -290,6 +291,11 @@ class PocClient:
         self.ua = ua
         self._ensure_main_window()
         os.makedirs(DEBUG_DIR, exist_ok=True)
+        try:
+            import log_manager
+            self.run_id = self.run_id or log_manager.current_run_id(create=False) or log_manager.begin_run()
+        except Exception:
+            pass
 
     def _ensure_main_maximized(self):
         """录入前确认 POC 主窗处于最大化；窗口化/被别人还原时自动最大化。
@@ -486,18 +492,30 @@ class PocClient:
         pyautogui.hotkey("ctrl", "a"); time.sleep(0.1)
         self._set_clipboard(pwd); pyautogui.hotkey("ctrl", "v"); time.sleep(0.2)
 
-        pyautogui.click(bx, by); time.sleep(1.5)
+        # 登录按钮：先截屏识别「登录/登陆」按钮文字再点击，位置变了也能找到；识别不到才回退原坐标
+        self._vision_click(["登录", "登陆", "确定"], anchor=(bx, by), label="登录按钮", retries=1)
+        time.sleep(1.2)
         print("  已提交登陆")
 
-    def _shot(self, tag: str):
+    def _shot(self, tag: str = "", batch: str = ""):
+        """成功截屏：存 screenshots/success/YYYY-MM-DD/<run_id>/成功截图_时间_批号_tag.png
+        （保存期比失败截屏短，与失败截屏分开；保存失败才退回 debug_shots）。"""
         try:
             from PIL import ImageGrab
+            import log_manager
             self._shot_seq += 1
-            safe = re.sub(r'[\\/:*?"<>|]', "_", str(tag))
+            safe = re.sub(r'[\\/:*?"<>|]', "_", str(tag or "shot"))
+            im = ImageGrab.grab()
+            p = log_manager.save_success_shot(im, batch=batch, tag=f"{self._shot_seq:03d}_{safe}",
+                                              run_id=self.run_id or None)
+            if p:
+                return p
             p = os.path.join(DEBUG_DIR, f"{self._shot_seq:03d}_{safe}.png")
-            ImageGrab.grab().save(p)
+            im.save(p)
+            return p
         except Exception as e:
             print("  截图失败:", e)
+            return ""
 
     # ---- 节奏控制：轮询就绪替代固定盲等 ----
     def _step(self) -> float:
@@ -554,6 +572,145 @@ class PocClient:
         """无探测点的结果反馈：成功提速 / 失败回退。"""
         self.tuner.report(key, ok)
 
+    # ---- 截图识别点击（控件位置变了也能重新找到；识别失败才回退原锚点） ----
+    def _vision_click(self, targets, anchor=None, region=None, hwnd=None, label: str = "",
+                      double: bool = False, retries: int = 1, pre_hover: bool = False,
+                      prefer: str = "", settle: bool = True, log=print) -> bool:
+        """先截屏识别目标文字/按钮，再点击识别到的中心；每步成败与耗时写入 AdaptiveTuner
+        （连续成功按步长缩小间隔，失败立即加大一档并按新间隔重试）；识别/点击都失败才回退 anchor。
+        targets 为目标文字/别名列表；返回 True 表示由截图识别命中，False 表示走了锚点回退或失败。"""
+        import pyautogui
+        if isinstance(targets, str):
+            targets = [targets]
+        targets = [str(t) for t in (targets or []) if str(t or "").strip()]
+        label = label or (targets[0] if targets else "元素")
+        key = "click." + label
+        try:
+            import poc_vision
+        except Exception as e:
+            poc_vision = None
+            try:
+                log(f"  [视觉点击] 截图识别模块不可用（{e}），回退锚点：{label}")
+            except Exception:
+                pass
+        for attempt in range(max(0, int(retries)) + 1):
+            t0 = time.time()
+            cand = None
+            if poc_vision is not None:
+                try:
+                    cand = poc_vision.find_text(targets, region=region, hwnd=hwnd,
+                                                anchor=anchor, prefer=prefer)
+                except Exception as e:
+                    cand = None
+                    try:
+                        log(f"  [视觉点击] 识别异常（{type(e).__name__}: {e}）")
+                    except Exception:
+                        pass
+            if cand is not None:
+                x, y = int(cand["x"]), int(cand["y"])
+                try:
+                    if pre_hover:
+                        pyautogui.moveTo(x, y, duration=0.15)
+                        time.sleep(0.15)
+                    if double:
+                        pyautogui.doubleClick(x, y)
+                    else:
+                        pyautogui.click(x, y)
+                    elapsed = time.time() - t0
+                    self.tuner.record(key, elapsed, True)
+                    try:
+                        self.tuner.remember_locator(key, {
+                            "via": "screenshot_ocr", "targets": targets,
+                            "ocr_text": cand.get("text", ""), "xy": [x, y],
+                            "score": cand.get("score"), "elapsed": round(elapsed, 3),
+                            "fallback_anchor": list(anchor) if anchor else None,
+                        })
+                    except Exception:
+                        pass
+                    try:
+                        log(f"  [视觉点击] {label} → 截图识别『{cand.get('text', '')}』"
+                            f"({x},{y}) 得分={cand.get('score')}")
+                    except Exception:
+                        pass
+                    if settle:
+                        try:
+                            time.sleep(min(3.0, float(self.tuner.get(key))))
+                        except Exception:
+                            pass
+                    return True
+                except Exception as e:
+                    try:
+                        log(f"  [视觉点击] {label} 识别到 ({x},{y}) 但点击异常：{type(e).__name__}: {e}")
+                    except Exception:
+                        pass
+            # 未识别到：失败反馈（加大一档间隔），按新间隔等待后重试
+            self.tuner.record(key, time.time() - t0, False)
+            if attempt < retries and poc_vision is not None:
+                try:
+                    d = float(self.tuner.get(key))
+                    log(f"  [视觉点击] {label} 截图未识别到，间隔加大到 {d:.2f}s 后重试"
+                        f"（第 {attempt + 1}/{retries} 次重试）")
+                    time.sleep(d)
+                except Exception:
+                    pass
+        if anchor:
+            try:
+                ax, ay = int(anchor[0]), int(anchor[1])
+                try:
+                    log(f"  [视觉点击回退] {label} 截图识别未命中 → 回退锚点 ({ax},{ay})")
+                except Exception:
+                    pass
+                if double:
+                    pyautogui.doubleClick(ax, ay)
+                else:
+                    pyautogui.click(ax, ay)
+                try:
+                    self.tuner.remember_locator(key, {"via": "anchor_fallback", "targets": targets,
+                                                      "xy": [ax, ay],
+                                                      "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                except Exception:
+                    pass
+                time.sleep(min(3.0, float(self.tuner.get(key))))
+            except Exception:
+                pass
+        return False
+
+    def _vision_find_xy(self, targets, anchor=None, region=None, hwnd=None, prefer: str = "",
+                        label: str = "", log=print):
+        """只识别不点击：返回识别到的中心 (x,y)；识别不到回退 anchor。用于需要先返回坐标再统一点击的场景。"""
+        if isinstance(targets, str):
+            targets = [targets]
+        targets = [str(t) for t in (targets or []) if str(t or "").strip()]
+        key = "click." + (label or (targets[0] if targets else "元素"))
+        t0 = time.time()
+        try:
+            import poc_vision
+            cand = poc_vision.find_text(targets, region=region, hwnd=hwnd, anchor=anchor, prefer=prefer)
+            if cand is not None:
+                try:
+                    self.tuner.record(key, time.time() - t0, True)
+                    self.tuner.remember_locator(key, {"via": "screenshot_ocr", "targets": targets,
+                                                      "ocr_text": cand.get("text", ""),
+                                                      "xy": [cand["x"], cand["y"]], "score": cand.get("score")})
+                except Exception:
+                    pass
+                try:
+                    log(f"  [视觉定位] {label or targets} → 截图识别『{cand.get('text', '')}』"
+                        f"({cand['x']},{cand['y']})")
+                except Exception:
+                    pass
+                return (int(cand["x"]), int(cand["y"]))
+        except Exception:
+            pass
+        try:
+            self.tuner.record(key, time.time() - t0, False)
+            if anchor:
+                self.tuner.remember_locator(key, {"via": "anchor_fallback", "targets": targets,
+                                                  "xy": [int(anchor[0]), int(anchor[1])]})
+        except Exception:
+            pass
+        return tuple(anchor) if anchor else None
+
     def _wait_popup(self, timeout: float = 3.0):
         """等参照/存货浮窗子窗出现（走自适应档位 popup_wait：连续成功提速，失败加大一档）。"""
         try:
@@ -603,22 +760,60 @@ class PocClient:
         return find_window_by_title(title, contains=True)
 
     def _click_btn_in(self, scope, name: str):
-        btn = scope.ButtonControl(searchDepth=10, Name=name)
-        if not btn.Exists(2):
-            raise RuntimeError(f"未找到按钮: {name}")
-        btn.Click()
-        time.sleep(self.cfg["step_delay_ms"] / 1000)
+        """UIA 找按钮并点击（记录步骤耗时/成败到自适应调速配置；异常时按加大后的间隔重试 1 次）。
+        优先 UIA AutomationId 定位，不依赖固定屏幕坐标；UIA 找不到再截屏识别按钮文字。"""
+        key = "uia_click." + str(name or "")
+        last = None
+        for attempt in range(2):
+            t0 = time.time()
+            try:
+                btn = scope.ButtonControl(searchDepth=10, Name=name)
+                if btn.Exists(2):
+                    btn.Click()
+                    self.tuner.record(key, time.time() - t0, True)
+                    time.sleep(self.cfg["step_delay_ms"] / 1000)
+                    return
+                last = RuntimeError(f"未找到按钮: {name}")
+            except Exception as e:
+                last = e
+            self.tuner.record(key, time.time() - t0, False)
+            if attempt == 0:
+                time.sleep(min(3.0, float(self.tuner.get(key))))
+        # UIA 未找到：尝试按按钮文字截屏识别（限定在 scope 窗口范围内）
+        try:
+            hwnd = scope.NativeWindowHandle
+        except Exception:
+            hwnd = None
+        if hwnd and self._vision_click([name], hwnd=hwnd, label=f"按钮_{name}", retries=0, prefer="top"):
+            time.sleep(self.cfg["step_delay_ms"] / 1000)
+            return
+        raise last or RuntimeError(f"未找到按钮: {name}")
 
     # ---- 任意界面导航到目标列表 ----
     def navigate_to(self, list_name: str):
         import pyautogui
         child = self._find_mdi_child(list_name)
-        # 已打开页签：SetActive 常被单据窗盖住、置不前置前，故无论是否找到都点一次二级图标强制切换
+        # 导航菜单按钮：先截屏识别「菜单/导航」（只在其原锚点附近小范围找，避免误点正文文字），
+        # 找不到再回退原坐标；菜单展开后按目标列表名截屏识别并点击对应图标，位置变了也能重新找到。
         mx, my = self.anc["nav_menu_raw"]
-        pyautogui.click(mx, my); time.sleep(0.25)
+        try:
+            reg = (max(0, int(mx) - 140), max(0, int(my) - 60), int(mx) + 140, int(my) + 60)
+            self._vision_click(["菜单", "导航", "功能菜单"], region=reg, anchor=(mx, my),
+                               label="导航菜单按钮", retries=0, settle=False)
+        except Exception:
+            pyautogui.click(mx, my)
+        time.sleep(0.25)
         icon = self.anc["nav_icons"].get(list_name)
         if icon:
-            pyautogui.click(*icon); time.sleep(0.6)
+            hit = self._vision_click([list_name], anchor=icon, label=f"导航_{list_name}",
+                                     retries=1, settle=True)
+            if not hit and child is not None:
+                # 列表名没识别到时，尝试只用列表名关键段再识别一次，仍失败才用锚点
+                short = list_name.replace("原料", "").replace("列表", "")
+                if short and short != list_name:
+                    hit = self._vision_click([short], anchor=icon, label=f"导航_{list_name}",
+                                             retries=0, settle=True)
+            time.sleep(0.5)
         elif child is not None:
             child.SetActive(); time.sleep(self._step())
         else:
@@ -959,7 +1154,14 @@ class PocClient:
         弹窗搜不到时关掉弹窗，回退到直接粘贴回车（DevExpress 参照框多数不接受手输）。"""
         import pyautogui, pyperclip
         ox, oy = self.doc_anc[f"{key}_open"]
-        pyautogui.click(ox, oy); time.sleep(1.0)
+        # 参照打开按钮：先截屏识别动作文字（打开/选择/…）再点击，位置变了也能找到；识别不到回退锚点
+        try:
+            hwnd = self._doc_win().NativeWindowHandle
+        except Exception:
+            hwnd = None
+        self._vision_click(["打开", "选择", "参照", "…", "..."], anchor=(ox, oy), hwnd=hwnd,
+                           label=f"参照打开_{key}", retries=0, settle=False)
+        time.sleep(1.0)
         popup = self._find_ref_popup()
         if popup is not None and self._pick_in_ref_popup(popup, value):
             return
@@ -1897,11 +2099,11 @@ class PocClient:
             time.sleep(0.2)
             self._click_btn_in(child, "新增")
             time.sleep(1.2)
-            # 菜单弹出后保持当前前台，不再 force_front
+            # 菜单弹出后保持当前前台，不再 force_front；截屏识别「直接出库」菜单项后点击，位置变了也能找到
             x, y = self.anc["menu_direct"]
-            pyautogui.moveTo(x, y, duration=0.2); time.sleep(0.3)
-            pyautogui.mouseDown(); time.sleep(0.1); pyautogui.mouseUp()
-            time.sleep(1.8)
+            self._vision_click(["直接出库", "直接 出库"], anchor=(x, y),
+                               label="直接出库菜单", retries=1, pre_hover=True, settle=False)
+            time.sleep(1.5)
             self.doc_hwnd = self._find_child_hwnd("领用出库")
             if self.doc_hwnd:
                 break
@@ -2440,7 +2642,11 @@ class PocClient:
             if attempt == 0 and not getattr(self, "_zero_stock_on", False):
                 try:
                     zx, zy = self.anc.get("ob_dlg_zero_stock", (496, 354))
-                    pyautogui.click(zx, zy); time.sleep(0.6)
+                    # 先截屏识别「显示0库存」复选框文字，再决定点击位置；识别不到才回退锚点
+                    self._vision_click(["显示0库存", "显示0", "0库存"], anchor=(zx, zy),
+                                       hwnd=dlg_hwnd, label="显示0库存复选框",
+                                       retries=0, settle=False)
+                    time.sleep(0.4)
                     self._zero_stock_on = True
                 except Exception:
                     pass
@@ -2587,10 +2793,17 @@ class PocClient:
         if not sx:
             sx, sy = (self.anc.get("out_doc", {}) or {}).get(anc_key) \
                 or (self.anc.get("in_doc", {}) or {}).get(anc_key)
-        if not sx:
+        # UIA 没枚举到按钮矩形时：先截屏识别工具栏里的按钮文字再点击，位置变了也能找到；最后才坐标兜底
+        if sx:
+            if self._vision_click([name], anchor=(sx, sy), hwnd=doc.NativeWindowHandle,
+                                  label=f"工具栏_{name}", retries=1, prefer="top", settle=False):
+                time.sleep(0.3)
+                return
+            print(f"  [警告] 工具栏按钮「{name}」OCR 也未识别到，回退原坐标")
+            pyautogui.click(sx, sy)
+        else:
             print(f"  [警告] 工具栏按钮「{name}」无坐标兜底，请人工点选")
             return
-        pyautogui.click(sx, sy)
 
     def review_outbound_doc(self, items: list, log=print, is_adjust: bool = False, win=None) -> dict:
         """保存前整单复核：滚回顶部逐屏回读全部 N 行（用滚动条+底部记录计数定位），
@@ -2848,8 +3061,8 @@ class PocClient:
         return low[0] if low else eds[0]
 
     def _popup_btn(self, popup, name: str, fallback=None):
-        """在弹窗内按名称找按钮矩形中心；找不到回退配置坐标（屏幕坐标）。"""
-        import pyautogui
+        """在弹窗内按名称找按钮矩形中心；UIA 找不到时先截屏识别弹窗内的按钮文字（位置变了也能找到），
+        最后才回退配置坐标（屏幕坐标）。"""
         found = []
 
         def walk(x, d=0):
@@ -2868,6 +3081,15 @@ class PocClient:
         if found:
             r = found[0]
             return ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        # UIA 没枚举到：截屏识别弹窗范围内的按钮文字
+        try:
+            hwnd = popup.NativeWindowHandle if popup is not None else None
+            xy = self._vision_find_xy([name], anchor=tuple(fallback) if fallback else None,
+                                      hwnd=hwnd, label=f"弹窗按钮_{name}")
+            if xy and (not fallback or tuple(xy) != tuple(fallback)):
+                return tuple(xy)
+        except Exception:
+            pass
         return tuple(fallback) if fallback else None
 
     def _popup_filter_text(self, popup, text, search_btn):
@@ -2993,7 +3215,9 @@ class PocClient:
                 time.sleep(self._step())
 
                 add = self.full_cfg["anchors"]["list_add_btn"][list_name]
-                pyautogui.click(*add)
+                # 先截屏识别列表页【新增】按钮（限定列表窗范围，优先靠上），位置变了也能重新找到
+                self._vision_click(["新增"], anchor=add, hwnd=child.NativeWindowHandle,
+                                   label=f"列表新增_{list_name}", retries=1, prefer="top", settle=False)
                 doc = self._wait_adjust_doc(win_title, timeout=wait_sec)
                 if doc is None:
                     raise RuntimeError(f"未弹出单据窗『{win_title}』"
@@ -3084,7 +3308,11 @@ class PocClient:
                 print(f"  操作人已选：{target}")
                 return
         import pyautogui
-        pyautogui.click(*anch["operator_open"])
+        # 操作人参照：先截屏识别「打开/选择/…」参照按钮再点击（限定在单据窗内、近锚点优先，避免点到字段标签），
+        # 识别不到回退原锚点；弹窗与选择逻辑仍是固定逻辑
+        self._vision_click(["打开", "选择", "参照", "…", "..."], anchor=anch["operator_open"],
+                           hwnd=getattr(doc, "NativeWindowHandle", None),
+                           label="补平操作人参照", retries=0, settle=False)
         if not self._wait_popup(2.0):
             raise RuntimeError("操作人参照弹窗未弹出")
         popup = self._topmost_popup()
@@ -3207,8 +3435,11 @@ class PocClient:
             cur = self._ctrl_value(wh_c)
             if self._norm_txt(cur) != self._norm_txt(wh_target):
                 if not self._pick_ref_field_uia(doc, "tWare", wh_target, "仓库"):
-                    # 仓库参照若是简单列表，用锚点兜底
-                    pyautogui.click(*anch["warehouse_open"]); self._wait_popup(2.0)
+                    # 仓库参照若是简单列表：截屏识别参照按钮动作文字再点（不点字段标签），找不到回退锚点
+                    self._vision_click(["打开", "选择", "参照", "…", "..."], anchor=anch["warehouse_open"],
+                                       hwnd=doc.NativeWindowHandle, label="补平仓库参照",
+                                       retries=0, settle=False)
+                    self._wait_popup(2.0)
                     cell = self._pick_from_ref_popup(self._topmost_popup(), wh_target)
                     if cell:
                         l, t, r, b = cell.get("rect"); pyautogui.doubleClick((l + r) // 2, (t + b) // 2); time.sleep(0.7)
@@ -3250,7 +3481,11 @@ class PocClient:
             type_open = anch["out_type_open"]
             target_code = anch.get("out_type_adjust")
             type_list = anch.get("out_type_list", {})
-        pyautogui.click(*type_open)
+        # 类型参照：截屏识别参照按钮动作文字再点（不点字段标签、避免误点类型文本），找不到回退原锚点
+        type_label = "入库类型" if kind == "inbound" else "出库类型"
+        self._vision_click(["打开", "选择", "参照", "…", "..."], anchor=type_open,
+                           hwnd=getattr(self.adjust_doc, "NativeWindowHandle", None),
+                           label="补平类型参照", retries=0, settle=False)
         if not self._wait_popup(2.0):
             raise RuntimeError("类型参照弹窗未弹出")
         popup = self._topmost_popup()
@@ -3322,8 +3557,10 @@ class PocClient:
         anch = self.adjust_anch
         pop = anch["detail_popup"]
 
-        # 1) 明细新增 → 存货弹窗
-        pyautogui.click(*anch["detail_add"])
+        # 1) 明细新增 → 存货弹窗：先截屏识别明细区【新增】按钮（近原锚点优先），位置变了也能找到
+        self._vision_click(["新增"], anchor=anch["detail_add"],
+                           hwnd=getattr(self.adjust_doc, "NativeWindowHandle", None),
+                           label="补平明细新增", retries=1, prefer="bottom", settle=False)
         if not self._wait_popup(3.0):
             raise RuntimeError("未弹出存货明细窗")
         popup = self._topmost_popup()
@@ -3567,6 +3804,11 @@ class PocClient:
                     pass
             walk(child)
             if hit[0] is None:
+                # UIA 没枚举到按钮矩形：截屏识别列表窗里的【查询】按钮再点击，位置变了也能找到
+                if self._vision_click(["查询", "搜索"], hwnd=child.NativeWindowHandle,
+                                      label=f"列表查询_{list_name}", retries=1, prefer="top", settle=False):
+                    time.sleep(wait)
+                    return True
                 print(f"  [列表刷新] {list_name} 未找到【查询】按钮，按当前列表内容读取")
                 return False
             pyautogui.click(*hit[0])
@@ -3932,7 +4174,7 @@ class PocInboundClient(PocClient):
             pass
         time.sleep(0.3)
 
-        # 弹窗内嵌列表的搜索框按批号过滤
+        # 弹窗内嵌列表的搜索框按批号过滤（搜索框位置保留原锚点，搜索按钮先截屏识别「搜索」再点击）
         bx, by = self.anc["in_dlg_search_box"]
         pyautogui.click(bx, by)
         time.sleep(0.3)
@@ -3942,7 +4184,8 @@ class PocInboundClient(PocClient):
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.3)
         sx, sy = self.anc["in_dlg_search_btn"]
-        pyautogui.click(sx, sy)
+        self._vision_click(["搜索", "查询"], anchor=(sx, sy), hwnd=dlg_hwnd,
+                           label="入库搜索按钮", retries=0, prefer="bottom", settle=False)
         def _rows_ready():
             try:
                 return len(self._popup_rows(dlg)) > 0
@@ -4085,7 +4328,9 @@ class PocInboundClient(PocClient):
             return True
         xy = (self.doc_anc or {}).get("detail_delete")
         if xy:
-            pyautogui.click(*xy)
+            # 截屏识别明细区【删除】按钮（近锚点优先，避开顶部工具栏同名按钮），识别不到回退锚点
+            self._vision_click(["删除"], anchor=xy, hwnd=getattr(doc, "NativeWindowHandle", None),
+                               label="明细删除按钮", retries=0, prefer="bottom", settle=False)
             time.sleep(0.4)
             return True
         return False
@@ -4236,11 +4481,16 @@ class PocInboundClient(PocClient):
                     r = tab.BoundingRectangle
                     pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
                     time.sleep(1.1)
-                pyautogui.click(*self.anc.get("item_open_btn", (56, 87)))
-                time.sleep(1.8)
+                # 先截屏识别「存货配置」按钮/页签再点击，位置变了也能找到；找不到回退锚点
+                self._vision_click(["存货配置", "存货档案配置"], anchor=self.anc.get("item_open_btn", (56, 87)),
+                                   hwnd=main_h, label="存货配置按钮", retries=0, settle=False)
+                time.sleep(1.6)
             else:
                 for x in self.anc.get("item_mdi_tabs", (68, 610)):
-                    pyautogui.click(x, 161)
+                    # 截屏识别 MDI 页签文字（存货明细配置优先）再点击，识别不到回退原页签位置
+                    self._vision_click(["存货明细配置", "存货配置", "存货档案配置"], anchor=(x, 161),
+                                       hwnd=main_h, label="存货配置页签", retries=0, prefer="bottom",
+                                       settle=False)
                     time.sleep(1.2)
                     if self._item_config_ready():
                         break
@@ -4249,7 +4499,10 @@ class PocInboundClient(PocClient):
             # 行序固定，逐行往下试，命中即停（页签在后台也能切过来）
             for y in self.anc.get("item_menu_ys", (208, 258, 283, 233, 244, 218)):
                 self._force_front(main_h, maximize=True, pin=True)
-                pyautogui.click(self.anc.get("item_menu_x", 58), y)
+                mx0 = self.anc.get("item_menu_x", 58)
+                self._vision_click(["存货明细配置", "规格配置", "存货档案配置", "存货配置选项"],
+                                   anchor=(mx0, y), hwnd=main_h, label=f"存货配置菜单_{y}",
+                                   retries=0, settle=False)
                 time.sleep(1.3)
                 if self._item_config_ready():
                     break
@@ -4856,7 +5109,10 @@ class PocTransferClient(PocInboundClient):
     # ---- 参照弹窗选一行：match(名称)->bool；exact=False 时按包含匹配 ----
     def _pick_transfer_ref(self, open_btn, match, label: str, exact: bool = False) -> bool:
         import pyautogui
-        pyautogui.click(*open_btn)
+        # 参照打开按钮：先截屏识别动作文字（打开/选择/…）再点，位置变了也能找到；识别不到回退锚点
+        self._vision_click(["打开", "选择", "参照", "…", "..."], anchor=open_btn,
+                           hwnd=getattr(self, "doc_hwnd", None), label=f"调拨参照_{label}",
+                           retries=0, settle=False)
         self._t_wait("ref_popup", lambda: self._topmost_popup() is not None, timeout=2.5)
         pop = self._topmost_popup()
         if pop is None:
@@ -4914,7 +5170,9 @@ class PocTransferClient(PocInboundClient):
         time.sleep(0.4)
 
         add = self.full_cfg["anchors"]["list_add_btn"][self.LIST_NAME]
-        pyautogui.click(*add)
+        # 列表页【新增】按钮：截屏识别按钮文字再点击（限定列表窗，优先靠上），识别不到回退锚点
+        self._vision_click(["新增"], anchor=add, hwnd=child.NativeWindowHandle,
+                           label=f"列表新增_{self.LIST_NAME}", retries=1, prefer="top", settle=False)
         time.sleep(2.0)
         self.doc_hwnd = self._wait_win(self.DOC_TITLE, 4.0)
         if not self.doc_hwnd:

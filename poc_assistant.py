@@ -229,8 +229,23 @@ class AssistantApp:
         self.tune_upstep_var = tk.StringVar(value=str(_atcfg.get("up_step", 0.20)))
         self.log_retention_var = tk.StringVar(value=str(int(self.cfg.get("log_retention_days") or 30)))
         self.log_auto_clean_var = tk.BooleanVar(value=bool(self.cfg.get("log_auto_clean", True)))
+        self.shot_retention_var = tk.StringVar(value=str(int(self.cfg.get("shot_retention_days") or 7)))
+        self.fail_shot_retention_var = tk.StringVar(
+            value=str(int(self.cfg.get("fail_shot_retention_days") or 30)))
+        self.keep_recent_runs_var = tk.StringVar(value=str(int(self.cfg.get("keep_recent_runs") or 0)))
+        self.auto_archive_var = tk.BooleanVar(value=bool(self.cfg.get("auto_archive_before_delete", True)))
+        self.cache_limit_var = tk.StringVar(value=str(float(self.cfg.get("cache_limit_mb") or 500)))
+        self.cache_usage_var = tk.StringVar(value="缓存占用：计算中…")
+        self.cache_usage_lbl = None
+        self._run_id = ""
+        self._last_auto_clean = 0.0
         self.error_export_dir_var = tk.StringVar(
             value=str(self.cfg.get("error_export_dir") or os.path.join(HERE, "_poc_data", "error_exports")))
+        try:
+            if self._log_manager is not None:
+                self._run_id = self._log_manager.begin_run()
+        except Exception:
+            pass
 
         self._build_ui()
         self._load_path_default()
@@ -241,6 +256,8 @@ class AssistantApp:
         # 启动维护：自动清理超过 N 天的旧日志 + 检查上次未完成的断点任务
         self.root.after(1800, self._startup_log_maintenance)
         self.root.after(2600, self._check_resume_tasks)
+        self.root.after(1200, self._refresh_cache_usage)
+        self.root.after(1500, self._cache_tick)
 
     def _unpin_self(self):
         """确保助手窗口不被置顶：正常叠放，可以被 POC/WPS 等其他窗口盖住。"""
@@ -287,11 +304,17 @@ class AssistantApp:
         logf.pack(side="bottom", fill="x", **pad)
         logbar = ttk.Frame(logf)
         logbar.pack(fill="x", padx=6, pady=(4, 0))
-        ttk.Label(logbar, text="日志文件：_poc_data\\logs（失败截图与错误明细同目录）",
+        ttk.Label(logbar, text="日志：_poc_data\\logs\\日期 ｜ 成功截图：screenshots\\success\\日期 ｜ 失败截图：screenshots\\fail\\日期",
                   foreground="#666").pack(side="left")
+        ttk.Button(logbar, text="清理缓存", command=self._open_clean_cache_dialog).pack(side="right", padx=(4, 0))
         ttk.Button(logbar, text="导出本次错误", command=self._on_export_errors).pack(side="right", padx=(4, 0))
         ttk.Button(logbar, text="清理日志", command=self._on_clear_logs).pack(side="right", padx=(4, 0))
         ttk.Button(logbar, text="打开日志", command=self._on_open_log).pack(side="right")
+        logbar2 = ttk.Frame(logf)
+        logbar2.pack(fill="x", padx=6, pady=(2, 0))
+        self.cache_usage_lbl = ttk.Label(logbar2, textvariable=self.cache_usage_var, foreground="#1f6f3f")
+        self.cache_usage_lbl.pack(side="left")
+        ttk.Button(logbar2, text="打开缓存目录", command=self._on_open_cache_dir).pack(side="right", padx=(4, 0))
         logrow = ttk.Frame(logf)
         logrow.pack(fill="both", expand=True, padx=6, pady=4)
         self.log = tk.Text(logrow, height=6, wrap="word", state="disabled", font=("Consolas", 9))
@@ -366,19 +389,34 @@ class AssistantApp:
                   foreground="#666", wraplength=860, justify="left").grid(
             row=2, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 6))
 
-        # ---- 日志 ----
-        logf2 = ttk.LabelFrame(parent, text="日志管理")
+        # ---- 日志 / 缓存自动清理 ----
+        logf2 = ttk.LabelFrame(parent, text="日志与截图缓存管理（按日期归档，只清截图/日志，不碰进度文件与 POC 配置）")
         logf2.pack(fill="x", **pad)
-        ttk.Checkbutton(logf2, text="启动时自动清理超过", variable=self.log_auto_clean_var).grid(
-            row=0, column=0, sticky="w", padx=(8, 4), pady=6)
-        ttk.Entry(logf2, textvariable=self.log_retention_var, width=6).grid(row=0, column=1, sticky="w", pady=6)
-        ttk.Label(logf2, text="天的旧日志（默认 30 天；清理前旧日志按日期归档到 logs\\archive）").grid(
-            row=0, column=2, sticky="w", padx=(4, 8), pady=6)
-        ttk.Label(logf2, text="本次错误导出目录:").grid(row=1, column=0, sticky="e", padx=(8, 4), pady=6)
+        ttk.Checkbutton(logf2, text="自动清理：日志保留", variable=self.log_auto_clean_var).grid(
+            row=0, column=0, sticky="w", padx=(8, 4), pady=5)
+        ttk.Entry(logf2, textvariable=self.log_retention_var, width=5).grid(row=0, column=1, sticky="w", pady=5)
+        ttk.Label(logf2, text="天；成功截图保留").grid(row=0, column=2, sticky="w", padx=(2, 2), pady=5)
+        ttk.Entry(logf2, textvariable=self.shot_retention_var, width=5).grid(row=0, column=3, sticky="w", pady=5)
+        ttk.Label(logf2, text="天（可设更短）；失败截图保留").grid(row=0, column=4, sticky="w", padx=(2, 2), pady=5)
+        ttk.Entry(logf2, textvariable=self.fail_shot_retention_var, width=5).grid(row=0, column=5, sticky="w", pady=5)
+        ttk.Label(logf2, text="天（留更久）").grid(row=0, column=6, sticky="w", padx=(2, 8), pady=5)
+        ttk.Label(logf2, text="只保留最近").grid(row=1, column=0, sticky="e", padx=(8, 2), pady=5)
+        ttk.Entry(logf2, textvariable=self.keep_recent_runs_var, width=5).grid(row=1, column=1, sticky="w", pady=5)
+        ttk.Label(logf2, text="次运行的记录（0=不限制）；清理前先打包 zip 到 archive，确认打包成功后才删原文件").grid(
+            row=1, column=2, columnspan=5, sticky="w", padx=2, pady=5)
+        ttk.Checkbutton(logf2, text="先归档再删", variable=self.auto_archive_var).grid(
+            row=1, column=7, sticky="w", padx=(4, 8), pady=5)
+        ttk.Label(logf2, text="磁盘占用上限:").grid(row=2, column=0, sticky="e", padx=(8, 4), pady=5)
+        ttk.Entry(logf2, textvariable=self.cache_limit_var, width=6).grid(row=2, column=1, sticky="w", pady=5)
+        ttk.Label(logf2, text="MB（截图+日志缓存超限自动清理最旧文件并提示；界面常驻占用接近 80% 变黄、超过变红）",
+                  foreground="#666").grid(row=2, column=2, columnspan=5, sticky="w", padx=2, pady=5)
+        ttk.Button(logf2, text="打开缓存目录", command=self._on_open_cache_dir).grid(
+            row=2, column=7, sticky="w", padx=(4, 8), pady=5)
+        ttk.Label(logf2, text="本次错误导出目录:").grid(row=3, column=0, sticky="e", padx=(8, 4), pady=5)
         ttk.Entry(logf2, textvariable=self.error_export_dir_var, width=58).grid(
-            row=1, column=1, columnspan=2, sticky="w", pady=6)
+            row=3, column=1, columnspan=5, sticky="w", pady=5)
         ttk.Button(logf2, text="选目录…", command=self._browse_error_export_dir).grid(
-            row=1, column=3, sticky="w", padx=4, pady=6)
+            row=3, column=6, sticky="w", padx=4, pady=5)
 
         bf = ttk.Frame(parent)
         bf.pack(fill="x", **pad)
@@ -420,8 +458,20 @@ class AssistantApp:
             days = int(float(self.log_retention_var.get().strip() or "30"))
             if days < 1:
                 raise ValueError
+            shot_days = int(float(self.shot_retention_var.get().strip() or "7"))
+            fail_days = int(float(self.fail_shot_retention_var.get().strip() or "30"))
+            keep_runs = int(float(self.keep_recent_runs_var.get().strip() or "0"))
+            if shot_days < 1 or fail_days < 1 or keep_runs < 0:
+                raise ValueError
         except Exception:
-            messagebox.showwarning("提示", "日志保留天数必须是正整数（默认 30）。")
+            messagebox.showwarning("提示", "日志/截图保留天数必须是正整数；『只保留最近 N 次运行』必须是 0 或正整数。")
+            return
+        try:
+            cache_limit = float(self.cache_limit_var.get().strip() or "500")
+            if cache_limit <= 0:
+                raise ValueError
+        except Exception:
+            messagebox.showwarning("提示", "磁盘占用上限必须是大于 0 的数字（MB）。")
             return
         fo = dict(self.cfg.get("fixed_outbound") or {})
         fo.update({"operator": op, "receiver": rc, "max_rows_per_doc": mr})
@@ -429,6 +479,11 @@ class AssistantApp:
         self.cfg["adaptive_control"] = {"floor": floor, "cap": cap, "step": step, "up_step": up_step}
         self.cfg["log_retention_days"] = days
         self.cfg["log_auto_clean"] = bool(self.log_auto_clean_var.get())
+        self.cfg["shot_retention_days"] = shot_days
+        self.cfg["fail_shot_retention_days"] = fail_days
+        self.cfg["keep_recent_runs"] = keep_runs
+        self.cfg["auto_archive_before_delete"] = bool(self.auto_archive_var.get())
+        self.cfg["cache_limit_mb"] = cache_limit
         self.cfg["error_export_dir"] = self.error_export_dir_var.get().strip()
         try:
             core.save_config(dict(self.cfg, sheet_name=""))
@@ -436,9 +491,15 @@ class AssistantApp:
                 self._adaptive_mod.AdaptiveTuner().set_settings(floor=floor, cap=cap, step=step, up_step=up_step)
             self.set_status_var.set(
                 f"已保存：操作人={op}，领用人={rc}，单张行数上限={mr} 条；"
-                f"调速 下限={floor}s/上限={cap}s/步长={step}s/失败+{up_step}s；日志保留 {days} 天")
+                f"调速 下限={floor}s/上限={cap}s/步长={step}s/失败+{up_step}s；"
+                f"自动清理={'开' if self.cfg['log_auto_clean'] else '关'}（日志{days}天/成功截图{shot_days}天/"
+                f"失败截图{fail_days}天/最近{keep_runs}次），上限{cache_limit:g}MB")
             self._log(f"[助手设置] 已保存 操作人={op} 领用人={rc} 单张行数上限={mr}；"
-                      f"自适应 下限={floor} 上限={cap} 步长={step} 失败加档={up_step}；日志保留={days}天")
+                      f"自适应 下限={floor} 上限={cap} 步长={step} 失败加档={up_step}；"
+                      f"自动清理={self.cfg['log_auto_clean']} 日志{days}天 成功截图{shot_days}天 "
+                      f"失败截图{fail_days}天 保留最近{keep_runs}次 先归档={self.cfg['auto_archive_before_delete']} "
+                      f"上限={cache_limit}MB")
+            self._refresh_cache_usage()
         except Exception as e:
             messagebox.showerror("保存失败", f"配置写入失败：{e}")
 
@@ -629,7 +690,7 @@ class AssistantApp:
         files.pack(fill="x", **pad)
         frow = ttk.Frame(files)
         frow.pack(fill="x", padx=8, pady=8)
-        ttk.Button(frow, text="打开日志目录", command=lambda: self._open_dir(enh.LOG_DIR)).pack(side="left", padx=4)
+        ttk.Button(frow, text="打开缓存目录", command=self._on_open_cache_dir).pack(side="left", padx=4)
         ttk.Button(frow, text="打开校验报告目录", command=lambda: self._open_dir(enh.REPORT_DIR)).pack(side="left", padx=4)
         ttk.Button(frow, text="打开断点目录", command=lambda: self._open_dir(enh.CKPT_DIR)).pack(side="left", padx=4)
         self.ckpt_info = tk.StringVar(value="断点：无")
@@ -3232,12 +3293,17 @@ class AssistantApp:
             return 0
 
     def _begin_run_tracking(self, tag: str = ""):
-        """开始一轮独立运行：重置本次日志片段与失败截屏清单（导出本次错误用）。"""
+        """开始一轮独立运行：生成新的 run_id（成功/失败截图归入同一 run 目录），重置本次日志片段与失败截屏清单。"""
         with self._run_ctx_lock:
             self._run_log_lines = []
             self._run_fail_shots = []
             self._run_tag = tag or ""
             self._run_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            if self._log_manager is not None:
+                self._run_id = self._log_manager.begin_run()
+        except Exception:
+            pass
 
     def _failure_shot(self, batch: str, reason: str) -> str:
         """每次失败自动截取 POC 屏幕：文件名含 时间_批号_失败原因，和日志同目录；
@@ -3248,7 +3314,7 @@ class AssistantApp:
         try:
             if self._log_manager is not None:
                 path = self._log_manager.capture_failure_shot(
-                    batch, reason, log_dir=d, poc_hwnd=hwnd)
+                    batch, reason, log_dir=d, poc_hwnd=hwnd, run_id=self._run_id or None)
                 self._log_manager.append_error_event(
                     f"[失败] 批号={batch} 原因={reason} 截图={path or '(截屏失败)'}", log_dir=d)
             else:
@@ -3288,12 +3354,14 @@ class AssistantApp:
         self._log(f"[日志] 已打开日志并定位：{p}")
 
     def _on_clear_logs(self):
-        """清理日志（二次确认）：先把旧日志按日期归档到 logs\\archive\\YYYYMMDD，再清空今天的运行日志。"""
+        """清理日志（二次确认）：先把旧日志按日期归档到 archive\\时间戳，再清空今天的运行日志。"""
         d = self._log_dir()
+        arc = getattr(self._log_manager, "ARCHIVE_ROOT", os.path.join(HERE, "_poc_data", "archive")) \
+            if self._log_manager is not None else os.path.join(HERE, "_poc_data", "archive")
         if not messagebox.askyesno(
                 "清理日志（二次确认）",
-                f"确定清理日志吗？\n\n清理前会把旧日志按日期归档到：\n{d}\\archive\\YYYYMMDD\n"
-                "然后清空今天的运行日志（不会删除归档；超过保留天数的归档由自动清理处理）。"):
+                f"确定清理日志吗？\n\n清理前会把旧日志按日期归档到：\n{arc}\\YYYYMMDD_HHMMSS\n"
+                "然后清空今天的运行日志（不会删除归档；归档目录可在『清理缓存』单独清理）。"):
             return
         if not messagebox.askyesno("再次确认", "请再次确认：现在执行『归档并清理日志』？"):
             return
@@ -3302,25 +3370,232 @@ class AssistantApp:
         except Exception as e:
             messagebox.showerror("清理失败", f"{type(e).__name__}: {e}")
             return
-        moved = (res or {}).get("moved", 0)
-        arch = (res or {}).get("archive", os.path.join(d, "archive"))
+        moved_list = (res or {}).get("moved", []) or []
+        moved = len(moved_list) if isinstance(moved_list, (list, tuple)) else int(moved_list or 0)
+        arch = (res or {}).get("archive", arc)
         # 重置本次缓冲，不把清理前的日志算进下一次导出
         with self._run_ctx_lock:
             self._run_log_lines = []
         self._log(f"[日志] 清理完成：已归档 {moved} 个日志文件到 {arch}，当前日志已清空")
+        self._refresh_cache_usage()
         messagebox.showinfo("清理完成", f"已归档 {moved} 个日志文件到：\n{arch}\n\n当前运行日志已清空。")
 
-    def _startup_log_maintenance(self):
-        """启动时自动清理超过 N 天的旧日志（默认 30 天，可在助手设置调整）。"""
+    # ---------- 缓存设置 / 占用显示 / 手动清理 / 自动清理 / 容量防护 ----------
+    def _cache_settings(self) -> dict:
+        def _int(var_name, cfg_key, default):
+            try:
+                return int(float(str(getattr(self, var_name).get()).strip() or default))
+            except Exception:
+                return int(self.cfg.get(cfg_key, default) or default)
+        try:
+            limit = float(str(self.cache_limit_var.get()).strip() or "500")
+        except Exception:
+            limit = float(self.cfg.get("cache_limit_mb", 500) or 500)
+        try:
+            archive_first = bool(self.auto_archive_var.get())
+            auto_on = bool(self.log_auto_clean_var.get())
+        except Exception:
+            archive_first = bool(self.cfg.get("auto_archive_before_delete", True))
+            auto_on = bool(self.cfg.get("log_auto_clean", True))
+        return {
+            "log_retention_days": max(1, _int("log_retention_var", "log_retention_days", 30)),
+            "shot_retention_days": max(1, _int("shot_retention_var", "shot_retention_days", 7)),
+            "fail_shot_retention_days": max(1, _int("fail_shot_retention_var", "fail_shot_retention_days", 30)),
+            "keep_recent_runs": max(0, _int("keep_recent_runs_var", "keep_recent_runs", 0)),
+            "auto_archive_before_delete": archive_first,
+            "cache_limit_mb": limit,
+            "auto_on": auto_on,
+        }
+
+    def _refresh_cache_usage(self):
+        """界面常驻显示缓存目录当前占用；接近上限（≥80%）变黄、超过上限变红。"""
+        try:
+            if self._log_manager is None:
+                return
+            ov = self._log_manager.cache_overview(run_id=self._run_id or None)
+            limit = float(self._cache_settings().get("cache_limit_mb") or 500)
+            cur = float(ov.get("cache_mb", 0))
+            # 截图+日志（不含归档）与上限比较
+            ratio = cur / limit if limit > 0 else 0
+            color = "#c00000" if ratio > 1 else ("#b8860b" if ratio >= 0.8 else "#1f6f3f")
+            state = "已超上限!" if ratio > 1 else ("接近上限" if ratio >= 0.8 else "正常")
+            self.cache_usage_var.set(
+                f"缓存占用：{cur:.2f} MB / 上限 {limit:g} MB（{state}）｜日志 {ov['logs']['files']} 个 {ov['logs']['mb']:.2f}MB · "
+                f"截图 {ov['shots']['files']} 个 {ov['shots']['mb']:.2f}MB · 归档 {ov['archive']['files']} 个 {ov['archive']['mb']:.2f}MB")
+            if self.cache_usage_lbl is not None:
+                try:
+                    self.cache_usage_lbl.configure(foreground=color)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _cache_tick(self):
+        try:
+            self._refresh_cache_usage()
+            self._maybe_auto_clean()
+        except Exception:
+            pass
+        try:
+            self.root.after(30000, self._cache_tick)
+        except Exception:
+            pass
+
+    def _on_open_cache_dir(self):
+        """打开缓存目录（资源管理器定位到截图和日志所在文件夹）。"""
+        try:
+            if self._log_manager is not None:
+                root = self._log_manager.open_cache_dir()
+            else:
+                root = os.path.join(HERE, "_poc_data")
+                os.startfile(root)
+            self._log(f"[缓存] 已打开缓存目录：{root}")
+        except Exception as e:
+            messagebox.showwarning("打开缓存目录失败", f"{type(e).__name__}: {e}")
+
+    def _open_clean_cache_dialog(self):
+        """手动「清理缓存」：勾选要清理的对象，显示各目录容量与文件数；二次确认写明
+        『将删除 X 个文件、共 Y MB』；只删截图和日志，不动进度文件、任务清单和 POC 配置。"""
+        if self._log_manager is None:
+            messagebox.showwarning("清理缓存", "日志管理模块未加载。")
+            return
+        lm = self._log_manager
+        try:
+            ov = lm.cache_overview(run_id=self._run_id or None)
+        except Exception as e:
+            messagebox.showerror("清理缓存", f"读取缓存目录失败：{type(e).__name__}: {e}")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("清理缓存")
+        win.transient(self.root)
+        win.resizable(False, False)
+        ttk.Label(win, text="勾选要清理的对象（只删除截图与日志，不会删除进度文件、任务清单和 POC 配置）：",
+                  padding=(12, 10, 12, 4)).pack(anchor="w")
+        items = [
+            ("run_shots", "本次运行的截图", ov["run_shots"]),
+            ("logs", "全部日志", ov["logs"]),
+            ("shots", "全部截图", ov["shots"]),
+            ("archive", "归档目录", ov["archive"]),
+        ]
+        vars_map = {}
+        total_var = tk.StringVar(value="")
+        body = ttk.Frame(win, padding=(14, 4, 14, 6))
+        body.pack(fill="x")
+        for i, (key, label, st) in enumerate(items):
+            v = tk.BooleanVar(value=(key == "run_shots"))
+            vars_map[key] = v
+            ttk.Checkbutton(body, text=f"{label}　（{st['files']} 个文件，{st['mb']:.2f} MB）",
+                            variable=v, command=lambda: _upd()).grid(row=i, column=0, sticky="w", pady=3)
+        ttk.Label(body, text=f"目录：{self._log_manager.CACHE_ROOT}",
+                  foreground="#666").grid(row=4, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(win, textvariable=total_var, foreground="#1f6f3f",
+                  padding=(14, 4, 14, 4)).pack(anchor="w")
+
+        def _selected_files():
+            tg = [k for k, v in vars_map.items() if v.get()]
+            try:
+                return lm.cache_target_files(tg, run_id=self._run_id or None)
+            except Exception:
+                return []
+
+        def _upd():
+            files = _selected_files()
+            mb = sum(f["size"] for f in files) / (1024 * 1024)
+            total_var.set(f"已选：将删除 {len(files)} 个文件、共 {mb:.2f} MB")
+
+        def _do_clean():
+            tg = [k for k, v in vars_map.items() if v.get()]
+            if not tg:
+                messagebox.showinfo("清理缓存", "请至少勾选一项。", parent=win)
+                return
+            files = _selected_files()
+            mb = sum(f["size"] for f in files) / (1024 * 1024)
+            if not messagebox.askyesno(
+                    "确认删除（二次确认）",
+                    f"将删除 {len(files)} 个文件、共 {mb:.2f} MB。\n\n"
+                    "只删除截图和日志，不影响进度文件、任务清单和 POC 相关配置。\n确认执行吗？", parent=win):
+                return
+            try:
+                res = lm.clean_cache(tg, run_id=self._run_id or None)
+            except Exception as e:
+                messagebox.showerror("清理失败", f"{type(e).__name__}: {e}", parent=win)
+                return
+            self._log(f"[清理缓存] 手动清理完成：删除 {res['deleted_files']} 个文件，释放 {res['deleted_mb']:.2f} MB"
+                      f"（对象={','.join(tg)}；进度文件/POC配置未动）")
+            self._refresh_cache_usage()
+            win.destroy()
+            messagebox.showinfo("清理完成",
+                                f"已删除 {res['deleted_files']} 个文件，释放 {res['deleted_mb']:.2f} MB。")
+
+        btns = ttk.Frame(win, padding=(12, 6, 12, 12))
+        btns.pack(fill="x")
+        ttk.Button(btns, text="执行清理", command=_do_clean).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side="right")
+        _upd()
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+
+    def _run_auto_clean(self, reason: str = "定时", show_capacity_tip: bool = True) -> dict:
+        """自动清理一次：日志/成功截图/失败截图分别按保留天数、按最近 N 次运行保留、可选先 zip 归档；
+        超出容量上限自动清理最旧文件并提示；每次自动清理写一行日志。"""
+        if self._log_manager is None:
+            return {}
+        settings = self._cache_settings()
+        try:
+            res = self._log_manager.auto_clean(settings=settings)
+        except Exception as e:
+            self._log(f"[自动清理] 失败：{type(e).__name__}: {e}")
+            return {}
+        line = (res or {}).get("line", "")
+        if line:
+            self._log(line + f"（触发={reason}）")
+        cap = (res or {}).get("capacity") or {}
+        if show_capacity_tip and cap.get("triggered"):
+            try:
+                msg = (f"缓存目录超过上限（{settings.get('cache_limit_mb')} MB）：\n"
+                       f"清理前 {cap.get('before_mb')} MB → 清理后 {cap.get('after_mb')} MB，"
+                       f"自动删除最旧文件 {cap.get('deleted_files')} 个。")
+                self._log("[容量防护] " + msg.replace("\n", " "))
+                self.root.after(0, lambda: messagebox.showinfo("缓存容量提示", msg))
+            except Exception:
+                pass
+        self._refresh_cache_usage()
+        return res
+
+    def _maybe_auto_clean(self):
         try:
             if not bool(self.log_auto_clean_var.get()):
                 return
-            days = int(float(self.log_retention_var.get() or 30))
+            now = time.time()
+            if now - float(getattr(self, "_last_auto_clean", 0) or 0) < 3600:
+                return
+            self._last_auto_clean = now
+            self._run_auto_clean(reason="定时", show_capacity_tip=True)
+        except Exception:
+            pass
+
+    def _startup_log_maintenance(self):
+        """启动时自动清理超过保留天数的日志与截图（默认日志30天/成功截图7天/失败截图30天），
+        并按磁盘占用上限做容量防护。"""
+        try:
             if self._log_manager is None:
                 return
-            res = self._log_manager.cleanup_old_logs(days=days, log_dir=self._log_dir())
-            if res.get("removed"):
-                self._log(f"[日志维护] 已自动清理超过 {days} 天的旧日志 {res['removed']} 项（归档目录 archive）")
+            settings = self._cache_settings()
+            if settings.get("auto_on", True):
+                self._last_auto_clean = time.time()
+                self._run_auto_clean(reason="启动", show_capacity_tip=True)
+            else:
+                res = self._log_manager.enforce_capacity(settings.get("cache_limit_mb", 500))
+                cap = res or {}
+                if cap.get("triggered"):
+                    msg = (f"缓存目录超过上限（{settings.get('cache_limit_mb')} MB）："
+                           f"清理前 {cap.get('before_mb')} MB → 清理后 {cap.get('after_mb')} MB，"
+                           f"自动删除最旧文件 {cap.get('deleted_files')} 个。")
+                    self._log("[容量防护] " + msg)
+                    self.root.after(0, lambda: messagebox.showinfo("缓存容量提示", msg))
+                self._refresh_cache_usage()
         except Exception as e:
             self._log(f"[日志维护] 自动清理跳过: {e}")
 

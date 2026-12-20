@@ -98,9 +98,16 @@ class OperationLog:
         self.base_dir = base_dir
         _ensure_dir(base_dir)
 
+    def _day_dir(self, day: str = None):
+        day = day or datetime.now().strftime("%Y%m%d")
+        iso = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 and day.isdigit() else day
+        d = os.path.join(self.base_dir, iso)
+        _ensure_dir(d)
+        return d
+
     def _path(self, day: str = None):
         day = day or datetime.now().strftime("%Y%m%d")
-        return os.path.join(self.base_dir, f"操作日志_{day}.csv")
+        return os.path.join(self._day_dir(day), f"操作日志_{day}.csv")
 
     def start_session(self, session_id: str = None) -> dict:
         sid = session_id or datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -137,7 +144,7 @@ class OperationLog:
 
     def write_item(self, sess_id: str, item: dict, result: str, reason: str = ""):
         """逐条明细日志：成功/失败/跳过，失败写明原因。"""
-        path = os.path.join(self.base_dir, f"明细_{datetime.now().strftime('%Y%m%d')}.csv")
+        path = os.path.join(self._day_dir(), f"明细_{datetime.now().strftime('%Y%m%d')}.csv")
         header = ["时间", "会话", "结果", "表行", "品牌", "规格", "等级", "批号", "件数", "重量", "原因"]
         write_header = not os.path.exists(path) or os.path.getsize(path) == 0
         try:
