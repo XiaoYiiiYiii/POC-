@@ -205,6 +205,14 @@ def sync_read_dates(client, list_names, date_str, log=None, navigate=True):
         return True, ""
     for list_name in list_names or []:
         if navigate:
+            # 入库列表：日期同步前关闭旧入库列表窗口（含目标旧页）并重新打开干净页面，
+            # 防止多页签并存时日期写到后台/旧页、回读一直停留在旧日期。
+            reopen = getattr(client, "reopen_inbound_list", None)
+            if callable(reopen):
+                try:
+                    reopen(list_name, log=log)
+                except Exception:
+                    pass
             client.navigate_to(list_name)
             time.sleep(1.0)
         child = client._find_mdi_child(list_name)
@@ -413,6 +421,12 @@ class Preflight:
             self.log("  [日期] 没有目标日期，跳过列表日期设置")
             return False
         target = parse_date(self.date) or self.date
+        reopen = getattr(c, "reopen_inbound_list", None)
+        if callable(reopen):
+            try:
+                reopen(list_name, log=self.log)
+            except Exception:
+                pass
         c.navigate_to(list_name)
         time.sleep(1.0)
         child = c._find_mdi_child(list_name)

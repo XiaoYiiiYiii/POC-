@@ -761,15 +761,23 @@ class PocClient:
         return self._wait(lambda: self._find_child(title) is not None, timeout)
 
     def _find_mdi_child(self, name: str):
-        """在主窗 UIA 树找 MDI 子窗：先精确标题匹配，再包含式匹配（页面标题含目标列表名）。"""
+        """在主窗 UIA 树找 MDI 子窗：先精确标题匹配，再包含式匹配（页面标题含目标列表名）。
+        排除 POC 主窗本身（主窗标题会变成『XXX列表 - POC』，若把主窗当子窗会导致读到大窗里其它页签的控件）。"""
         exact = None
         partial = None
+        try:
+            main_h = getattr(self.main, "NativeWindowHandle", 0)
+        except Exception:
+            main_h = 0
+
         def walk(ctrl, depth=0):
             nonlocal exact, partial
             if depth > 8 or exact:
                 return
             try:
-                if ctrl.ControlTypeName == "WindowControl":
+                h = getattr(ctrl, "NativeWindowHandle", 0)
+                is_main = bool(h) and h == main_h
+                if not is_main and ctrl.ControlTypeName == "WindowControl":
                     nm = (ctrl.Name or "").strip()
                     if nm == name:
                         exact = ctrl; return
@@ -849,6 +857,14 @@ class PocClient:
         if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
             raise EntryLocateError("POC 主窗口未就绪，无法定位入口", info={"list_name": list_name, "ok": False})
         log = self._ensure_log()
+
+        # 入库目标列表：先关掉其他入库列表页签，避免多页签并存时被切到旧页/后台页签；
+        # 只关“其他”列表，保留目标页本身（目标页可能刚同步过业务日期，不能随意丢）。
+        if list_name in self.INBOUND_LIST_NAMES:
+            try:
+                self._close_inbound_lists(keep=list_name, log=log)
+            except Exception:
+                pass
 
         def activate(h):
             # 定位前激活到前台（force_front 内部会最大化 + 置前 + 等待）
@@ -1230,6 +1246,12 @@ class PocClient:
                             pass
                 self._activate_poc_main()
                 time.sleep(0.15)
+                if sync_date and list_name in self.INBOUND_LIST_NAMES:
+                    # 手动录入前先关掉旧入库列表（含目标同名旧页）并重新打开干净页面，
+                    # 避免旧页日期控件不响应/写错页。
+                    self.reopen_inbound_list(list_name, log=log)
+                    self._activate_poc_main()
+                    time.sleep(0.15)
                 # 三级视觉定位点击顶部入口（每级先激活 POC；不使用固定坐标/窗口标题）
                 self.navigate_to(list_name)
                 if sync_date:
@@ -1774,20 +1796,104 @@ class PocClient:
         walk(self.main)
         return target
 
+    def _find_non_main_child(self, name_contains: str):
+        """只在 POC 主窗的子窗里找标题匹配的窗口，排除主窗本身。
+        主窗标题会跟着当前页签变成『原料采购入库列表 - POC』，如果不过滤会把主窗当子窗关掉。"""
+        try:
+            main_h = getattr(self.main, "NativeWindowHandle", 0)
+        except Exception:
+            main_h = 0
+        exact = partial = None
+
+        def walk(c, d=0):
+            nonlocal exact, partial
+            if d > 8 or exact:
+                return
+            try:
+                h = getattr(c, "NativeWindowHandle", 0)
+                is_main = bool(h) and h == main_h
+                if not is_main and c.ControlTypeName == "WindowControl":
+                    nm = (c.Name or "").strip()
+                    if nm == name_contains:
+                        exact = c
+                        return
+                    if partial is None and name_contains and name_contains in nm:
+                        partial = c
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        try:
+            for ch in self.main.GetChildren():
+                walk(ch, 0)
+        except Exception:
+            pass
+        return exact or partial
+
     def _close_mdi_child(self, name_contains: str) -> bool:
-        """关闭已打开的同名 MDI 子窗（WM_CLOSE），以便重进刷新最新数据。"""
-        child = self._find_child(name_contains)
+        """关闭已打开的同名 MDI 子窗（WM_CLOSE），并等待它真正从 UIA 树消失。
+        避免刚发完 WM_CLOSE 就重新导航，结果又切回还没关掉的旧页签。"""
+        child = self._find_non_main_child(name_contains)
         if child is None:
             return False
         try:
             hwnd = child.NativeWindowHandle
             if hwnd:
                 ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-                time.sleep(0.6)
+                for _ in range(12):
+                    time.sleep(0.15)
+                    if self._find_non_main_child(name_contains) is None:
+                        return True
                 return True
         except Exception as e:
             print("  关闭旧页签失败:", e)
         return False
+
+    # 入库相关列表：同时开多张时，隐藏页签的日期控件点击会落到前台页签上（日期写不进去），
+    # 所以入库操作/日期同步前只保留目标入库列表，必要时把旧窗口关掉重新打开一张干净页面。
+    INBOUND_LIST_NAMES = ("原料采购入库列表", "原料其它入库列表")
+
+    def _invalidate_list_page_cache(self, list_name: str = ""):
+        try:
+            with PocClient._LIST_PAGE_CACHE_LOCK:
+                if list_name:
+                    PocClient._LIST_PAGE_READY.pop(list_name, None)
+                else:
+                    for nm in self.INBOUND_LIST_NAMES:
+                        PocClient._LIST_PAGE_READY.pop(nm, None)
+        except Exception:
+            pass
+
+    def _close_inbound_lists(self, keep: str = "", log=None) -> list:
+        """关闭已打开的入库列表页签（keep 指定要保留的目标列表，不关它）。
+        返回实际关闭的列表名列表。"""
+        closed = []
+        for nm in self.INBOUND_LIST_NAMES:
+            if keep and nm == keep:
+                continue
+            try:
+                if self._find_non_main_child(nm) is not None and self._close_mdi_child(nm):
+                    closed.append(nm)
+                    self._invalidate_list_page_cache(nm)
+            except Exception:
+                pass
+        if closed and log:
+            log(f"[入库窗口] 已关闭旧入库列表窗口：{'、'.join(closed)}"
+                + (f"；重新切到『{keep}』" if keep else ""))
+        return closed
+
+    def reopen_inbound_list(self, list_name: str, log=None):
+        """入库前把旧的入库列表窗口（含目标同名旧页）全部关掉，随后由 navigate_to 重新打开干净页面。
+        解决多页签并存时日期控件写到后台/旧页、日期回读一直不变的问题。"""
+        if list_name not in self.INBOUND_LIST_NAMES:
+            return []
+        closed = self._close_inbound_lists(keep="", log=None)
+        self._invalidate_list_page_cache()
+        if log:
+            log(f"[入库窗口] 入库前关闭旧入库列表窗口并重新打开『{list_name}』"
+                + (f"（已关闭：{'、'.join(closed)}）" if closed else "（无旧窗口，直接打开）"))
+        return closed
 
     def _close_all_mdi_children(self):
         """关闭主窗下所有 MDI 子窗（列表页/旧单据/残留弹窗），清空工作区，
@@ -4490,12 +4596,16 @@ class PocClient:
             time.sleep(0.4)
         return details
 
-    def read_existing_details(self):
+    def read_existing_details(self, skip_navigate=False):
         """只读遍历当前列表所有已有单据，回读明细行（不弃审、不保存）。
-        返回 [{batch, grade, pieces, weight, doc_no, supplier}]，供清单比对标记已录/新增。"""
+        返回 [{batch, grade, pieces, weight, doc_no, supplier}]，供清单比对标记已录/新增。
+        skip_navigate=True：调用方刚导航并同步过业务日期，直接读当前页，避免再次切页把日期/焦点带偏。"""
         import pyautogui
-        self.navigate_to(self.LIST_NAME)
-        time.sleep(1.0)
+        if not skip_navigate:
+            self.navigate_to(self.LIST_NAME)
+            time.sleep(1.0)
+        else:
+            time.sleep(0.5)
         _child = self._find_mdi_child(self.LIST_NAME) or self.main
         if _child is not None:
             # 从别的列表切过来时本页签可能在后台，不前置的话点击会落到前台另一张表上、开不了单据窗

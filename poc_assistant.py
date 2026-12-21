@@ -3461,7 +3461,7 @@ class AssistantApp:
             return True
         return a.lstrip("试") == b.lstrip("试") or a.rstrip("过") == b.rstrip("过")
 
-    def _fetch_poc_details(self, date=""):
+    def _fetch_poc_details(self, date="", keep_list=""):
         """连接 POC 只读遍历采购/调拨已有单据明细，返回明细列表（含 kind 标记）。
         传了 date 就只保留单号日期等于该业务日期的单据，避免把前一天的单据当今天核对；
         同时（默认开启「读取前自动同步 POC 日期」时）读取前先核对 POC 列表查询日期，
@@ -3477,28 +3477,42 @@ class AssistantApp:
         def _work():
             from poc_outbound import PocInboundClient, PocTransferClient, ANCHORS
             kind_map = {PocInboundClient: "purchase", PocTransferClient: "transfer"}
-            synced = False
-            for cls in (PocInboundClient, PocTransferClient):
+            date_sync_enabled = bool(self.cfg.get("auto_sync_poc_date", True))
+            sync_logged = False
+            # keep_list：录入前刷新比对明细时，把本次要操作的列表排在最后处理，
+            # 使该列表在刷新结束后保持“已重新打开 + 已同步业务日期”的干净状态。
+            order = [PocInboundClient, PocTransferClient]
+            if keep_list == "原料采购入库列表":
+                order = [PocTransferClient, PocInboundClient]
+            elif keep_list == "原料其它入库列表":
+                order = [PocInboundClient, PocTransferClient]
+            by_kind = {"purchase": [], "transfer": []}
+            for cls in order:
                 rt = dict(self.cfg["runtime"]); rt["dry_run"] = True
                 cl = cls(rt, ANCHORS, full_cfg=self.cfg)
                 cl.attach()
-                if not synced:
-                    synced = True
-                    if date:
-                        # 线程里读普通 dict 配置，避免跨线程访问 Tk 变量
-                        if bool(self.cfg.get("auto_sync_poc_date", True)):
-                            self._log(f"[日期同步] 读取前核对 POC 列表查询日期（目标业务日期 {date}）…")
-                            ok, msg = pf.sync_read_dates(
-                                cl, ["原料采购入库列表", "原料其它入库列表"], date, self._log)
-                            if not ok:
-                                raise _DateSyncError(msg)
-                        else:
-                            self._log("[日期同步] 『读取前自动同步 POC 日期』未勾选，按 POC 当前页面日期读取"
-                                      f"（目标业务日期 {date}）")
-                det = cl.read_existing_details()
+                list_name = getattr(cl, "LIST_NAME", "")
+                if date and date_sync_enabled:
+                    if not sync_logged:
+                        self._log(f"[日期同步] 读取前核对 POC 列表查询日期（目标业务日期 {date}）…")
+                        sync_logged = True
+                    # 每个入库列表单独同步日期后立刻读取：同步前会关掉旧入库窗口并重新打开目标页，
+                    # 避免多页签并存时日期写到后台/旧页、回读一直不变。
+                    ok, msg = pf.sync_read_dates(cl, [list_name], date, self._log)
+                    if not ok:
+                        raise _DateSyncError(msg)
+                elif date and not sync_logged:
+                    sync_logged = True
+                    # 线程里读普通 dict 配置，避免跨线程访问 Tk 变量
+                    self._log("[日期同步] 『读取前自动同步 POC 日期』未勾选，按 POC 当前页面日期读取"
+                              f"（目标业务日期 {date}）")
+                det = cl.read_existing_details(skip_navigate=bool(date and date_sync_enabled))
                 for d in det:
                     d["kind"] = kind_map[cls]
-                details.extend(det)
+                by_kind[kind_map[cls]].extend(det)
+            # 明细顺序保持「采购入库在前、调拨转入在后」，不因处理顺序改变影响核对
+            details.extend(by_kind["purchase"])
+            details.extend(by_kind["transfer"])
 
         try:
             poc_com.run_with_com(_work, self._log, "比对/回读")
@@ -6531,12 +6545,13 @@ class AssistantApp:
             self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
         return ok
 
-    def _refresh_poc_details_for(self, date):
+    def _refresh_poc_details_for(self, date, keep_list=""):
         """列表日期已对齐后重新比对 POC 已录，避免拿前一天的单据做核对。
-        读取前仍会按「读取前自动同步 POC 日期」开关做日期核对；日期切换失败直接停止读取。"""
+        读取前仍会按「读取前自动同步 POC 日期」开关做日期核对；日期切换失败直接停止读取。
+        keep_list：本次要录入的列表，刷新结束后保持该列表已打开且日期对齐。"""
         try:
             self._log(f"按业务日期 {date} 重新读取 POC 已录明细（比对用）…")
-            det = self._fetch_poc_details(date)
+            det = self._fetch_poc_details(date, keep_list=keep_list)
             if not getattr(self, "poc_read_ok", False):
                 err = getattr(self, "poc_read_error", "") or "未知原因"
                 self._log(f"[停止读取] POC 明细读取失败：{err}")
@@ -6692,7 +6707,7 @@ class AssistantApp:
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
             if self.match_var.get():
-                self._refresh_poc_details_for(date)
+                self._refresh_poc_details_for(date, keep_list="原料采购入库列表")
             if not getattr(self, "poc_read_ok", False):
                 self._log("[熔断] POC 未连通，本次不建单")
                 self._ui(lambda: self._set_poc_fence(False))
@@ -6812,7 +6827,7 @@ class AssistantApp:
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
             if self.match_var.get():
-                self._refresh_poc_details_for(date)
+                self._refresh_poc_details_for(date, keep_list="原料其它入库列表")
             if not getattr(self, "poc_read_ok", False):
                 self._log("[熔断] POC 未连通，本次不建单")
                 self._ui(lambda: self._set_poc_fence(False))
