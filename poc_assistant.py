@@ -21,6 +21,11 @@ from tkinter import ttk, filedialog, messagebox
 
 import poc_core as core
 import poc_enhance as enh
+import ui_kit as uik
+try:
+    import ttkbootstrap as _tb
+except Exception:
+    _tb = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -261,7 +266,8 @@ class AssistantApp:
             value=str(int(self.cfg.get("fail_shot_retention_days") or 30)))
         self.keep_recent_runs_var = tk.StringVar(value=str(int(self.cfg.get("keep_recent_runs") or 0)))
         self.auto_archive_var = tk.BooleanVar(value=bool(self.cfg.get("auto_archive_before_delete", True)))
-        self.cache_limit_var = tk.StringVar(value=str(float(self.cfg.get("cache_limit_mb") or 500)))
+        self.cache_limit_var = tk.StringVar(
+            value=f"{float(self.cfg.get('cache_limit_mb') or 500):g}")
         self.cache_usage_var = tk.StringVar(value="缓存占用：计算中…")
         self.cache_usage_lbl = None
         self._run_id = ""
@@ -314,68 +320,89 @@ class AssistantApp:
         except Exception:
             pass
 
-    # ---------- 界面 ----------
+# ---------- 界面（ttkbootstrap 浅色主题外壳：左侧导航 + 顶部数据源栏 + 右侧卡片内容区 + 底部状态栏） ----------
     def _build_ui(self):
-        pad = {"padx": 6, "pady": 4}
+        if _tb is not None:
+            try:
+                if isinstance(self.root, _tb.Window):
+                    self.root._uik_bootstrap = True
+            except Exception:
+                pass
+        uik.setup_styles(self.root)
+        try:
+            self.root.geometry("1500x960")
+            self.root.minsize(1280, 820)
+        except Exception:
+            pass
+        # 动态指标 / 状态栏变量（全部绑定真实业务数据，绝不写示例值）
+        self.metric_count_var = tk.StringVar(value="—")
+        self.metric_pieces_var = tk.StringVar(value="—")
+        self.metric_weight_var = tk.StringVar(value="—")
+        self.metric_diff_var = tk.StringVar(value="—")
+        self.metric_count_sub_var = tk.StringVar(value="尚未读取")
+        self.metric_pieces_sub_var = tk.StringVar(value="含采购入库 + 调拨转入")
+        self.metric_weight_sub_var = tk.StringVar(value="按报表重量合计")
+        self.metric_diff_sub_var = tk.StringVar(value="等待 POC 合计核对")
+        self.detail_count_var = tk.StringVar(value="0 条记录")
+        self.poc_status_var = tk.StringVar(value="POC 未连接")
+        self.status_dir_var = tk.StringVar(value="当前方向：—")
+        self.status_date_var = tk.StringVar(value="业务日期：—")
+        self.cache_status_var = tk.StringVar(value="缓存占用：计算中…")
+        self.top_sync_var = tk.StringVar(value="云端同步：检查中…")
+        self.cloud_sync_info_var = tk.StringVar(value="云端同步：检查中…")
+        self.log_preview_var = tk.StringVar(value="暂无日志")
+        self.log_expanded = False
+        self.opt_open = False
+        self._poc_live_connected = False
+        self._toast = None
 
-        # 数据源（两页共用）：可为单个表格文件，也可为 WPS 本地同步目录
-        filef = ttk.LabelFrame(self.root, text="数据源（库存报表 xlsx 或同步目录）")
-        filef.pack(fill="x", **pad)
-        self.path_var = tk.StringVar()
-        ttk.Entry(filef, textvariable=self.path_var).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(filef, text="选文件…", command=self._browse).pack(side="left", padx=(4, 2))
-        ttk.Button(filef, text="选目录…", command=self._browse_dir).pack(side="left", padx=2)
-        ttk.Button(filef, text="刷新最新表", command=self._pull_cloud).pack(side="left", padx=2)
-        self.sheet_var = tk.StringVar()
-        self.sheet_combo = ttk.Combobox(filef, textvariable=self.sheet_var, width=18, state="readonly")
-        self.sheet_combo.pack(side="left", padx=8)
-        self.sheet_combo.bind("<<ComboboxSelected>>", self._on_sheet_manual)
+        main = tk.Frame(self.root, bg=uik.BG)
+        main.pack(fill="both", expand=True)
 
-        # 日志（共用，固定在底部，先打包以保住高度）
-        logf = ttk.LabelFrame(self.root, text="日志")
-        logf.pack(side="bottom", fill="x", **pad)
-        logbar = ttk.Frame(logf)
-        logbar.pack(fill="x", padx=6, pady=(4, 0))
-        ttk.Label(logbar, text="日志：_poc_data\\logs\\日期 ｜ 成功截图：screenshots\\success\\日期 ｜ 失败截图：screenshots\\fail\\日期",
-                  foreground="#666").pack(side="left")
-        ttk.Button(logbar, text="清理缓存", command=self._open_clean_cache_dialog).pack(side="right", padx=(4, 0))
-        ttk.Button(logbar, text="导出本次错误", command=self._on_export_errors).pack(side="right", padx=(4, 0))
-        ttk.Button(logbar, text="清理日志", command=self._on_clear_logs).pack(side="right", padx=(4, 0))
-        ttk.Button(logbar, text="打开日志", command=self._on_open_log).pack(side="right")
-        logbar2 = ttk.Frame(logf)
-        logbar2.pack(fill="x", padx=6, pady=(2, 0))
-        self.cache_usage_lbl = ttk.Label(logbar2, textvariable=self.cache_usage_var, foreground="#1f6f3f")
-        self.cache_usage_lbl.pack(side="left")
-        ttk.Button(logbar2, text="打开缓存目录", command=self._on_open_cache_dir).pack(side="right", padx=(4, 0))
-        # 状态栏：POC 忙碌等待 / 当前进度 / 暂停摘要（始终可见，与日志口径一致）
-        pocbar = ttk.Frame(logf)
-        pocbar.pack(fill="x", padx=6, pady=(2, 0))
-        self.poc_health_lbl = ttk.Label(pocbar, textvariable=self.poc_health_var, foreground="#b35c00",
-                                        font=("Microsoft YaHei UI", 9, "bold"))
-        self.poc_health_lbl.pack(side="left")
-        logrow = ttk.Frame(logf)
-        logrow.pack(fill="both", expand=True, padx=6, pady=4)
-        self.log = tk.Text(logrow, height=6, wrap="word", state="disabled", font=("Consolas", 9))
-        log_ysb = ttk.Scrollbar(logrow, orient="vertical", command=self.log.yview)
-        self.log.configure(yscrollcommand=log_ysb.set)
-        self.log.pack(side="left", fill="both", expand=True)
-        log_ysb.pack(side="right", fill="y")
+        status = tk.Frame(self.root, bg=uik.CARD, height=30)
+        status.pack(side="bottom", fill="x")
+        status.pack_propagate(False)
+        tk.Frame(self.root, bg=uik.BORDER, height=1).pack(side="bottom", fill="x")
+        self._build_statusbar(status)
 
-        nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, **pad)
-        self.nb = nb
-        self.tab_list = ttk.Frame(nb)
-        self.tab_bal = ttk.Frame(nb)
-        self.tab_fix = ttk.Frame(nb)
-        self.tab_auto = ttk.Frame(nb)
-        self.tab_req = ttk.Frame(nb)
-        self.tab_set = ttk.Frame(nb)
-        nb.add(self.tab_list, text="出入库清单")
-        nb.add(self.tab_bal, text="结存对账")
-        nb.add(self.tab_fix, text="定重校验")
-        nb.add(self.tab_req, text="申请单核对")
-        nb.add(self.tab_auto, text="⚡ 一键自动化")
-        nb.add(self.tab_set, text="助手设置")
+        # 左侧导航
+        self.nav_items = {}
+        self.pages = {}
+        self.current_page = None
+        nav = tk.Frame(main, bg=uik.CARD, width=220)
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
+        tk.Frame(main, bg=uik.BORDER, width=1).pack(side="left", fill="y")
+        self._build_nav(nav)
+
+        # 右侧：数据源栏 + 滚动内容区 + 底部折叠日志条
+        right = tk.Frame(main, bg=uik.BG)
+        right.pack(side="left", fill="both", expand=True)
+        topbar = tk.Frame(right, bg=uik.CARD, height=64)
+        topbar.pack(fill="x")
+        topbar.pack_propagate(False)
+        self._build_topbar(topbar)
+        tk.Frame(right, bg=uik.BORDER, height=1).pack(fill="x")
+
+        logwrap = tk.Frame(right, bg=uik.BG)
+        logwrap.pack(side="bottom", fill="x", padx=18, pady=(0, 8))
+        self._build_logbar(logwrap)
+
+        self.scroll = uik.ScrollArea(right, bg=uik.BG)
+        self.scroll.pack(fill="both", expand=True, padx=18, pady=(12, 8))
+        self.content = self.scroll.inner
+
+        # 页面容器（不再用 ttk.Notebook；保留 tab_* 属性名兼容既有逻辑）
+        self.nb = None
+        for key in ("entry", "balance", "weight", "request", "auto", "settings"):
+            fr = tk.Frame(self.content, bg=uik.BG)
+            self.pages[key] = fr
+        self.tab_list = self.pages["entry"]
+        self.tab_bal = self.pages["balance"]
+        self.tab_fix = self.pages["weight"]
+        self.tab_req = self.pages["request"]
+        self.tab_auto = self.pages["auto"]
+        self.tab_set = self.pages["settings"]
 
         self._build_list_tab(self.tab_list)
         self._build_balance_tab(self.tab_bal)
@@ -383,106 +410,456 @@ class AssistantApp:
         self._build_req_tab(self.tab_req)
         self._build_auto_tab(self.tab_auto)
         self._build_settings_tab(self.tab_set)
+        self.show_page("entry")
+        self._update_cloud_badges()
+        self._update_status_bar()
 
+    # ---------------- 外壳：导航 / 顶栏 / 状态栏 / 日志条 ----------------
+    def _build_nav(self, nav):
+        brand = tk.Frame(nav, bg=uik.CARD, height=66)
+        brand.pack(fill="x")
+        brand.pack_propagate(False)
+        logo = tk.Canvas(brand, width=36, height=36, bg=uik.CARD, highlightthickness=0)
+        uik.round_rect(logo, 1, 1, 35, 35, 10, fill=uik.PRIMARY, outline=uik.PRIMARY)
+        logo.create_text(18, 18, text="P", fill="#FFFFFF", font=uik.F(15, "bold"))
+        logo.pack(side="left", padx=(16, 10), pady=15)
+        bt = tk.Frame(brand, bg=uik.CARD)
+        bt.pack(side="left")
+        tk.Label(bt, text="POC 出入库助手", bg=uik.CARD, fg=uik.TEXT,
+                 font=uik.F(11, "bold")).pack(anchor="w")
+        tk.Label(bt, text="本地版", bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8)).pack(
+            anchor="w", pady=(2, 0))
+        tk.Frame(nav, bg=uik.BORDER_SOFT, height=1).pack(fill="x", padx=14, pady=(0, 8))
+
+        items = [
+            ("entry", "⇄", "出入库录入"),
+            ("balance", "▤", "结存对账"),
+            ("weight", "⚖", "定重校验"),
+            ("request", "▥", "申请单核对"),
+            ("auto", "⚡", "一键自动化"),
+        ]
+        for key, icon, label in items:
+            self._nav_row(nav, key, icon, label)
+
+        bottom = tk.Frame(nav, bg=uik.CARD)
+        bottom.pack(side="bottom", fill="x", pady=(0, 10))
+        info = tk.Frame(bottom, bg="#F8FAFC", highlightthickness=1,
+                        highlightbackground=uik.BORDER_SOFT)
+        info.pack(fill="x", padx=12, pady=(0, 8))
+        tk.Label(info, text="云端同步", bg="#F8FAFC", fg=uik.MUTED, font=uik.F(8)).pack(
+            anchor="w", padx=10, pady=(8, 0))
+        row = tk.Frame(info, bg="#F8FAFC")
+        row.pack(fill="x", padx=10, pady=(3, 8))
+        self.nav_cloud_dot = tk.Canvas(row, width=8, height=8, bg="#F8FAFC",
+                                       highlightthickness=0)
+        self._nav_cloud_oval = self.nav_cloud_dot.create_oval(1, 1, 7, 7, fill=uik.SUBTLE,
+                                                              outline="")
+        self.nav_cloud_dot.pack(side="left", pady=4)
+        self.nav_cloud_lbl = tk.Label(row, textvariable=self.cloud_sync_info_var, bg="#F8FAFC",
+                                      fg=uik.MUTED, font=uik.F(8))
+        self.nav_cloud_lbl.pack(side="left", padx=(5, 0))
+        tk.Frame(bottom, bg=uik.BORDER_SOFT, height=1).pack(fill="x", padx=14, pady=(0, 6))
+        self._nav_row(bottom, "settings", "⚙", "设置")
+
+    def _nav_row(self, parent, key, icon, label):
+        row = tk.Frame(parent, bg=uik.CARD, height=44, cursor="hand2")
+        row.pack(fill="x", padx=12, pady=2)
+        row.pack_propagate(False)
+        bar = tk.Frame(row, bg=uik.CARD, width=3)
+        bar.pack(side="left", fill="y")
+        ic = tk.Label(row, text=icon, bg=uik.CARD, fg=uik.MUTED, font=uik.F(12), width=2)
+        ic.pack(side="left", padx=(8, 4))
+        lb = tk.Label(row, text=label, bg=uik.CARD, fg="#475569", font=uik.F(10))
+        lb.pack(side="left")
+        for w in (row, bar, ic, lb):
+            w.bind("<Button-1>", lambda e, k=key: self.show_page(k))
+        self.nav_items[key] = (row, bar, ic, lb)
+
+    def show_page(self, key):
+        if key not in self.pages:
+            return
+        for k, frame in self.pages.items():
+            try:
+                frame.pack_forget()
+            except Exception:
+                pass
+        self.pages[key].pack(fill="both", expand=True)
+        self.current_page = key
+        for k, (row, bar, ic, lb) in self.nav_items.items():
+            if k == key:
+                row.configure(bg=uik.PRIMARY_SOFT)
+                bar.configure(bg=uik.PRIMARY)
+                ic.configure(bg=uik.PRIMARY_SOFT, fg=uik.PRIMARY)
+                lb.configure(bg=uik.PRIMARY_SOFT, fg=uik.PRIMARY, font=uik.F(10, "bold"))
+            else:
+                row.configure(bg=uik.CARD)
+                bar.configure(bg=uik.CARD)
+                ic.configure(bg=uik.CARD, fg=uik.MUTED)
+                lb.configure(bg=uik.CARD, fg="#475569", font=uik.F(10))
+        try:
+            self.scroll._update()
+        except Exception:
+            pass
+
+    def _build_topbar(self, bar):
+        inner = tk.Frame(bar, bg=uik.CARD)
+        inner.pack(fill="both", expand=True, padx=18)
+        tk.Label(inner, text="数据源", bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(
+            side="left", padx=(0, 8))
+        path_box = tk.Frame(inner, bg=uik.INPUT_BG, highlightthickness=1,
+                            highlightbackground=uik.BORDER, highlightcolor=uik.PRIMARY)
+        path_box.pack(side="left", pady=14, fill="x", expand=True)
+        tk.Label(path_box, text="📁", bg=uik.INPUT_BG, fg=uik.MUTED, font=uik.F(10)).pack(
+            side="left", padx=(9, 5))
+        self.path_var = tk.StringVar()
+        path_e = tk.Entry(path_box, textvariable=self.path_var, font=uik.F(10),
+                          bg=uik.INPUT_BG, fg=uik.TEXT, relief="flat", bd=0,
+                          highlightthickness=0, width=30, insertbackground=uik.TEXT)
+        path_e.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=6)
+        for txt, cmd in (("选文件…", self._browse), ("选目录…", self._browse_dir),
+                         ("刷新最新表", self._pull_cloud)):
+            b = uik.make_button(inner, txt, "secondary.Outline", cmd)
+            b.pack(side="left", padx=(6, 0), pady=15)
+        tk.Frame(inner, bg=uik.BORDER, width=1, height=26).pack(side="left", padx=12, pady=19)
+        self.sheet_var = tk.StringVar()
+        self.sheet_combo = ttk.Combobox(inner, textvariable=self.sheet_var, width=14,
+                                        state="readonly", font=uik.F(10))
+        self.sheet_combo.pack(side="left", pady=16)
+        self.sheet_combo.bind("<<ComboboxSelected>>", self._on_sheet_manual)
+        sync = tk.Frame(inner, bg=uik.SUCCESS_SOFT)
+        sync.pack(side="right", pady=17)
+        self.top_sync_dot = tk.Canvas(sync, width=8, height=8, bg=uik.SUCCESS_SOFT,
+                                      highlightthickness=0)
+        self._top_sync_oval = self.top_sync_dot.create_oval(1, 1, 7, 7, fill=uik.SUBTLE,
+                                                            outline="")
+        self.top_sync_dot.pack(side="left", padx=(9, 4), pady=4)
+        self.top_sync_lbl = tk.Label(sync, textvariable=self.top_sync_var, bg=uik.SUCCESS_SOFT,
+                                     fg=uik.MUTED, font=uik.F(9, "bold"))
+        self.top_sync_lbl.pack(side="left", padx=(0, 9), pady=4)
+
+    def _build_statusbar(self, bar):
+        inner = tk.Frame(bar, bg=uik.CARD)
+        inner.pack(fill="both", expand=True, padx=16)
+        self.poc_status_dot = tk.Canvas(inner, width=9, height=9, bg=uik.CARD,
+                                        highlightthickness=0)
+        self._poc_dot_oval = self.poc_status_dot.create_oval(1, 1, 8, 8, fill=uik.SUBTLE,
+                                                             outline="")
+        self.poc_status_dot.pack(side="left", pady=9)
+        self.poc_status_lbl = tk.Label(inner, text="POC 未连接", bg=uik.CARD,
+                                       fg=uik.MUTED, font=uik.F(9, "bold"))
+        self.poc_status_lbl.pack(side="left", padx=(6, 0))
+        tk.Frame(inner, bg=uik.BORDER, width=1, height=13).pack(side="left", padx=12)
+        tk.Label(inner, textvariable=self.status_dir_var, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left")
+        tk.Frame(inner, bg=uik.BORDER, width=1, height=13).pack(side="left", padx=12)
+        tk.Label(inner, textvariable=self.status_date_var, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left")
+        tk.Frame(inner, bg=uik.BORDER, width=1, height=13).pack(side="left", padx=12)
+        self.status_cache_lbl = tk.Label(inner, textvariable=self.cache_status_var, bg=uik.CARD,
+                                         fg=uik.MUTED, font=uik.F(9))
+        self.status_cache_lbl.pack(side="left")
+        self.status_sync_lbl = tk.Label(inner, text="", bg=uik.CARD, fg=uik.SUBTLE,
+                                        font=uik.F(8))
+        self.status_sync_lbl.pack(side="right")
+
+    def _update_status_bar(self):
+        """状态栏统一刷新：POC 只有真正连接成功才点亮绿点；方向/日期/缓存均取真实状态。"""
+        try:
+            if threading.current_thread() is not threading.main_thread():
+                try:
+                    self.root.after(0, self._update_status_bar)
+                except Exception:
+                    pass
+                return
+            live = bool(getattr(self, "_poc_live_connected", False)) and \
+                getattr(self, "poc_state", "") == "ok"
+            try:
+                fill = uik.SUCCESS if live else uik.SUBTLE
+                self.poc_status_dot.itemconfigure(self._poc_dot_oval, fill=fill)
+                self.poc_status_lbl.configure(
+                    text="POC 已连接" if live else "POC 未连接",
+                    fg=(uik.SUCCESS if live else uik.MUTED))
+                self.poc_status_var.set("POC 已连接" if live else "POC 未连接")
+            except Exception:
+                pass
+            try:
+                d = self.direction.get()
+                self.status_dir_var.set("当前方向：" + core.DIRECTIONS.get(d, d))
+            except Exception:
+                pass
+            try:
+                self.status_date_var.set("业务日期：" + self._target_date())
+            except Exception:
+                self.status_date_var.set("业务日期：—")
+            try:
+                if hasattr(self, "status_sync_lbl"):
+                    ov = None
+                    if getattr(self, "_log_manager", None) is not None:
+                        ov = self._log_manager.cache_overview(run_id=self._run_id or None)
+                    self.status_sync_lbl.configure(
+                        text=(f"上次同步 {ov.get('newest', '')}" if ov and ov.get("newest") else ""))
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _update_cloud_badges(self):
+        """导航与顶栏的云端同步徽标：只显示真实云端缓存 meta，不写示例版本号。"""
+        try:
+            meta = None
+            if hasattr(core, "cloud_cache_meta"):
+                meta = core.cloud_cache_meta()
+        except Exception:
+            meta = None
+        if isinstance(meta, dict) and meta.get("fver"):
+            fver = meta.get("fver")
+            top = f"云端已缓存 · fver {fver}"
+            nav = f"fver {fver} · 已缓存"
+            color = uik.SUCCESS
+            bg = uik.SUCCESS_SOFT
+        else:
+            top = "云端未同步"
+            nav = "未同步"
+            color = uik.MUTED
+            bg = "#F8FAFC"
+        try:
+            self.top_sync_var.set(top)
+            self.cloud_sync_info_var.set(nav)
+            self.top_sync_lbl.configure(bg=bg, fg=color)
+            self.top_sync_dot.configure(bg=bg)
+            self.top_sync_dot.itemconfigure(self._top_sync_oval, fill=color)
+            self.nav_cloud_lbl.configure(fg=color)
+            self.nav_cloud_dot.itemconfigure(self._nav_cloud_oval, fill=color)
+        except Exception:
+            pass
+
+    def _log_tool(self, parent, icon, text, command):
+        """日志栏小图标按钮：图标 + 精确文字按钮（保持可点击与文案可访问）。"""
+        box = tk.Frame(parent, bg=uik.CARD, highlightthickness=1,
+                       highlightbackground=uik.BORDER)
+        box.pack(side="left", padx=3)
+        ic = tk.Label(box, text=icon, bg="#F8FAFC", fg="#475569", font=uik.F(9))
+        ic.pack(side="left", padx=(6, 0), ipady=2)
+        b = tk.Button(box, text=text, font=uik.F(9), bg="#F8FAFC", fg="#475569",
+                      relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                      activebackground="#EFF6FF", command=command)
+        b.pack(side="left", padx=(2, 6), ipady=2)
+        for w in (box, ic):
+            w.bind("<Button-1>", lambda e, c=command: c())
+        return b
+
+    def _build_logbar(self, wrap):
+        card = uik.Card(wrap, padx=14, pady=7, radius=10)
+        card.pack(fill="x")
+        self.log_card = card
+        top = tk.Frame(card.inner, bg=uik.CARD)
+        top.pack(fill="x")
+        tk.Label(top, text="日志", bg=uik.CARD, fg=uik.TEXT, font=uik.F(10, "bold")).pack(
+            side="left")
+        dot = tk.Canvas(top, width=7, height=7, bg=uik.CARD, highlightthickness=0)
+        dot.create_oval(1, 1, 6, 6, fill=uik.SUCCESS, outline="")
+        dot.pack(side="left", padx=(8, 5))
+        # 先固定右侧工具按钮，再让日志预览占满剩余宽度，避免按钮被挤出裁剪
+        btns = tk.Frame(top, bg=uik.CARD)
+        btns.pack(side="right")
+        self._log_tool(btns, "📄", "打开日志", self._on_open_log)
+        self._log_tool(btns, "🧹", "清理日志", self._on_clear_logs)
+        self._log_tool(btns, "🗑", "清理缓存", self._open_clean_cache_dialog)
+        self._log_tool(btns, "📦", "导出本次错误", self._on_export_errors)
+        self._log_tool(btns, "📁", "打开缓存目录", self._on_open_cache_dir)
+        self.log_toggle_btn = tk.Button(btns, text="▴", font=uik.F(9), bg=uik.CARD,
+                                        fg=uik.MUTED, relief="flat", bd=0, cursor="hand2",
+                                        width=2, activebackground="#F1F5F9",
+                                        command=self._toggle_log_panel)
+        self.log_toggle_btn.pack(side="left", padx=(4, 0))
+        tk.Label(top, textvariable=self.log_preview_var, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9), anchor="w").pack(side="left", fill="x", expand=True, padx=(6, 8))
+
+        self.log_body = tk.Frame(card.inner, bg="#F8FAFC", highlightthickness=1,
+                                 highlightbackground=uik.BORDER_SOFT)
+        logrow = tk.Frame(self.log_body, bg="#F8FAFC")
+        logrow.pack(fill="both", expand=True, padx=6, pady=6)
+        self.log = tk.Text(logrow, height=8, wrap="word", state="disabled",
+                           font=(uik.MONO, 9), bg="#F8FAFC", fg="#475569",
+                           relief="flat", bd=0)
+        log_ysb = ttk.Scrollbar(logrow, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=log_ysb.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        log_ysb.pack(side="right", fill="y")
+        # 旧代码引用：POC 忙碌等待进度 / 缓存明细 / 暂停摘要（放在日志条下方，始终可读）
+        self.poc_health_lbl = tk.Label(card.inner, textvariable=self.poc_health_var,
+                                       bg=uik.CARD, fg="#b35c00",
+                                       font=uik.F(9, "bold"), anchor="w")
+        self.poc_health_lbl.pack(fill="x", pady=(4, 0))
+
+    def _toggle_log_panel(self):
+        self.log_expanded = not self.log_expanded
+        if self.log_expanded:
+            self.log_body.pack(fill="x", pady=(7, 0))
+            self.log_toggle_btn.configure(text="▾")
+        else:
+            self.log_body.pack_forget()
+            self.log_toggle_btn.configure(text="▴")
+        try:
+            self.log_card._on_inner_cfg()
+            self.scroll._update()
+        except Exception:
+            pass
     # ===== 页签六：助手设置 =====
+# ===== 页签六：助手设置 =====
     def _build_settings_tab(self, parent):
-        pad = {"padx": 10, "pady": 6}
-        hdr = ttk.LabelFrame(parent, text="领用出库 / 其他出库(调减) 单 默认表头（开单时自动在 POC 下拉参照中选中）")
-        hdr.pack(fill="x", **pad)
-        ttk.Label(hdr, text="操作人:", width=10).grid(row=0, column=0, sticky="e", padx=(8, 4), pady=8)
-        self.out_operator_combo = ttk.Combobox(
-            hdr, textvariable=self.out_operator_var, width=34, state="normal",
-            values=["玻璃厂生产公用", "华恒生产部", "抱古生产部"])
-        self.out_operator_combo.grid(row=0, column=1, sticky="w", pady=8)
-        ttk.Label(hdr, text="领用人:", width=10).grid(row=1, column=0, sticky="e", padx=(8, 4), pady=8)
-        self.out_receiver_combo = ttk.Combobox(
-            hdr, textvariable=self.out_receiver_var, width=34, state="normal",
-            values=["华恒生产部", "抱古生产部", "华恒（玻璃厂）"])
-        self.out_receiver_combo.grid(row=1, column=1, sticky="w", pady=8)
-        ttk.Label(hdr, text="说明：填写的名称必须与 POC 参照弹窗里的『名称』一致（可下拉选，也可直接输入）；"
-                            "保存前会校验仓库/领用部门/操作人/领用人/出库类型/日期，任一为空禁止保存。",
-                  foreground="#666", wraplength=820, justify="left").grid(
-            row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 8))
+        _, right = uik.make_page_header(
+            parent, "设置", "参数仅保存在本机 · 保存后下次启动沿用")
+        uik.make_button(right, "保存设置", "primary",
+                        self._save_assistant_settings).pack(side="right", padx=(8, 0), pady=4)
+        uik.make_button(right, "打开缓存目录", "secondary.Outline",
+                        self._on_open_cache_dir).pack(side="right", padx=(8, 0), pady=4)
 
-        splitf = ttk.LabelFrame(parent, text="出库单拆单与安全")
-        splitf.pack(fill="x", **pad)
-        ttk.Label(splitf, text="单张出库单明细行数上限:").grid(row=0, column=0, sticky="e", padx=(8, 4), pady=8)
-        ttk.Entry(splitf, textvariable=self.max_rows_var, width=8).grid(row=0, column=1, sticky="w", pady=8)
-        ttk.Label(splitf, text="条（超出自动拆成多张单，每张单都自动带全操作人/领用人等表头；"
-                               "POC 单张行数上限变小时改这里）", foreground="#666").grid(
-            row=0, column=2, sticky="w", padx=6, pady=8)
+        grid = tk.Frame(parent, bg=uik.BG)
+        grid.pack(fill="both", expand=True)
+        grid.grid_columnconfigure(0, weight=1, uniform="set")
+        grid.grid_columnconfigure(1, weight=1, uniform="set")
 
-        # ---- 自适应调速（越用越熟练） ----
-        tunef = ttk.LabelFrame(parent, text="自适应调速（越用越熟练：连续成功按步长收窄，失败立即加大一档；校验/回读步骤永不压缩）")
-        tunef.pack(fill="x", **pad)
-        ttk.Label(tunef, text="最小间隔(秒):").grid(row=0, column=0, sticky="e", padx=(8, 4), pady=6)
-        ttk.Entry(tunef, textvariable=self.tune_floor_var, width=8).grid(row=0, column=1, sticky="w", pady=6)
-        ttk.Label(tunef, text="最大间隔(秒):").grid(row=0, column=2, sticky="e", padx=(12, 4), pady=6)
-        ttk.Entry(tunef, textvariable=self.tune_cap_var, width=8).grid(row=0, column=3, sticky="w", pady=6)
-        ttk.Label(tunef, text="提速步长(秒):").grid(row=1, column=0, sticky="e", padx=(8, 4), pady=6)
-        ttk.Entry(tunef, textvariable=self.tune_step_var, width=8).grid(row=1, column=1, sticky="w", pady=6)
-        ttk.Label(tunef, text="失败加大一档(秒):").grid(row=1, column=2, sticky="e", padx=(12, 4), pady=6)
-        ttk.Entry(tunef, textvariable=self.tune_upstep_var, width=8).grid(row=1, column=3, sticky="w", pady=6)
-        ttk.Label(tunef, text="默认 最小0.30 / 最大3.00 / 步长0.05 / 失败+0.20；冷启动用保守默认值，跑顺后自动收窄并记住每步成功率与稳定控件定位方式。",
-                  foreground="#666", wraplength=860, justify="left").grid(
-            row=2, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 6))
+        def card_at(r, c, title, desc, colspan=1, padx=(0, 0)):
+            card = uik.Card(grid, padx=16, pady=12)
+            card.grid(row=r, column=c, columnspan=colspan, sticky="nsew", padx=padx, pady=(0, 12))
+            uik.card_title(card, title, desc)
+            return card
 
-        # ---- POC 看门狗（分级探测 + 忙碌自动恢复） ----
-        wdf = ttk.LabelFrame(parent, text="POC 看门狗（消息超时先分级探测，不直接判死；忙碌/加载慢进入等待恢复，期间不点击）")
-        wdf.pack(fill="x", **pad)
-        ttk.Label(wdf, text="消息超时(毫秒):").grid(row=0, column=0, sticky="e", padx=(8, 4), pady=6)
-        ttk.Entry(wdf, textvariable=self.wd_msg_timeout_var, width=8).grid(row=0, column=1, sticky="w", pady=6)
-        ttk.Label(wdf, text="忙碌等待上限(秒):").grid(row=0, column=2, sticky="e", padx=(12, 4), pady=6)
-        ttk.Entry(wdf, textvariable=self.wd_busy_wait_var, width=8).grid(row=0, column=3, sticky="w", pady=6)
-        ttk.Label(wdf, text="探测间隔(秒):").grid(row=0, column=4, sticky="e", padx=(12, 4), pady=6)
-        ttk.Entry(wdf, textvariable=self.wd_probe_interval_var, width=6).grid(row=0, column=5, sticky="w", pady=6)
-        ttk.Label(wdf, text="连续探测次数:").grid(row=1, column=0, sticky="e", padx=(8, 4), pady=6)
-        ttk.Entry(wdf, textvariable=self.wd_confirm_count_var, width=8).grid(row=1, column=1, sticky="w", pady=6)
-        ttk.Label(wdf, text="恢复重试次数:").grid(row=1, column=2, sticky="e", padx=(12, 4), pady=6)
-        ttk.Entry(wdf, textvariable=self.wd_recover_retries_var, width=8).grid(row=1, column=3, sticky="w", pady=6)
-        ttk.Checkbutton(wdf, text="识别到模态弹窗(保存确认/错误提示/审核警告)时自动点『确定/是/关闭』",
-                        variable=self.wd_auto_dismiss_var).grid(row=1, column=4, columnspan=2, sticky="w", padx=(12, 8), pady=6)
-        ttk.Label(wdf, text="默认 消息超时5000ms / 忙碌上限45秒 / 每2秒探测一次 / 连续3次才进入忙碌等待 / 恢复重试2次；"
-                            "进程消失或窗口句柄失效才立即暂停，持续超上限仍无响应才判定真异常（暂停前先重新激活窗口并重连接口）。",
-                  foreground="#666", wraplength=880, justify="left").grid(
-            row=2, column=0, columnspan=6, sticky="w", padx=8, pady=(0, 6))
+        def combo_field(body, label, var, values, row, col, padx=(0, 12)):
+            wrap = tk.Frame(body, bg=uik.CARD)
+            wrap.grid(row=row, column=col, sticky="ew", padx=padx, pady=(0, 10))
+            top = tk.Frame(wrap, bg=uik.CARD)
+            top.pack(fill="x", pady=(0, 4))
+            tk.Label(top, text=label, bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(side="left")
+            tk.Label(top, text="须与 POC 下拉框名称完全一致", bg=uik.CARD, fg=uik.WARNING,
+                     font=uik.F(8)).pack(side="left", padx=(8, 0))
+            cb = ttk.Combobox(wrap, textvariable=var, values=values, width=30,
+                              state="normal", font=uik.F(10))
+            cb.pack(fill="x", ipady=3)
+            return wrap, cb
 
-        # ---- 日志 / 缓存自动清理 ----
-        logf2 = ttk.LabelFrame(parent, text="日志与截图缓存管理（按日期归档，只清截图/日志，不碰进度文件与 POC 配置）")
-        logf2.pack(fill="x", **pad)
-        ttk.Checkbutton(logf2, text="自动清理：日志保留", variable=self.log_auto_clean_var).grid(
-            row=0, column=0, sticky="w", padx=(8, 4), pady=5)
-        ttk.Entry(logf2, textvariable=self.log_retention_var, width=5).grid(row=0, column=1, sticky="w", pady=5)
-        ttk.Label(logf2, text="天；成功截图保留").grid(row=0, column=2, sticky="w", padx=(2, 2), pady=5)
-        ttk.Entry(logf2, textvariable=self.shot_retention_var, width=5).grid(row=0, column=3, sticky="w", pady=5)
-        ttk.Label(logf2, text="天（可设更短）；失败截图保留").grid(row=0, column=4, sticky="w", padx=(2, 2), pady=5)
-        ttk.Entry(logf2, textvariable=self.fail_shot_retention_var, width=5).grid(row=0, column=5, sticky="w", pady=5)
-        ttk.Label(logf2, text="天（留更久）").grid(row=0, column=6, sticky="w", padx=(2, 8), pady=5)
-        ttk.Label(logf2, text="只保留最近").grid(row=1, column=0, sticky="e", padx=(8, 2), pady=5)
-        ttk.Entry(logf2, textvariable=self.keep_recent_runs_var, width=5).grid(row=1, column=1, sticky="w", pady=5)
-        ttk.Label(logf2, text="次运行的记录（0=不限制）；清理前先打包 zip 到 archive，确认打包成功后才删原文件").grid(
-            row=1, column=2, columnspan=5, sticky="w", padx=2, pady=5)
-        ttk.Checkbutton(logf2, text="先归档再删", variable=self.auto_archive_var).grid(
-            row=1, column=7, sticky="w", padx=(4, 8), pady=5)
-        ttk.Label(logf2, text="磁盘占用上限:").grid(row=2, column=0, sticky="e", padx=(8, 4), pady=5)
-        ttk.Entry(logf2, textvariable=self.cache_limit_var, width=6).grid(row=2, column=1, sticky="w", pady=5)
-        ttk.Label(logf2, text="MB（截图+日志缓存超限自动清理最旧文件并提示；界面常驻占用接近 80% 变黄、超过变红）",
-                  foreground="#666").grid(row=2, column=2, columnspan=5, sticky="w", padx=2, pady=5)
-        ttk.Button(logf2, text="打开缓存目录", command=self._on_open_cache_dir).grid(
-            row=2, column=7, sticky="w", padx=(4, 8), pady=5)
-        ttk.Label(logf2, text="本次错误导出目录:").grid(row=3, column=0, sticky="e", padx=(8, 4), pady=5)
-        ttk.Entry(logf2, textvariable=self.error_export_dir_var, width=58).grid(
-            row=3, column=1, columnspan=5, sticky="w", pady=5)
-        ttk.Button(logf2, text="选目录…", command=self._browse_error_export_dir).grid(
-            row=3, column=6, sticky="w", padx=4, pady=5)
+        # ① 默认表头
+        c1 = card_at(0, 0, "默认表头", "新开单据自动带入的表头字段", padx=(0, 6))
+        body1 = tk.Frame(c1.inner, bg=uik.CARD)
+        body1.pack(fill="x")
+        body1.grid_columnconfigure(0, weight=1)
+        body1.grid_columnconfigure(1, weight=1)
+        _, self.out_operator_combo = combo_field(
+            body1, "操作人", self.out_operator_var,
+            ["玻璃厂生产公用", "华恒生产部", "抱古生产部"], row=0, col=0)
+        _, self.out_receiver_combo = combo_field(
+            body1, "领用人", self.out_receiver_var,
+            ["华恒生产部", "抱古生产部", "华恒（玻璃厂）"], row=0, col=1, padx=(0, 0))
+        tk.Label(c1.inner,
+                 text="可下拉选，也可直接输入；保存前会校验仓库/领用部门/操作人/领用人/出库类型/日期，任一为空禁止保存。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
+                 justify="left").pack(anchor="w", pady=(0, 2))
 
-        bf = ttk.Frame(parent)
-        bf.pack(fill="x", **pad)
-        ttk.Button(bf, text="保存助手设置", command=self._save_assistant_settings).pack(side="left", padx=4)
+        # ② 拆单安全
+        c2 = card_at(0, 1, "拆单安全", "控制单张单据行数与开单前查重", padx=(6, 0))
+        body2 = tk.Frame(c2.inner, bg=uik.CARD)
+        body2.pack(fill="x")
+        body2.grid_columnconfigure(0, weight=1)
+        uik.var_field_block(body2, "单张出库单明细行数上限", self.max_rows_var, unit="条",
+                            row=0, col=0, step=1, decimals=0, width=8, padx=(0, 0))
+        tk.Label(c2.inner,
+                 text="超出自动拆成多张单，每张单都自动带全操作人/领用人等表头；POC 单张行数上限变小时改这里。\n"
+                      "开单前仍按同批号同方向查重：已有单据直接跳过，不重复开单。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
+                 justify="left").pack(anchor="w")
+
+        # ③ 自适应调速
+        c3 = card_at(1, 0, "自适应调速", "连续成功按步长收窄，失败立即加大一档；校验/回读永不压缩",
+                     padx=(0, 6))
+        body3 = tk.Frame(c3.inner, bg=uik.CARD)
+        body3.pack(fill="x")
+        body3.grid_columnconfigure(0, weight=1)
+        body3.grid_columnconfigure(1, weight=1)
+        for lab, var, step, row, col, padx in [
+            ("最小间隔", self.tune_floor_var, 0.05, 0, 0, (0, 12)),
+            ("最大间隔", self.tune_cap_var, 0.1, 0, 1, (0, 0)),
+            ("提速步长", self.tune_step_var, 0.01, 1, 0, (0, 12)),
+            ("失败加大一档", self.tune_upstep_var, 0.05, 1, 1, (0, 0)),
+        ]:
+            uik.var_field_block(body3, lab, var, unit="s", row=row, col=col, step=step,
+                                decimals=2, width=8, padx=padx)
+        tk.Label(c3.inner,
+                 text="默认 最小0.30 / 最大3.00 / 步长0.05 / 失败+0.20；冷启动用保守默认值，跑顺后自动收窄并记住每步成功率与稳定控件定位方式。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
+                 justify="left").pack(anchor="w")
+
+        # ④ POC 看门狗
+        c4 = card_at(1, 1, "看门狗", "消息超时先分级探测，忙碌/加载慢进入等待恢复，不直接判死", padx=(6, 0))
+        body4 = tk.Frame(c4.inner, bg=uik.CARD)
+        body4.pack(fill="x")
+        body4.grid_columnconfigure(0, weight=1)
+        body4.grid_columnconfigure(1, weight=1)
+        for lab, var, unit, step, decimals, row, col, padx in [
+            ("消息超时", self.wd_msg_timeout_var, "ms", 500, 0, 0, 0, (0, 12)),
+            ("忙碌等待上限", self.wd_busy_wait_var, "s", 5, 1, 0, 1, (0, 0)),
+            ("探测间隔", self.wd_probe_interval_var, "s", 0.5, 1, 1, 0, (0, 12)),
+            ("连续探测次数", self.wd_confirm_count_var, "次", 1, 0, 1, 1, (0, 0)),
+            ("恢复重试次数", self.wd_recover_retries_var, "次", 1, 0, 2, 0, (0, 12)),
+        ]:
+            uik.var_field_block(body4, lab, var, unit=unit, row=row, col=col, step=step,
+                                decimals=decimals, width=8, padx=padx)
+        r_auto = tk.Frame(body4, bg=uik.CARD)
+        r_auto.grid(row=2, column=1, sticky="ew", pady=(0, 10))
+        tk.Label(r_auto, text="自动处理模态弹窗（保存确认/错误/审核警告）", bg=uik.CARD,
+                 fg=uik.MUTED, font=uik.F(9)).pack(side="left")
+        uik.Toggle(r_auto, self.wd_auto_dismiss_var).pack(side="right")
+        tk.Label(c4.inner,
+                 text="默认 消息超时5000ms / 忙碌上限45秒 / 每2秒探测一次 / 连续3次才进入忙碌等待 / 恢复重试2次；"
+                      "进程消失或窗口句柄失效才立即暂停，持续超上限仍无响应才判定真异常（暂停前先重新激活窗口并重连接口）。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
+                 justify="left").pack(anchor="w")
+
+        # ⑤ 日志缓存
+        c5 = card_at(2, 0, "日志缓存", "日志 / 截图保留周期与缓存容量上限（状态栏上限同步读取这里）",
+                     colspan=2)
+        body5 = tk.Frame(c5.inner, bg=uik.CARD)
+        body5.pack(fill="x")
+        for i in range(5):
+            body5.grid_columnconfigure(i, weight=1)
+        for i, (lab, var, unit, step) in enumerate([
+            ("日志保留", self.log_retention_var, "天", 1),
+            ("成功截图保留", self.shot_retention_var, "天", 1),
+            ("失败截图保留", self.fail_shot_retention_var, "天", 1),
+            ("保留最近执行", self.keep_recent_runs_var, "次", 1),
+            ("缓存上限", self.cache_limit_var, "MB", 50),
+        ]):
+            uik.var_field_block(body5, lab, var, unit=unit, row=0, col=i, step=step,
+                                decimals=0, width=7, padx=(0, 12) if i < 4 else (0, 0))
+        toggles5 = tk.Frame(c5.inner, bg=uik.CARD)
+        toggles5.pack(fill="x", pady=(0, 8))
+        for txt, var in [("自动清理过期文件", self.log_auto_clean_var),
+                         ("先归档再删", self.auto_archive_var)]:
+            r = tk.Frame(toggles5, bg=uik.CARD)
+            r.pack(side="left", padx=(0, 28))
+            tk.Label(r, text=txt, bg=uik.CARD, fg=uik.TEXT, font=uik.F(9)).pack(
+                side="left", padx=(0, 8))
+            uik.Toggle(r, var).pack(side="left")
+        tk.Label(c5.inner,
+                 text="只保留最近 N 次运行记录（0=不限制）；清理前先打包 zip 到 archive，确认打包成功后才删原文件。"
+                      "界面常驻占用接近 80% 变黄、超过变红。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8)).pack(anchor="w", pady=(0, 8))
+        dirrow = tk.Frame(c5.inner, bg=uik.CARD)
+        dirrow.pack(fill="x", pady=(0, 6))
+        tk.Label(dirrow, text="本次错误导出目录", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 10))
+        e = uik.make_entry(dirrow, textvariable=self.error_export_dir_var, width=58)
+        e.pack(side="left", fill="x", expand=True, ipady=4)
+        uik.make_button(dirrow, "选目录…", "secondary.Outline",
+                        self._browse_error_export_dir).pack(side="left", padx=(8, 0))
+        self.cache_usage_lbl = tk.Label(c5.inner, textvariable=self.cache_usage_var,
+                                        bg=uik.CARD, fg="#1f6f3f", font=uik.F(8),
+                                        anchor="w", justify="left")
+        self.cache_usage_lbl.pack(fill="x", pady=(4, 0))
 
         self.set_status_var = tk.StringVar(value="")
-        ttk.Label(parent, textvariable=self.set_status_var, foreground="#1f6f3f").pack(anchor="w", padx=14, pady=6)
-
+        tk.Label(parent, textvariable=self.set_status_var, bg=uik.BG, fg=uik.SUCCESS,
+                 font=uik.F(9)).pack(anchor="w", padx=4, pady=(0, 12))
     def _browse_error_export_dir(self):
         d = filedialog.askdirectory(initialdir=self.error_export_dir_var.get() or HERE,
                                     title="选择『导出本次错误 zip』的输出目录")
@@ -583,119 +960,174 @@ class AssistantApp:
         except Exception as e:
             messagebox.showerror("保存失败", f"配置写入失败：{e}")
 
-    # ===== 页签一：出入库清单 =====
+# ===== 页签一：出入库清单 =====
+    def _toggle_more_panel(self):
+        self.more_open = not getattr(self, "more_open", False)
+        if self.more_open:
+            self.more_panel.pack(fill="x", padx=12, pady=10)
+            self.more_btn.configure(text="更多操作 ▴")
+        else:
+            self.more_panel.pack_forget()
+            self.more_btn.configure(text="更多操作 ▾")
+        try:
+            self.scroll._update()
+        except Exception:
+            pass
+
+    def _confirm_entry_approve(self):
+        """『审核（高风险）』勾选二次确认（只影响界面开关确认，不改录入逻辑）。"""
+        if not self.approve_var.get():
+            return
+        ok = messagebox.askyesno(
+            "高风险操作确认",
+            "开启『审核（高风险）』后，录入成功会自动尝试审核单据，界面无法撤回。\n"
+            "建议默认只保存草稿，人工复核无误后再到 POC 审核。\n\n确定要开启自动审核吗？",
+            parent=self.root)
+        if not ok:
+            self.approve_var.set(False)
+        else:
+            self._toast("已开启审核（高风险），请谨慎使用", "warn")
+
+    def _toast(self, msg, kind="info"):
+        try:
+            uik.show_toast(self.root, msg, kind)
+        except Exception:
+            pass
+
     def _build_list_tab(self, parent):
-        pad = {"padx": 6, "pady": 4}
-        top = ttk.LabelFrame(parent, text="单据方向")
-        top.pack(fill="x", **pad)
-        for key, title in core.DIRECTIONS.items():
-            rb = ttk.Radiobutton(top, text=title, value=key, variable=self.direction,
-                                 command=self._on_dir_change)
-            rb.pack(side="left", padx=10, pady=6)
-            self._dir_radios[key] = rb
-        self.dir_loading_lbl = ttk.Label(top, textvariable=self._dir_switch_loading_var,
-                                         foreground="#0a58ca", font=("Microsoft YaHei", 9, "bold"))
+        _, right = uik.make_page_header(
+            parent, "出入库录入",
+            "切换方向仅本地读表；比对 / 录入时才连接 POC")
+        self.run_btn = uik.make_button(right, "开始录入", "primary", self.start_run)
+        self.run_btn.pack(side="right", padx=(8, 0), pady=4)
+        self.mark_btn = uik.make_button(right, "比对 POC 已录", "secondary.Outline",
+                                        self.annotate_poc_records)
+        self.mark_btn.pack(side="right", padx=(8, 0), pady=4)
+        self.more_btn = uik.make_button(right, "更多操作 ▾", "secondary.Outline",
+                                        self._toggle_more_panel)
+        self.more_btn.pack(side="right", padx=(8, 0), pady=4)
+
+        # 更多操作面板（默认收起）：重连 POC / 清理多余明细 / 导出 CSV / 读取本地清单 等
+        self.more_open = False
+        self.more_holder = tk.Frame(parent, bg=uik.BG)
+        self.more_holder.pack(fill="x")
+        self.more_panel = tk.Frame(self.more_holder, bg=uik.CARD, highlightthickness=1,
+                                   highlightbackground=uik.BORDER)
+        r1 = tk.Frame(self.more_panel, bg=uik.CARD)
+        r1.pack(fill="x", padx=10, pady=(8, 2))
+        r2 = tk.Frame(self.more_panel, bg=uik.CARD)
+        r2.pack(fill="x", padx=10, pady=(0, 8))
+        uik.make_button(r1, "读取清单", "secondary.Outline", self.read_list).pack(
+            side="left", padx=(0, 6))
+        uik.make_button(r1, "刷新（重读表）", "secondary.Outline", self.read_list).pack(
+            side="left", padx=(0, 6))
+        self.recon_btn = uik.make_button(r1, "重连 POC", "secondary.Outline",
+                                         self.reconnect_poc)
+        self.recon_btn.pack(side="left", padx=(0, 6))
+        self.clean_btn = uik.make_button(r1, "清理 POC 多余明细", "secondary.Outline",
+                                         self.start_clean)
+        self.clean_btn.pack(side="left", padx=(0, 6))
+        uik.make_button(r2, "导出核对 CSV", "secondary.Outline", self.export_csv).pack(
+            side="left", padx=(0, 6))
+        uik.make_button(r2, "导出本次错误", "secondary.Outline", self._on_export_errors).pack(
+            side="left", padx=(0, 6))
+        uik.make_button(r2, "清理缓存", "secondary.Outline",
+                        self._open_clean_cache_dialog).pack(side="left", padx=(0, 6))
+
+        # ① 单据方向（分段按钮组，不是一排圆形单选框）
+        c1 = uik.Card(parent, padx=16, pady=12)
+        c1.pack(fill="x", pady=(0, 12))
+        h1 = tk.Frame(c1.inner, bg=uik.CARD)
+        h1.pack(fill="x")
+        tk.Label(h1, text="单据方向", bg=uik.CARD, fg=uik.TEXT,
+                 font=uik.F(11, "bold")).pack(side="left")
+        tk.Label(h1, text="切换方向只重新读取本地 Excel 清单，不连接 / 不导航 / 不查询 POC",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8)).pack(side="left", padx=(10, 0), pady=3)
+        dirrow = tk.Frame(c1.inner, bg=uik.CARD)
+        dirrow.pack(fill="x", pady=(9, 0))
+        self.dir_seg = uik.SegmentGroup(dirrow, list(core.DIRECTIONS.items()),
+                                        self.direction, self._on_dir_change,
+                                        radios=self._dir_radios)
+        self.dir_seg.pack(side="left")
+        self.dir_loading_lbl = tk.Label(dirrow, textvariable=self._dir_switch_loading_var,
+                                        bg=uik.CARD, fg=uik.PRIMARY, font=uik.F(9, "bold"))
         self.dir_loading_lbl.pack(side="left", padx=12)
-
-        readf = ttk.Frame(parent)
-        readf.pack(anchor="w", padx=6, pady=2)
-        ttk.Button(readf, text="读取清单", command=self.read_list).pack(side="left", padx=(0, 6))
-        ttk.Button(readf, text="刷新（重读表）", command=self.read_list).pack(side="left")
-        self.order_btn = ttk.Button(readf, text="⇅ 出库在上", command=self._toggle_order)
-        self.order_btn.pack(side="left", padx=(10, 0))
-        ttk.Checkbutton(readf, text="自动刷新", variable=self.auto_var).pack(side="left", padx=(10, 0))
-        ttk.Label(readf, text="间隔(秒):").pack(side="left", padx=(10, 2))
-        self.interval_combo = ttk.Combobox(readf, values=["10", "15", "30"], width=4, state="readonly")
-        self.interval_combo.set(str(self.auto_interval))
-        self.interval_combo.pack(side="left")
-        self.interval_combo.bind("<<ComboboxSelected>>", self._on_interval_change)
-        ttk.Label(readf, text="筛选:").pack(side="left", padx=(16, 2))
-        self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *a: self._render())
-        ttk.Entry(readf, textvariable=self.search_var, width=18).pack(side="left")
-
-        statf = ttk.Frame(parent)
-        statf.pack(fill="x", **pad)
-        self.stat_var = tk.StringVar(value="尚未读取")
-        ttk.Label(statf, textvariable=self.stat_var, font=("Microsoft YaHei", 10, "bold")).pack(side="left")
-        self.group_var = tk.StringVar()
-        ttk.Label(statf, textvariable=self.group_var, foreground="#555").pack(side="left", padx=20)
-        self.stale_var = tk.StringVar(value="")
-        self.stale_lbl = ttk.Label(statf, textvariable=self.stale_var, foreground="#b00000")
-        self.stale_lbl.pack(side="left", padx=12)
-
-        # 录入选项与按钮先在底部固定打包，避免清单树把它们挤出可视区
-        optf = ttk.LabelFrame(parent, text="录入选项（默认勾选：连接 POC · 保存 · 审核 · 比对已有单）")
-        optf.pack(side="bottom", fill="x", **pad)
-        self.apply_var = tk.BooleanVar(value=True)
-        self.save_var = tk.BooleanVar(value=True)
-        self.approve_var = tk.BooleanVar(value=True)
-        self.match_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(optf, text="连接 POC 录入", variable=self.apply_var).pack(side="left", padx=8)
-        ttk.Checkbutton(optf, text="保存草稿（待审核）", variable=self.save_var).pack(side="left", padx=8)
-        ttk.Checkbutton(optf, text="审核（高风险）", variable=self.approve_var).pack(side="left", padx=8)
-        ttk.Checkbutton(optf, text="比对已有单(不新建)", variable=self.match_var).pack(side="left", padx=8)
-        ttk.Label(optf, text="只录前 N 条(0=全部):").pack(side="left", padx=(16, 2))
-        self.limit_var = tk.StringVar(value="0")
-        ttk.Entry(optf, textvariable=self.limit_var, width=6).pack(side="left")
-
-        # POC 行为开关：默认「启动后自动连接 POC」关、「切换方向自动打开 POC 列表」关、
-        # 「自动比对 POC」不勾、「读取前自动同步 POC 日期」勾
-        pocf = ttk.LabelFrame(parent, text="POC 选项（默认：启动不连 POC · 切换方向不碰 POC · 读取前自动同步日期）")
-        pocf.pack(side="bottom", fill="x", **pad)
-        pocrow = ttk.Frame(pocf)
-        pocrow.pack(fill="x")
-        ttk.Checkbutton(pocrow, text="启动后自动连接 POC", variable=self.auto_connect_var,
-                        command=self._on_poc_opt_change).pack(side="left", padx=6)
-        ttk.Checkbutton(pocrow, text="切换方向时自动打开 POC 列表", variable=self.auto_open_list_on_dir_var,
-                        command=self._on_poc_opt_change).pack(side="left", padx=6)
-        ttk.Checkbutton(pocrow, text="读取前自动同步 POC 日期", variable=self.auto_sync_date_var,
-                        command=self._on_poc_opt_change).pack(side="left", padx=6)
-        ttk.Checkbutton(pocrow, text="自动比对 POC", variable=self.auto_mark_var,
-                        command=self._on_poc_opt_change).pack(side="left", padx=6)
-        ttk.Label(pocf, text="说明：方向切换/自动刷新只读本地 Excel，不连接、不导航、不查询 POC（不改日期/仓库）；只有手动点『比对 POC 已录』或『开始录入』才连接 POC 并按助手业务日期同步查询（绝不用系统当天日期覆盖）",
-                  foreground="#666").pack(anchor="w", padx=6, pady=(0, 3))
-
-        btns = ttk.Frame(parent)
-        btns.pack(side="bottom", fill="x", **pad)
-        ttk.Button(btns, text="导出核对 CSV", command=self.export_csv).pack(side="left", padx=6)
-        ttk.Label(btns, text="录入类型:").pack(side="left", padx=(10, 2))
-        self.record_combo = ttk.Combobox(btns, textvariable=self.record_dir, width=17,
-                                         state="readonly", values=list(RECORD_TYPES.keys()))
+        recwrap = tk.Frame(dirrow, bg=uik.CARD)
+        recwrap.pack(side="right")
+        tk.Label(recwrap, text="录入类型:", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 6))
+        self.record_combo = ttk.Combobox(recwrap, textvariable=self.record_dir, width=17,
+                                         state="readonly", values=list(RECORD_TYPES.keys()),
+                                         font=uik.F(10))
         self.record_combo.pack(side="left")
         self.record_combo.bind("<<ComboboxSelected>>", self._on_record_dir_change)
-        self.mark_btn = ttk.Button(btns, text="比对 POC 已录", command=self.annotate_poc_records)
-        self.mark_btn.pack(side="left", padx=6)
-        self.recon_btn = ttk.Button(btns, text="重连 POC", command=self.reconnect_poc)
-        self.recon_btn.pack(side="left", padx=6)
-        self.clean_btn = ttk.Button(btns, text="清理 POC 多余明细", command=self.start_clean)
-        self.clean_btn.pack(side="left", padx=6)
-        self.auto_clean_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(btns, text="比对后自动清理", variable=self.auto_clean_var).pack(side="left", padx=6)
-        self.run_btn = ttk.Button(btns, text="开始录入", command=self.start_run)
-        self.run_btn.pack(side="left", padx=6)
 
-        # 报表 vs POC 合计核对表（清单树下方通栏，不挤压清单列宽）
-        totf = ttk.LabelFrame(parent, text="报表 vs POC 合计核对（件数 / 重量）")
-        totf.pack(side="bottom", fill="x", **pad)
-        tcols = ("cat", "r_pcs", "p_pcs", "d_pcs", "r_wt", "p_wt", "d_wt", "status")
-        self.tot_tree = ttk.Treeview(totf, columns=tcols, show="headings", height=4)
-        theads = {"cat": "类别", "r_pcs": "报表件数", "p_pcs": "POC件数", "d_pcs": "件差",
-                  "r_wt": "报表重量", "p_wt": "POC重量", "d_wt": "重差", "status": "核对"}
-        twidths = {"cat": 110, "r_pcs": 90, "p_pcs": 90, "d_pcs": 80,
-                   "r_wt": 100, "p_wt": 100, "d_wt": 90, "status": 80}
-        for c in tcols:
-            self.tot_tree.heading(c, text=theads[c])
-            self.tot_tree.column(c, width=twidths[c], anchor="center")
-        self.tot_tree.tag_configure("ok", foreground="#1f6f3f")
-        self.tot_tree.tag_configure("bad", foreground="#b00000")
-        self.tot_tree.pack(side="left", fill="x", expand=True)
+        # ② 汇总指标（数字卡片；差异数与下方 POC 合计核对共用同一口径）
+        _, self._metric_widgets = uik.metric_row(parent, [
+            {"title": "条数", "var": self.metric_count_var, "unit": "条",
+             "sub_var": self.metric_count_sub_var, "accent": uik.PRIMARY},
+            {"title": "总件数", "var": self.metric_pieces_var, "unit": "件",
+             "sub_var": self.metric_pieces_sub_var, "accent": uik.PRIMARY},
+            {"title": "总重量", "var": self.metric_weight_var, "unit": "kg",
+             "sub_var": self.metric_weight_sub_var, "accent": uik.SUCCESS},
+            {"title": "差异数", "var": self.metric_diff_var, "unit": "项",
+             "sub_var": self.metric_diff_sub_var, "accent": uik.SUCCESS},
+        ])
 
-        listf = ttk.Frame(parent)
-        cols = ("row", "brand", "spec", "grade", "batch", "pieces", "weight", "status", "remark", "owner")
-        self.tree = ttk.Treeview(listf, columns=cols, show="tree headings", height=12)
+        # ③ 明细表格
+        c3 = uik.Card(parent, padx=16, pady=12)
+        c3.pack(fill="x", pady=(0, 12))
+        h3 = tk.Frame(c3.inner, bg=uik.CARD)
+        h3.pack(fill="x", pady=(0, 6))
+        tk.Label(h3, text="出入库明细", bg=uik.CARD, fg=uik.TEXT,
+                 font=uik.F(11, "bold")).pack(side="left")
+        self.stat_var = tk.StringVar(value="尚未读取")
+        tk.Label(h3, textvariable=self.stat_var, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(10, 0), pady=3)
+        self.detail_count_lbl = uik.Pill(h3, "0 条记录", fg="#475569", bg="#F1F5F9",
+                                         parent_bg=uik.CARD)
+        self.detail_count_lbl.pack(side="right")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *a: self._render())
+        search_box = tk.Frame(h3, bg=uik.INPUT_BG, highlightthickness=1,
+                              highlightbackground=uik.BORDER, highlightcolor=uik.PRIMARY)
+        search_box.pack(side="right", padx=(0, 8))
+        tk.Label(search_box, text="🔍", bg=uik.INPUT_BG, fg=uik.MUTED,
+                 font=uik.F(8)).pack(side="left", padx=(7, 3))
+        tk.Entry(search_box, textvariable=self.search_var, font=uik.F(9), bg=uik.INPUT_BG,
+                 fg=uik.TEXT, relief="flat", bd=0, highlightthickness=0, width=20,
+                 insertbackground=uik.TEXT).pack(side="left", padx=(0, 6), ipady=4)
+
+        h3b = tk.Frame(c3.inner, bg=uik.CARD)
+        h3b.pack(fill="x", pady=(0, 8))
+        self.group_var = tk.StringVar()
+        tk.Label(h3b, textvariable=self.group_var, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left")
+        self.stale_var = tk.StringVar(value="")
+        self.stale_lbl = tk.Label(h3b, textvariable=self.stale_var, bg=uik.CARD,
+                                  fg="#b00000", font=uik.F(9))
+        self.stale_lbl.pack(side="left", padx=10)
+        ttk.Checkbutton(h3b, text="自动刷新（仅本地）", variable=self.auto_var).pack(
+            side="right", padx=(8, 0))
+        tk.Label(h3b, text="间隔(秒):", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="right", padx=(6, 2))
+        self.interval_combo = ttk.Combobox(h3b, values=["10", "15", "30"], width=4,
+                                           state="readonly", font=uik.F(9))
+        self.interval_combo.set(str(self.auto_interval))
+        self.interval_combo.pack(side="right")
+        self.interval_combo.bind("<<ComboboxSelected>>", self._on_interval_change)
+        self.order_btn = uik.make_button(h3b, "⇅ 出库在上", "secondary.Outline",
+                                         self._toggle_order)
+        self.order_btn.pack(side="right", padx=(0, 12))
+
+        listf = tk.Frame(c3.inner, bg=uik.CARD)
+        listf.pack(fill="both", expand=True)
+        cols = ("row", "brand", "spec", "grade", "batch", "pieces", "weight",
+                "status", "remark", "owner")
+        self.tree = ttk.Treeview(listf, columns=cols, show="tree headings", height=7)
         heads = {"row": "行", "brand": "品牌", "spec": "规格", "grade": "等级", "batch": "批号",
-                 "pieces": "件数", "weight": "重量", "status": "状态", "remark": "备注", "owner": "归属"}
+                 "pieces": "件数", "weight": "重量", "status": "状态", "remark": "备注",
+                 "owner": "归属"}
         defaults = {"row": 50, "brand": 85, "spec": 90, "grade": 50, "batch": 150,
                     "pieces": 65, "weight": 90, "status": 75, "remark": 150, "owner": 130}
         saved_w = self.cfg.get("col_widths", {}) or {}
@@ -707,15 +1139,23 @@ class AssistantApp:
                 pass
         for c in cols:
             self.tree.heading(c, text=heads[c])
-            self.tree.column(c, width=widths[c], anchor="center" if c in ("row", "pieces", "weight") else "w")
+            if c in ("pieces", "weight"):
+                anchor = "e"
+            elif c in ("row", "grade"):
+                anchor = "center"
+            else:
+                anchor = "w"
+            self.tree.column(c, width=widths[c], anchor=anchor)
         self.tree.column("#0", width=220, minwidth=120, anchor="w")
-        self.tree.tag_configure("block", background="#eef2f7", foreground="#1f3a5f")
-        self.tree.tag_configure("rec_new", foreground="#1f6f3f")
-        self.tree.tag_configure("rec_ok", foreground="#777777")
-        self.tree.tag_configure("rec_warn", foreground="#b00000")
-        self.tree.tag_configure("rec_fail", foreground="#8b0000", background="#ffe0e0")
-        self.tree.tag_configure("rec_pend", foreground="#8a5a00", background="#fff4d6")
-        ttk.Style(self.root).configure("Treeview", rowheight=28)
+        self.tree.tag_configure("block", background="#EEF2F7", foreground="#1E3A5F",
+                                font=uik.F(10, "bold"))
+        self.tree.tag_configure("zebra_even", background=uik.CARD)
+        self.tree.tag_configure("zebra_odd", background=uik.ROW_ALT)
+        self.tree.tag_configure("rec_new", foreground=uik.SUCCESS)
+        self.tree.tag_configure("rec_ok", foreground=uik.MUTED)
+        self.tree.tag_configure("rec_warn", foreground=uik.WARNING)
+        self.tree.tag_configure("rec_fail", foreground=uik.DANGER)
+        self.tree.tag_configure("rec_pend", foreground=uik.WARNING)
         ysb = ttk.Scrollbar(listf, orient="vertical", command=self.tree.yview)
         xsb = ttk.Scrollbar(listf, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscroll=ysb.set, xscroll=xsb.set)
@@ -725,68 +1165,223 @@ class AssistantApp:
         self.tree.bind("<ButtonRelease-1>", lambda e: self._save_col_widths())
         self._enable_copy(self.tree)
 
-        listf.pack(fill="both", expand=True, **pad)
+        # ④ POC 合计核对（差异红色、一致绿色；指标卡差异数取同一结果）
+        c4 = uik.Card(parent, padx=16, pady=12)
+        c4.pack(fill="x", pady=(0, 12))
+        h4 = tk.Frame(c4.inner, bg=uik.CARD)
+        h4.pack(fill="x", pady=(0, 8))
+        tk.Label(h4, text="POC 合计核对", bg=uik.CARD, fg=uik.TEXT,
+                 font=uik.F(11, "bold")).pack(side="left")
+        tk.Label(h4, text="件数 / 重量 · 按单据类别核对", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(10, 0), pady=3)
+        self.tot_ok_pill = uik.Pill(h4, "一致 0 项", fg=uik.SUCCESS, bg=uik.SUCCESS_SOFT,
+                                    parent_bg=uik.CARD)
+        self.tot_ok_pill.pack(side="right")
+        self.tot_bad_pill = uik.Pill(h4, "差异 0 项", fg=uik.DANGER, bg=uik.DANGER_SOFT,
+                                     parent_bg=uik.CARD)
+        self.tot_bad_pill.pack(side="right", padx=(0, 6))
+        totf = tk.Frame(c4.inner, bg=uik.CARD)
+        totf.pack(fill="x")
+        tcols = ("cat", "r_pcs", "p_pcs", "d_pcs", "r_wt", "p_wt", "d_wt", "status")
+        self.tot_tree = ttk.Treeview(totf, columns=tcols, show="headings", height=6)
+        theads = {"cat": "类别", "r_pcs": "报表件数", "p_pcs": "POC件数", "d_pcs": "件差",
+                  "r_wt": "报表重量", "p_wt": "POC重量", "d_wt": "重差", "status": "核对"}
+        twidths = {"cat": 130, "r_pcs": 90, "p_pcs": 90, "d_pcs": 80,
+                   "r_wt": 100, "p_wt": 100, "d_wt": 90, "status": 80}
+        for c in tcols:
+            self.tot_tree.heading(c, text=theads[c])
+            self.tot_tree.column(c, width=twidths[c],
+                                 anchor="w" if c == "cat" else ("center" if c == "status" else "e"))
+        self.tot_tree.tag_configure("ok", foreground=uik.SUCCESS)
+        self.tot_tree.tag_configure("bad", foreground=uik.DANGER)
+        self.tot_tree.tag_configure("zebra_even", background=uik.CARD)
+        self.tot_tree.tag_configure("zebra_odd", background=uik.ROW_ALT)
+        self.tot_tree.pack(side="left", fill="x", expand=True)
 
-    # ===== 页签四：一键自动化 =====
+        # ⑤ 录入选项（默认折叠；点开才展开 POC 选项 + 录入选项）
+        c5 = uik.Card(parent, padx=14, pady=8)
+        c5.pack(fill="x")
+        self.opt_card = c5
+        strip = tk.Frame(c5.inner, bg=uik.CARD, cursor="hand2")
+        strip.pack(fill="x")
+        self.opt_chev = tk.Label(strip, text="▸", bg=uik.CARD, fg=uik.PRIMARY,
+                                 font=uik.F(11, "bold"))
+        self.opt_chev.pack(side="left", padx=(0, 6))
+        tk.Label(strip, text="录入选项", bg=uik.CARD, fg=uik.TEXT,
+                 font=uik.F(10, "bold")).pack(side="left")
+        tk.Label(strip, text="  POC 选项 · 录入选项（默认折叠，点击展开）", bg=uik.CARD,
+                 fg=uik.SUBTLE, font=uik.F(8)).pack(side="left", pady=3)
+        tk.Label(strip, text="方向切换默认不碰 POC · 审核为高风险项", bg=uik.CARD,
+                 fg=uik.MUTED, font=uik.F(8)).pack(side="right")
+        for w in (strip, self.opt_chev) + tuple(strip.winfo_children()):
+            w.bind("<Button-1>", lambda e: self._toggle_options())
+
+        self.opt_body = tk.Frame(c5.inner, bg=uik.CARD)
+        tk.Frame(self.opt_body, bg=uik.BORDER_SOFT, height=1).pack(fill="x", pady=(0, 8))
+
+        def ck(parent_, text, var, command=None, fg=uik.TEXT):
+            return tk.Checkbutton(parent_, text=text, variable=var, command=command,
+                                  bg=uik.CARD, fg=fg, activebackground=uik.CARD,
+                                  activeforeground=fg, selectcolor="#FFFFFF",
+                                  font=uik.F(10), bd=0, highlightthickness=0, cursor="hand2")
+
+        def opt_row(title, items):
+            r = tk.Frame(self.opt_body, bg=uik.CARD)
+            r.pack(fill="x", pady=(0, 6))
+            tk.Label(r, text=title, bg=uik.CARD, fg=uik.MUTED, font=uik.F(9, "bold"),
+                     width=10, anchor="w").pack(side="left")
+            for item in items:
+                cb = ck(r, item[0], item[1], item[2] if len(item) > 2 else None,
+                        item[3] if len(item) > 3 else uik.TEXT)
+                cb.pack(side="left", padx=(0, 16))
+            return r
+
+        # POC 选项（默认：启动不连 POC · 切换方向不碰 POC · 读取前自动同步日期）
+        self.apply_var = tk.BooleanVar(value=True)
+        self.save_var = tk.BooleanVar(value=True)
+        self.approve_var = tk.BooleanVar(value=True)
+        self.match_var = tk.BooleanVar(value=True)
+        opt_row("POC 选项", [
+            ("启动后自动连接 POC", self.auto_connect_var, self._on_poc_opt_change),
+            ("切换方向时自动打开 POC 列表", self.auto_open_list_on_dir_var,
+             self._on_poc_opt_change),
+            ("读取前自动同步 POC 日期", self.auto_sync_date_var, self._on_poc_opt_change),
+            ("自动比对 POC", self.auto_mark_var, self._on_poc_opt_change),
+        ])
+        r_opt = opt_row("录入选项", [
+            ("连接 POC 录入", self.apply_var),
+            ("保存草稿（待审核）", self.save_var),
+            ("审核（高风险）", self.approve_var, self._confirm_entry_approve, uik.WARNING),
+            ("比对已有单(不新建)", self.match_var),
+        ])
+        tk.Label(r_opt, text="只录前 N 条(0=全部):", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(8, 4))
+        self.limit_var = tk.StringVar(value="0")
+        lim = tk.Entry(r_opt, textvariable=self.limit_var, width=5, font=uik.F(9),
+                       bg=uik.INPUT_BG, fg=uik.TEXT, relief="flat", highlightthickness=1,
+                       highlightbackground=uik.BORDER)
+        lim.pack(side="left", ipady=2)
+        self.auto_clean_var = tk.BooleanVar(value=False)
+        ck(r_opt, "比对后自动清理", self.auto_clean_var).pack(side="left", padx=(14, 0))
+        tk.Label(self.opt_body,
+                 text="说明：方向切换/自动刷新只读本地 Excel，不连接、不导航、不查询 POC（不改日期/仓库）；"
+                      "只有手动点『比对 POC 已录』或『开始录入』才连接 POC 并按助手业务日期同步查询（绝不用系统当天日期覆盖）。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=1100,
+                 justify="left").pack(anchor="w", pady=(0, 2))
+
+    def _toggle_options(self, _e=None):
+        if not self.opt_open:
+            self.opt_body.pack(fill="x", pady=(9, 2))
+            self.opt_chev.configure(text="▾")
+            self.opt_open = True
+        else:
+            self.opt_body.pack_forget()
+            self.opt_chev.configure(text="▸")
+            self.opt_open = False
+        try:
+            self.opt_card._on_inner_cfg()
+            self.scroll._update()
+        except Exception:
+            pass
+# ===== 页签四：一键自动化 =====
     def _build_auto_tab(self, parent):
-        pad = {"padx": 8, "pady": 6}
+        uik.make_page_header(
+            parent, "一键自动化",
+            "全流程一键闭环：读表 → 映射校验 → 清洗 → 录入 → 回读核对 → 报告")
+        body = tk.Frame(parent, bg=uik.BG)
+        body.pack(fill="both", expand=True)
+        body.grid_columnconfigure(0, weight=3, uniform="auto")
+        body.grid_columnconfigure(1, weight=2, uniform="auto")
 
-        intro = ttk.LabelFrame(parent, text="全流程一键闭环（读表 → 映射校验 → 清洗 → 录入 → 回读核对 → 报告）")
-        intro.pack(fill="x", **pad)
-        ttk.Label(intro, text="选择录入类型与速度后点「一键执行」，全程无需中途点击确认；"
-                              "随时可点「紧急停止」，已录入进度会保存为断点。",
-                  foreground="#444", wraplength=1040).pack(anchor="w", padx=8, pady=(6, 2))
-
-        row1 = ttk.Frame(intro)
-        row1.pack(fill="x", padx=8, pady=6)
-        ttk.Label(row1, text="录入类型:").pack(side="left", padx=(0, 4))
+        # 执行流程与参数
+        c1 = uik.Card(body, padx=16, pady=14)
+        c1.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 12))
+        uik.card_title(c1, "执行流程", "选择录入类型与速度后点「一键执行」，全程无需中途点击确认")
+        row1 = tk.Frame(c1.inner, bg=uik.CARD)
+        row1.pack(fill="x", pady=(0, 8))
+        tk.Label(row1, text="录入类型:", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 4))
         self.auto_dir = tk.StringVar(value="采购入库")
         ttk.Combobox(row1, textvariable=self.auto_dir, state="readonly",
-                     values=list(RECORD_TYPES.keys()), width=18).pack(side="left", padx=4)
-        ttk.Label(row1, text="速度档位:").pack(side="left", padx=(16, 4))
-        ttk.Combobox(row1, textvariable=self.speed_var, state="readonly",
-                     values=list(enh.SPEED_PRESETS.keys()), width=14).pack(side="left", padx=4)
-        self.speed_desc = tk.StringVar(value=enh.SPEED_PRESETS["稳健（推荐）"]["desc"])
-        ttk.Label(row1, textvariable=self.speed_desc, foreground="#666", wraplength=380).pack(side="left", padx=10)
-        row1.bind("<<ComboboxSelected>>", lambda e: self._on_speed_change())
+                     values=list(RECORD_TYPES.keys()), width=18,
+                     font=uik.F(10)).pack(side="left", padx=(0, 14))
+        tk.Label(row1, text="速度档位:", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 4))
+        speed_cb = ttk.Combobox(row1, textvariable=self.speed_var, state="readonly",
+                                values=list(enh.SPEED_PRESETS.keys()), width=14,
+                                font=uik.F(10))
+        speed_cb.pack(side="left", padx=(0, 10))
+        try:
+            speed_cb.bind("<<ComboboxSelected>>", lambda e: self._on_speed_change())
+        except Exception:
+            pass
+        self.speed_desc = tk.StringVar(
+            value=enh.SPEED_PRESETS.get(self.speed_var.get(), {}).get("desc", ""))
+        tk.Label(row1, textvariable=self.speed_desc, bg=uik.CARD, fg=uik.SUBTLE,
+                 font=uik.F(8), wraplength=320, justify="left").pack(side="left")
 
-        row2 = ttk.Frame(intro)
-        row2.pack(fill="x", padx=8, pady=(0, 8))
-        self.auto_run_btn = ttk.Button(row2, text="▶ 一键执行", command=self.one_click)
-        self.auto_run_btn.pack(side="left", padx=4)
-        self.auto_stop_btn = ttk.Button(row2, text="■ 紧急停止", command=self.stop_click, state="disabled")
-        self.auto_stop_btn.pack(side="left", padx=4)
-        ttk.Button(row2, text="仅刷新断点状态", command=self._refresh_ckpt).pack(side="left", padx=4)
+        row2 = tk.Frame(c1.inner, bg=uik.CARD)
+        row2.pack(fill="x", pady=(0, 12))
+        self.auto_run_btn = uik.make_button(row2, "▶ 一键执行", "primary", self.one_click)
+        self.auto_run_btn.pack(side="left", padx=(0, 8))
+        self.auto_stop_btn = uik.make_button(row2, "■ 紧急停止", "danger", self.stop_click,
+                                             state="disabled")
+        self.auto_stop_btn.pack(side="left", padx=(0, 8))
+        uik.make_button(row2, "仅刷新断点状态", "secondary.Outline",
+                        self._refresh_ckpt).pack(side="left", padx=(0, 8))
 
-        prog = ttk.LabelFrame(parent, text="执行进度")
-        prog.pack(fill="x", **pad)
-        self.enh_status = tk.StringVar(value="就绪")
-        ttk.Label(prog, textvariable=self.enh_status, font=("Microsoft YaHei", 10, "bold")).pack(anchor="w", padx=8, pady=4)
-        self.pbar = ttk.Progressbar(prog, mode="determinate", maximum=100, value=0)
-        self.pbar.pack(fill="x", padx=8, pady=(0, 8))
+        prog = tk.Frame(c1.inner, bg="#F8FAFC", highlightthickness=1,
+                        highlightbackground=uik.BORDER_SOFT)
+        prog.pack(fill="x", pady=(4, 0))
+        pr = tk.Frame(prog, bg="#F8FAFC")
+        pr.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(pr, text="执行进度", bg="#F8FAFC", fg=uik.MUTED,
+                 font=uik.F(9, "bold")).pack(side="left")
+        tk.Label(pr, textvariable=self.enh_status, bg="#F8FAFC", fg=uik.TEXT,
+                 font=uik.F(10, "bold")).pack(side="right")
+        self.pbar = ttk.Progressbar(prog, mode="determinate", maximum=100, value=0,
+                                    style="Accent.Horizontal.TProgressbar")
+        self.pbar.pack(fill="x", padx=14, pady=(0, 12))
+        tk.Label(c1.inner,
+                 text="随时可点「紧急停止」，已录入进度会保存为断点；续跑前会自动探测 POC 状态并处理残留弹窗。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8)).pack(anchor="w", pady=(8, 0))
 
-        mapf = ttk.LabelFrame(parent, text="字段智能映射（自动识别表头 ↔ 业务字段，可手工调整）")
-        mapf.pack(fill="x", **pad)
-        mrow = ttk.Frame(mapf)
-        mrow.pack(fill="x", padx=8, pady=6)
-        ttk.Button(mrow, text="自动识别表头", command=self.auto_detect_mapping).pack(side="left", padx=4)
-        ttk.Button(mrow, text="应用映射到配置", command=self.apply_mapping).pack(side="left", padx=4)
-        ttk.Button(mrow, text="恢复默认映射", command=self.reset_mapping).pack(side="left", padx=4)
-        self.map_info = tk.StringVar(value="尚未识别；点「自动识别表头」从当前表格第 1–12 行推断。")
-        ttk.Label(mapf, textvariable=self.map_info, wraplength=1040, foreground="#444",
-                  justify="left").pack(anchor="w", padx=8, pady=(0, 8))
+        right_col = tk.Frame(body, bg=uik.BG)
+        right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 12))
 
-        files = ttk.LabelFrame(parent, text="断点 / 日志 / 报告")
-        files.pack(fill="x", **pad)
-        frow = ttk.Frame(files)
-        frow.pack(fill="x", padx=8, pady=8)
-        ttk.Button(frow, text="打开缓存目录", command=self._on_open_cache_dir).pack(side="left", padx=4)
-        ttk.Button(frow, text="打开校验报告目录", command=lambda: self._open_dir(enh.REPORT_DIR)).pack(side="left", padx=4)
-        ttk.Button(frow, text="打开断点目录", command=lambda: self._open_dir(enh.CKPT_DIR)).pack(side="left", padx=4)
+        # 字段智能映射
+        c2 = uik.Card(right_col, padx=16, pady=14)
+        c2.pack(fill="x", pady=(0, 12))
+        uik.card_title(c2, "字段智能映射", "自动识别表头 ↔ 业务字段，可手工调整")
+        mrow = tk.Frame(c2.inner, bg=uik.CARD)
+        mrow.pack(fill="x", pady=(0, 8))
+        uik.make_button(mrow, "自动识别表头", "secondary.Outline",
+                        self.auto_detect_mapping).pack(side="left", padx=(0, 6))
+        uik.make_button(mrow, "应用映射到配置", "secondary.Outline",
+                        self.apply_mapping).pack(side="left", padx=(0, 6))
+        uik.make_button(mrow, "恢复默认映射", "secondary.Outline",
+                        self.reset_mapping).pack(side="left", padx=(0, 6))
+        self.map_info = tk.StringVar(
+            value="尚未识别；点「自动识别表头」从当前表格第 1–12 行推断。")
+        tk.Label(c2.inner, textvariable=self.map_info, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9), wraplength=430, justify="left").pack(anchor="w")
+
+        # 断点 / 日志 / 报告
+        c3 = uik.Card(right_col, padx=16, pady=14)
+        c3.pack(fill="both", expand=True)
+        uik.card_title(c3, "断点 / 日志 / 报告", "断点文件、校验报告与缓存目录")
+        frow = tk.Frame(c3.inner, bg=uik.CARD)
+        frow.pack(fill="x", pady=(0, 8))
+        uik.make_button(frow, "打开缓存目录", "secondary.Outline",
+                        self._on_open_cache_dir).pack(side="left", padx=(0, 6))
+        uik.make_button(frow, "打开校验报告目录", "secondary.Outline",
+                        lambda: self._open_dir(enh.REPORT_DIR)).pack(side="left", padx=(0, 6))
+        uik.make_button(frow, "打开断点目录", "secondary.Outline",
+                        lambda: self._open_dir(enh.CKPT_DIR)).pack(side="left", padx=(0, 6))
         self.ckpt_info = tk.StringVar(value="断点：无")
-        ttk.Label(frow, textvariable=self.ckpt_info, foreground="#666").pack(side="left", padx=12)
+        tk.Label(c3.inner, textvariable=self.ckpt_info, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9), wraplength=430, justify="left").pack(anchor="w")
         self._refresh_ckpt()
-
     def _on_speed_change(self):
         self.speed_desc.set(enh.SPEED_PRESETS.get(self.speed_var.get(), {}).get("desc", ""))
 
@@ -1073,116 +1668,246 @@ class AssistantApp:
             self.enh_status.set("正在停止…（已录入条目会保留为断点）")
             self._log("[一键] 已发出紧急停止请求")
 
-    # ===== 页签二：结存对账 =====
+# ===== 页签二：结存对账 =====
+    def _update_balance_metrics(self):
+        """结存对账指标卡：与 reconcile/差异表使用同一份 diff_rows 真实结果。"""
+        try:
+            rows = getattr(self, "diff_rows", []) or []
+            n = len(rows)
+            eq = sum(1 for d in rows if d.get("direction") == "一致")
+            diff = n - eq
+            dw = 0.0
+            for d in rows:
+                if d.get("direction") == "一致":
+                    continue
+                try:
+                    dw += abs(float(d.get("diff_weight") or 0))
+                except (TypeError, ValueError):
+                    pass
+            self.bal_metric_total_var.set(str(n) if n else "—")
+            self.bal_metric_ok_var.set(str(eq) if n else "—")
+            self.bal_metric_diff_var.set(str(diff) if n else "—")
+            self.bal_metric_dw_var.set(f"{dw:,.2f}" if n else "—")
+        except Exception:
+            pass
+
     def _build_balance_tab(self, parent):
-        pad = {"padx": 6, "pady": 4}
+        _, right = uik.make_page_header(
+            parent, "结存对账", "库存报表结存 vs POC 库存 · 差异定位与逐批核对")
+        uik.make_button(right, "读取表格结存", "primary", self.read_balance).pack(
+            side="right", padx=(8, 0), pady=4)
+        uik.make_button(right, "刷新", "secondary.Outline", self.refresh_all).pack(
+            side="right", padx=(8, 0), pady=4)
 
-        # POC 导出表路径（常驻，类似数据源）
-        expf = ttk.Frame(parent)
-        expf.pack(fill="x", **pad)
-        ttk.Label(expf, text="POC 导出表:").pack(side="left", padx=(6, 4))
-        ttk.Entry(expf, textvariable=self.poc_export_var).pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(expf, text="浏览…", command=self._browse_poc_export).pack(side="left", padx=4)
-
-        bar = ttk.Frame(parent)
-        bar.pack(fill="x", **pad)
-        ttk.Button(bar, text="刷新", command=self.refresh_all).pack(side="left", padx=6)
-        ttk.Button(bar, text="读取表格结存", command=self.read_balance).pack(side="left", padx=6)
-        self.fetch_btn = ttk.Button(bar, text="从 POC 取库存", command=self.fetch_poc_stock)
-        self.fetch_btn.pack(side="left", padx=6)
-        ttk.Button(bar, text="导入 POC 导出表", command=self.import_poc_export).pack(side="left", padx=6)
-        ttk.Button(bar, text="重新比对", command=self.reconcile).pack(side="left", padx=6)
-        ttk.Button(bar, text="生成补平清单", command=self.build_adjust).pack(side="left", padx=6)
-        ttk.Button(bar, text="导出差异 CSV", command=self.export_diff).pack(side="left", padx=6)
-        ttk.Checkbutton(bar, text="只看差异", variable=self.only_diff,
-                        command=self._render_diff).pack(side="left", padx=12)
+        # 数据源 / 比对操作卡
+        c0 = uik.Card(parent, padx=16, pady=11)
+        c0.pack(fill="x", pady=(0, 12))
+        row0 = tk.Frame(c0.inner, bg=uik.CARD)
+        row0.pack(fill="x")
+        tk.Label(row0, text="POC 导出表:", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 6))
+        ep = uik.make_entry(row0, textvariable=self.poc_export_var, width=46)
+        ep.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        uik.make_button(row0, "浏览…", "secondary.Outline",
+                        self._browse_poc_export).pack(side="left", padx=(0, 12))
         self.bal_stat = tk.StringVar(value="尚未读取表格结存")
-        ttk.Label(bar, textvariable=self.bal_stat, font=("Microsoft YaHei", 10, "bold")).pack(side="left", padx=16)
+        tk.Label(row0, textvariable=self.bal_stat, bg=uik.CARD, fg=uik.TEXT,
+                 font=uik.F(9, "bold")).pack(side="left")
+        row1 = tk.Frame(c0.inner, bg=uik.CARD)
+        row1.pack(fill="x", pady=(10, 0))
+        self.fetch_btn = uik.make_button(row1, "从 POC 取库存", "secondary.Outline",
+                                         self.fetch_poc_stock)
+        self.fetch_btn.pack(side="left", padx=(0, 6))
+        uik.make_button(row1, "导入 POC 导出表", "secondary.Outline",
+                        self.import_poc_export).pack(side="left", padx=(0, 6))
+        uik.make_button(row1, "重新比对", "secondary.Outline", self.reconcile).pack(
+            side="left", padx=(0, 6))
+        uik.make_button(row1, "生成补平清单", "secondary.Outline",
+                        self.build_adjust).pack(side="left", padx=(0, 6))
+        uik.make_button(row1, "导出差异 CSV", "secondary.Outline", self.export_diff).pack(
+            side="left", padx=(0, 6))
+        # only_diff 已初始化
+        tk.Checkbutton(row1, text="只看差异", variable=self.only_diff,
+                       command=self._render_diff, bg=uik.CARD, fg=uik.TEXT,
+                       activebackground=uik.CARD, selectcolor="#FFFFFF",
+                       font=uik.F(9), bd=0, highlightthickness=0,
+                       cursor="hand2").pack(side="left", padx=(12, 0))
 
-        # 补平操作行
-        adjf = ttk.LabelFrame(parent, text="连接 POC 补平（默认空跑，不碰 POC）")
-        adjf.pack(fill="x", **pad)
+        self.bal_metric_total_var = tk.StringVar(value="—")
+        self.bal_metric_ok_var = tk.StringVar(value="—")
+        self.bal_metric_diff_var = tk.StringVar(value="—")
+        self.bal_metric_dw_var = tk.StringVar(value="—")
+        uik.metric_row(parent, [
+            {"title": "结存批次", "var": self.bal_metric_total_var, "unit": "批",
+             "sub_var": tk.StringVar(value="报表结存有效行"), "accent": uik.PRIMARY},
+            {"title": "账实一致", "var": self.bal_metric_ok_var, "unit": "批",
+             "sub_var": tk.StringVar(value="件数与重量均一致"), "accent": uik.SUCCESS},
+            {"title": "存在差异", "var": self.bal_metric_diff_var, "unit": "批",
+             "sub_var": tk.StringVar(value="需进一步核对处理"), "accent": uik.DANGER},
+            {"title": "差异重量", "var": self.bal_metric_dw_var, "unit": "kg",
+             "sub_var": tk.StringVar(value="差异行重量差绝对值合计"), "accent": uik.WARNING},
+        ])
+
+        # 连接 POC 补平（默认空跑，不碰 POC）
+        c1 = uik.Card(parent, padx=16, pady=11)
+        c1.pack(fill="x", pady=(0, 12))
+        uik.card_title(c1, "连接 POC 补平", "默认空跑，不碰 POC；审核为高风险项，需先保存草稿并二次确认")
         self.adj_apply_var = tk.BooleanVar(value=False)
-        # 默认只保存草稿、不自动审核（审核需二次确认并强制先保存）
         self.adj_save_var = tk.BooleanVar(value=True)
         self.adj_approve_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(adjf, text="连接 POC 补平", variable=self.adj_apply_var).pack(side="left", padx=8)
-        ttk.Checkbutton(adjf, text="保存草稿(待审核)", variable=self.adj_save_var).pack(side="left", padx=8)
-        ttk.Checkbutton(adjf, text="审核(高风险)", variable=self.adj_approve_var,
-                        command=self._on_approve_toggle).pack(side="left", padx=8)
-        self.adj_btn = ttk.Button(adjf, text="执行补平", command=self.start_adjust, state="disabled")
-        self.adj_btn.pack(side="left", padx=12)
-        self.retry_btn = ttk.Button(adjf, text="重跑失败条目", command=self.retry_failed_adjust,
-                                    state="disabled")
-        self.retry_btn.pack(side="left", padx=6)
+        ar = tk.Frame(c1.inner, bg=uik.CARD)
+        ar.pack(fill="x")
+        for txt, var, cmd, fg in [
+            ("连接 POC 补平", self.adj_apply_var, None, uik.TEXT),
+            ("保存草稿(待审核)", self.adj_save_var, None, uik.TEXT),
+            ("审核(高风险)", self.adj_approve_var, self._on_approve_toggle, uik.WARNING),
+        ]:
+            tk.Checkbutton(ar, text=txt, variable=var, command=cmd, bg=uik.CARD, fg=fg,
+                           activebackground=uik.CARD, activeforeground=fg,
+                           selectcolor="#FFFFFF", font=uik.F(10), bd=0,
+                           highlightthickness=0, cursor="hand2").pack(side="left", padx=(0, 14))
+        self.adj_btn = uik.make_button(ar, "执行补平", "primary", self.start_adjust,
+                                       state="disabled")
+        self.adj_btn.pack(side="left", padx=(12, 6))
+        self.retry_btn = uik.make_button(ar, "重跑失败条目", "secondary.Outline",
+                                         self.retry_failed_adjust, state="disabled")
+        self.retry_btn.pack(side="left", padx=(0, 8))
         self.adj_stat = tk.StringVar(value="⛔ 禁止补平：POC 库存尚未完整读取/导入导出表")
-        ttk.Label(adjf, textvariable=self.adj_stat, foreground="#b00").pack(side="left", padx=10)
+        tk.Label(c1.inner, textvariable=self.adj_stat, bg=uik.CARD, fg=uik.DANGER,
+                 font=uik.F(9)).pack(anchor="w", pady=(8, 0))
 
-        bf = ttk.Frame(parent)
-        bf.pack(fill="both", expand=True, **pad)
+        # 结存核对明细
+        c2 = uik.Card(parent, padx=16, pady=12)
+        c2.pack(fill="x")
+        uik.card_title(c2, "结存核对明细", "按批号 + 等级 + 仓库匹配 · 右键表头可筛选")
+        bf = tk.Frame(c2.inner, bg=uik.CARD)
+        bf.pack(fill="both", expand=True)
         cols = ("brand", "spec", "batch", "grade", "t_pcs", "t_wt", "p_pcs", "p_wt",
                 "d_pcs", "d_wt", "direction", "note")
         self.bal_tree = ttk.Treeview(bf, columns=cols, show="headings", height=14)
         heads = {"batch": "批号", "brand": "品牌", "spec": "规格", "grade": "等级",
                  "t_pcs": "表结存件", "t_wt": "表结存重", "p_pcs": "POC件", "p_wt": "POC重",
                  "d_pcs": "件差", "d_wt": "重差", "direction": "调平建议", "note": "备注"}
-        widths = {"batch": 160, "brand": 90, "spec": 90, "grade": 60, "t_pcs": 80, "t_wt": 90,
-                  "p_pcs": 70, "p_wt": 80, "d_pcs": 70, "d_wt": 80, "direction": 120, "note": 150}
+        widths = {"batch": 160, "brand": 90, "spec": 90, "grade": 60, "t_pcs": 80,
+                  "t_wt": 90, "p_pcs": 70, "p_wt": 80, "d_pcs": 70, "d_wt": 80,
+                  "direction": 120, "note": 150}
+        num_cols = {"t_pcs", "t_wt", "p_pcs", "p_wt", "d_pcs", "d_wt"}
         for c in cols:
-            self.bal_tree.heading(c, text=heads[c] + " ▼", command=lambda _c=c: self._sort_by(_c))
-            self.bal_tree.column(c, width=widths[c], anchor="center" if c not in ("batch", "brand", "spec", "direction", "note") else "w")
+            self.bal_tree.heading(c, text=heads[c] + " ▼",
+                                  command=lambda _c=c: self._sort_by(_c))
+            anchor = "e" if c in num_cols else ("center" if c == "grade" else "w")
+            self.bal_tree.column(c, width=widths[c], anchor=anchor)
+        self.bal_tree.tag_configure("ok", foreground=uik.SUCCESS)
+        self.bal_tree.tag_configure("bad", foreground=uik.DANGER)
+        self.bal_tree.tag_configure("warn", foreground=uik.WARNING)
+        self.bal_tree.tag_configure("zebra_even", background=uik.CARD)
+        self.bal_tree.tag_configure("zebra_odd", background=uik.ROW_ALT)
         ysb = ttk.Scrollbar(bf, orient="vertical", command=self.bal_tree.yview)
         self.bal_tree.configure(yscroll=ysb.set)
         self.bal_tree.pack(side="left", fill="both", expand=True)
         ysb.pack(side="right", fill="y")
         self._enable_copy(self.bal_tree, "bal")
+# ===== 页签三：定重校验（独立选日期页签） =====
+    def _update_fix_metrics(self):
+        """定重校验指标卡：全部从 fix_rows 真实结果汇总。"""
+        try:
+            rows = getattr(self, "fix_rows", []) or []
+            n = len(rows)
+            normal = sum(1 for r in rows if r.get("status") in ("正常", "正常(无POC基准)"))
+            pending = sum(1 for r in rows if ("待核" in str(r.get("status") or "")
+                                              or "待确认" in str(r.get("status") or "")))
+            suspect = n - normal
+            self.fix_metric_total_var.set(str(n) if n else "—")
+            self.fix_metric_ok_var.set(str(normal) if n else "—")
+            self.fix_metric_bad_var.set(str(suspect) if n else "—")
+            self.fix_metric_pend_var.set(str(pending) if n else "—")
+            try:
+                src = ("POC 导出表" if self.poc_stock_source == "export"
+                       else "POC 界面回读" if self.poc_stock_source == "poc_ui" else "未导入")
+                self.fix_basis_var.set(f"定重基准：{src}（{len(self.poc_stock or {})} 批号）")
+            except Exception:
+                pass
+        except Exception:
+            pass
 
-    # ===== 页签三：定重校验（独立选日期页签） =====
     def _build_fix_tab(self, parent):
-        pad = {"padx": 6, "pady": 4}
+        _, right = uik.make_page_header(
+            parent, "定重校验", "按 POC 库存定重基准核对报表重量 · 定位偏重 / 偏轻批次")
+        uik.make_button(right, "读取并校验", "primary", self.run_fix_check).pack(
+            side="right", padx=(8, 0), pady=4)
+        uik.make_button(right, "刷新页签", "secondary.Outline",
+                        self._fill_fix_sheets).pack(side="right", padx=(8, 0), pady=4)
 
-        bar = ttk.Frame(parent)
-        bar.pack(fill="x", **pad)
-        ttk.Label(bar, text="报表日期页签:").pack(side="left", padx=(6, 4))
+        c0 = uik.Card(parent, padx=16, pady=11)
+        c0.pack(fill="x", pady=(0, 12))
+        row0 = tk.Frame(c0.inner, bg=uik.CARD)
+        row0.pack(fill="x")
+        tk.Label(row0, text="报表日期页签:", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 6))
         self.fix_sheet_var = tk.StringVar()
-        self.fix_sheet_combo = ttk.Combobox(bar, textvariable=self.fix_sheet_var,
-                                             width=16, state="readonly")
-        self.fix_sheet_combo.pack(side="left", padx=4)
-        ttk.Button(bar, text="刷新页签", command=self._fill_fix_sheets).pack(side="left", padx=4)
-        ttk.Button(bar, text="读取并校验", command=self.run_fix_check).pack(side="left", padx=6)
-        self.fix_stat = tk.StringVar(value="尚未读取")
-        ttk.Label(bar, textvariable=self.fix_stat,
-                  font=("Microsoft YaHei", 10, "bold")).pack(side="left", padx=16)
-
-        opt = ttk.Frame(parent)
-        opt.pack(fill="x", **pad)
+        self.fix_sheet_combo = ttk.Combobox(row0, textvariable=self.fix_sheet_var, width=16,
+                                            state="readonly", font=uik.F(10))
+        self.fix_sheet_combo.pack(side="left", padx=(0, 12))
         self.fix_only_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opt, text="仅看可疑", variable=self.fix_only_var,
-                        command=self._render_fix).pack(side="left", padx=8)
-        self.fix_sign_btn = ttk.Button(opt, text="差方向: 结-应", command=self._toggle_fix_sign)
-        self.fix_sign_btn.pack(side="left", padx=6)
-        ttk.Button(opt, text="导出 CSV", command=self.export_fixed).pack(side="left", padx=6)
-        ttk.Button(opt, text="导出待改单包重", command=self.export_fix_pack).pack(side="left", padx=6)
+        tk.Checkbutton(row0, text="仅看可疑", variable=self.fix_only_var,
+                       command=self._render_fix, bg=uik.CARD, fg=uik.TEXT,
+                       activebackground=uik.CARD, selectcolor="#FFFFFF",
+                       font=uik.F(9), bd=0, highlightthickness=0,
+                       cursor="hand2").pack(side="left", padx=(0, 12))
+        self.fix_sign_btn = uik.make_button(row0, "差方向: 结-应", "secondary.Outline",
+                                            self._toggle_fix_sign)
+        self.fix_sign_btn.pack(side="left", padx=(0, 6))
+        uik.make_button(row0, "导出 CSV", "secondary.Outline", self.export_fixed).pack(
+            side="left", padx=(0, 6))
+        uik.make_button(row0, "导出待改单包重", "secondary.Outline",
+                        self.export_fix_pack).pack(side="left", padx=(0, 6))
+        self.fix_stat = tk.StringVar(value="尚未读取")
+        tk.Label(c0.inner, textvariable=self.fix_stat, bg=uik.CARD, fg=uik.TEXT,
+                 font=uik.F(9, "bold")).pack(anchor="w", pady=(8, 0))
 
-        bf = ttk.Frame(parent)
-        bf.pack(fill="both", expand=True, **pad)
+        self.fix_metric_total_var = tk.StringVar(value="—")
+        self.fix_metric_ok_var = tk.StringVar(value="—")
+        self.fix_metric_bad_var = tk.StringVar(value="—")
+        self.fix_metric_pend_var = tk.StringVar(value="—")
+        uik.metric_row(parent, [
+            {"title": "校验批号", "var": self.fix_metric_total_var, "unit": "批",
+             "sub_var": tk.StringVar(value="定重档有效批次"), "accent": uik.PRIMARY},
+            {"title": "定重正常", "var": self.fix_metric_ok_var, "unit": "批",
+             "sub_var": tk.StringVar(value="重量偏差在容差内"), "accent": uik.SUCCESS},
+            {"title": "可疑批次", "var": self.fix_metric_bad_var, "unit": "批",
+             "sub_var": tk.StringVar(value="偏重橙 / 偏轻红"), "accent": uik.DANGER},
+            {"title": "待确认", "var": self.fix_metric_pend_var, "unit": "批",
+             "sub_var": tk.StringVar(value="无 POC 基准待人工核对"), "accent": uik.PRIMARY},
+        ])
+
+        c1 = uik.Card(parent, padx=16, pady=12)
+        c1.pack(fill="x", pady=(0, 12))
+        uik.card_title(c1, "定重校验明细", "报表重量 vs 定重基准重量 · 偏重橙 / 偏轻红 / 待确认蓝")
+        bf = tk.Frame(c1.inner, bg=uik.CARD)
+        bf.pack(fill="both", expand=True)
         cols = ("batch", "brand", "spec", "grade", "pieces", "weight",
                 "expected", "diff", "table_unit", "pack", "poc_unit", "status", "reason")
         tree = ttk.Treeview(bf, columns=cols, show="headings", height=16)
         heads = {"batch": "批号", "brand": "品牌", "spec": "规格", "grade": "等级",
                  "pieces": "结存件", "weight": "结存重", "expected": "应有重",
-                 "diff": "重量差(结-应)", "table_unit": "重÷件",
-                 "pack": "表内单包重", "poc_unit": "档案单件重", "status": "状态", "reason": "说明"}
-        widths = {"batch": 150, "brand": 80, "spec": 80, "grade": 45, "pieces": 60,
-                  "weight": 80, "expected": 80, "diff": 80, "table_unit": 70,
-                  "pack": 80, "poc_unit": 80, "status": 110, "reason": 220}
+                 "diff": "重量差", "table_unit": "重÷件",
+                 "pack": "单包重", "poc_unit": "档案单重", "status": "状态",
+                 "reason": "说明"}
+        widths = {"batch": 145, "brand": 80, "spec": 80, "grade": 45, "pieces": 58,
+                  "weight": 76, "expected": 76, "diff": 78, "table_unit": 62,
+                  "pack": 72, "poc_unit": 76, "status": 108, "reason": 200}
+        num_cols = {"pieces", "weight", "expected", "diff", "table_unit", "pack", "poc_unit"}
         for c in cols:
             tree.heading(c, text=heads[c] + " ▼")
-            tree.column(c, width=widths[c],
-                        anchor="center" if c in ("pieces", "weight", "expected", "diff",
-                                                 "table_unit", "pack", "poc_unit") else "w")
-        tree.tag_configure("bad", foreground="#b00000")
-        tree.tag_configure("warn", foreground="#9a6a00")
+            anchor = "e" if c in num_cols else ("center" if c in ("grade", "status") else "w")
+            tree.column(c, width=widths[c], anchor=anchor)
+        tree.tag_configure("ok", foreground=uik.SUCCESS)
+        tree.tag_configure("pending", foreground=uik.PRIMARY)
+        tree.tag_configure("heavy", foreground=uik.WARNING)
+        tree.tag_configure("light", foreground=uik.DANGER)
+        tree.tag_configure("bad", foreground=uik.DANGER)
+        tree.tag_configure("zebra_even", background=uik.CARD)
+        tree.tag_configure("zebra_odd", background=uik.ROW_ALT)
         ysb = ttk.Scrollbar(bf, orient="vertical", command=tree.yview)
         xsb = ttk.Scrollbar(bf, orient="horizontal", command=tree.xview)
         tree.configure(yscroll=ysb.set, xscroll=xsb.set)
@@ -1193,32 +1918,72 @@ class AssistantApp:
         self.fix_rows = []
         self._enable_copy(tree, "fix")
 
-    # ===== 页签四：申请单 × 库存报表 核对 =====
+        c2 = uik.Card(parent, padx=16, pady=11)
+        c2.pack(fill="x")
+        uik.card_title(c2, "校验参数", "定重基准与偏差方向")
+        pr = tk.Frame(c2.inner, bg=uik.CARD)
+        pr.pack(fill="x")
+        self.fix_basis_var = tk.StringVar(value="定重基准：未导入")
+        tk.Label(pr, textvariable=self.fix_basis_var, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 18))
+        tk.Label(pr, text="容差口径：与 POC 定重单件重比对（校验/回读逻辑保持不变）",
+                 bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(side="left", padx=(0, 18))
+        tk.Label(pr, text="颜色：橙=偏重 · 红=偏轻/错误值 · 蓝=待确认", bg=uik.CARD,
+                 fg=uik.SUBTLE, font=uik.F(8)).pack(side="right")
+# ===== 页签四：申请单 × 库存报表 核对 =====
     REQ_STATUS_TEXT = {"matched": "库存有", "batch_mismatch": "批号待核",
                         "grade_mismatch": "等级待核", "missing": "库存无",
                         "unused": "库存闲置", "unused_alias": "疑似闲置"}
 
-    def _build_req_tab(self, parent):
-        pad = {"padx": 6, "pady": 4}
+    def _update_req_metrics(self):
+        """申请单核对指标卡：只统计 req_data 真实数据。"""
+        try:
+            rows = getattr(self, "req_data", []) or []
+            n = len(rows)
+            c = {k: 0 for k in self.REQ_STATUS_TEXT}
+            for x in rows:
+                st = x.get("status")
+                if st in c:
+                    c[st] += 1
+            self.req_metric_total_var.set(str(n) if n else "—")
+            self.req_metric_ok_var.set(str(c["matched"]) if n else "—")
+            self.req_metric_pend_var.set(str(c["batch_mismatch"] + c["grade_mismatch"]) if n else "—")
+            self.req_metric_miss_var.set(str(c["missing"]) if n else "—")
+            self.req_metric_idle_var.set(str(c["unused"] + c["unused_alias"]) if n else "—")
+        except Exception:
+            pass
 
-        bar = ttk.Frame(parent)
-        bar.pack(fill="x", **pad)
-        ttk.Label(bar, text="领料申请单:").pack(side="left", padx=(6, 4))
-        req_entry = ttk.Entry(bar, textvariable=self.req_var)
-        req_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+    def _build_req_tab(self, parent):
+        _, right = uik.make_page_header(
+            parent, "申请单核对", "申请单 × 库存报表 · 按批号 / 件数 / 重量逐项匹配")
+        uik.make_button(right, "开始核对", "primary", self._run_req_compare).pack(
+            side="right", padx=(8, 0), pady=4)
+        uik.make_button(right, "导出核对 CSV", "secondary.Outline",
+                        self._export_req_csv).pack(side="right", padx=(8, 0), pady=4)
+
+        c0 = uik.Card(parent, padx=16, pady=11)
+        c0.pack(fill="x", pady=(0, 12))
+        row0 = tk.Frame(c0.inner, bg=uik.CARD)
+        row0.pack(fill="x")
+        tk.Label(row0, text="领料申请单:", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(0, 6))
+        req_entry = uik.make_entry(row0, textvariable=self.req_var, width=44)
+        req_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
         req_entry.bind("<FocusOut>", self._on_req_entry_change)
         req_entry.bind("<Return>", self._on_req_entry_change)
-        ttk.Button(bar, text="选文件…", command=self._browse_req).pack(side="left", padx=2)
-        ttk.Button(bar, text="最新申请单", command=self._pick_latest_req).pack(side="left", padx=2)
-        ttk.Label(bar, text="页签:").pack(side="left", padx=(10, 2))
-        self.req_sheet_combo = ttk.Combobox(bar, textvariable=self.req_sheet_var,
-                                            width=16, state="readonly")
-        self.req_sheet_combo.pack(side="left", padx=2)
+        uik.make_button(row0, "选文件…", "secondary.Outline", self._browse_req).pack(
+            side="left", padx=(0, 6))
+        uik.make_button(row0, "最新申请单", "secondary.Outline", self._pick_latest_req).pack(
+            side="left", padx=(0, 6))
+        tk.Label(row0, text="页签:", bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(8, 4))
+        self.req_sheet_combo = ttk.Combobox(row0, textvariable=self.req_sheet_var, width=16,
+                                            state="readonly", font=uik.F(10))
+        self.req_sheet_combo.pack(side="left", padx=(0, 8))
         self.req_sheet_combo.bind("<<ComboboxSelected>>", self._on_req_sheet_pick)
-        ttk.Button(bar, text="开始核对", command=self._run_req_compare).pack(side="left", padx=6)
 
-        opt = ttk.Frame(parent)
-        opt.pack(fill="x", **pad)
+        row1 = tk.Frame(c0.inner, bg=uik.CARD)
+        row1.pack(fill="x", pady=(10, 0))
         self.req_only_var = tk.BooleanVar(value=False)
         self.req_only_unused_var = tk.BooleanVar(value=False)
 
@@ -1232,18 +1997,42 @@ class AssistantApp:
                 self.req_only_var.set(False)
             self._render_req()
 
-        ttk.Checkbutton(opt, text="只看库存无 / 待核", variable=self.req_only_var,
-                        command=_pick_problem).pack(side="left", padx=8)
-        ttk.Checkbutton(opt, text="只看库存闲置（申请单未领用）",
-                        variable=self.req_only_unused_var,
-                        command=_pick_unused).pack(side="left", padx=8)
-        ttk.Button(opt, text="导出核对 CSV", command=self._export_req_csv).pack(side="left", padx=6)
+        tk.Checkbutton(row1, text="只看库存无 / 待核", variable=self.req_only_var,
+                       command=_pick_problem, bg=uik.CARD, fg=uik.TEXT,
+                       activebackground=uik.CARD, selectcolor="#FFFFFF", font=uik.F(9),
+                       bd=0, highlightthickness=0, cursor="hand2").pack(side="left", padx=(0, 14))
+        tk.Checkbutton(row1, text="只看库存闲置（申请单未领用）",
+                       variable=self.req_only_unused_var, command=_pick_unused, bg=uik.CARD,
+                       fg=uik.TEXT, activebackground=uik.CARD, selectcolor="#FFFFFF",
+                       font=uik.F(9), bd=0, highlightthickness=0,
+                       cursor="hand2").pack(side="left", padx=(0, 14))
         self.req_stat_var = tk.StringVar(value="尚未核对")
-        ttk.Label(opt, textvariable=self.req_stat_var,
-                  font=("Microsoft YaHei", 10, "bold")).pack(side="left", padx=16)
+        tk.Label(row1, textvariable=self.req_stat_var, bg=uik.CARD, fg=uik.MUTED,
+                 font=uik.F(9)).pack(side="left", padx=(10, 0))
 
-        bf = ttk.Frame(parent)
-        bf.pack(fill="both", expand=True, **pad)
+        self.req_metric_total_var = tk.StringVar(value="—")
+        self.req_metric_ok_var = tk.StringVar(value="—")
+        self.req_metric_pend_var = tk.StringVar(value="—")
+        self.req_metric_miss_var = tk.StringVar(value="—")
+        self.req_metric_idle_var = tk.StringVar(value="—")
+        uik.metric_row(parent, [
+            {"title": "申请单", "var": self.req_metric_total_var, "unit": "条",
+             "sub_var": tk.StringVar(value="申请单有效明细行"), "accent": uik.PRIMARY},
+            {"title": "库存有", "var": self.req_metric_ok_var, "unit": "条",
+             "sub_var": tk.StringVar(value="批号 / 件数 / 重量匹配"), "accent": uik.SUCCESS},
+            {"title": "待核", "var": self.req_metric_pend_var, "unit": "条",
+             "sub_var": tk.StringVar(value="批号或等级待人工核对"), "accent": uik.WARNING},
+            {"title": "库存无", "var": self.req_metric_miss_var, "unit": "条",
+             "sub_var": tk.StringVar(value="库存报表未找到对应批号"), "accent": uik.DANGER},
+            {"title": "库存闲置", "var": self.req_metric_idle_var, "unit": "条",
+             "sub_var": tk.StringVar(value="含疑似厂家名差异"), "accent": uik.PRIMARY},
+        ])
+
+        c1 = uik.Card(parent, padx=16, pady=12)
+        c1.pack(fill="x")
+        uik.card_title(c1, "申请单匹配明细", "按领料申请单与库存报表逐项核对 · 单击列头排序 / 右键列头筛选")
+        bf = tk.Frame(c1.inner, bg=uik.CARD)
+        bf.pack(fill="both", expand=True)
         cols = ("side", "brand", "spec", "batch", "grade", "pieces", "status", "note")
         tree = ttk.Treeview(bf, columns=cols, show="headings", height=16)
         heads = {"side": "栏", "brand": "厂家", "spec": "规格", "batch": "批号",
@@ -1252,12 +2041,15 @@ class AssistantApp:
                   "pieces": 60, "status": 80, "note": 220}
         for c in cols:
             tree.heading(c, text=heads[c] + " ▼")
-            tree.column(c, width=widths[c], anchor="center" if c in ("side", "pieces", "status") else "w")
-        tree.tag_configure("ok", foreground="#1f6f3f")
-        tree.tag_configure("warn", foreground="#9a6a00")
-        tree.tag_configure("bad", foreground="#b00000")
-        tree.tag_configure("idle", foreground="#1f4f9a")
-        tree.tag_configure("idle2", foreground="#8a4b00")
+            anchor = "e" if c == "pieces" else ("center" if c in ("side", "grade", "status") else "w")
+            tree.column(c, width=widths[c], anchor=anchor)
+        tree.tag_configure("ok", foreground=uik.SUCCESS)
+        tree.tag_configure("warn", foreground=uik.WARNING)
+        tree.tag_configure("bad", foreground=uik.DANGER)
+        tree.tag_configure("idle", foreground=uik.PRIMARY)
+        tree.tag_configure("idle2", foreground=uik.WARNING)
+        tree.tag_configure("zebra_even", background=uik.CARD)
+        tree.tag_configure("zebra_odd", background=uik.ROW_ALT)
         ysb = ttk.Scrollbar(bf, orient="vertical", command=tree.yview)
         xsb = ttk.Scrollbar(bf, orient="horizontal", command=tree.xview)
         tree.configure(yscroll=ysb.set, xscroll=xsb.set)
@@ -1270,7 +2062,6 @@ class AssistantApp:
         tree.bind("<Button-1>", self._req_head_click)
         tree.bind("<Button-3>", lambda e: self._popup_right(tree, e, "req"))
         tree.bind("<Double-1>", self._req_double)
-
     def _req_head_click(self, event):
         """左键单击列头：升/降序切换。"""
         col = self.req_tree.identify_column(event.x)
@@ -1460,16 +2251,17 @@ class AssistantApp:
         if self.req_sort_col:
             rows.sort(key=lambda d: self._req_sort_key(self.req_sort_col, d),
                       reverse=self.req_sort_reverse)
-        for x in rows:
+        for idx, x in enumerate(rows):
             tag = {"matched": "ok", "batch_mismatch": "warn",
                    "grade_mismatch": "warn", "missing": "bad",
                    "unused": "idle", "unused_alias": "idle2"}[x["status"]]
+            ztag = "zebra_odd" if idx % 2 else "zebra_even"
             pieces = "" if x.get("pieces") is None else x["pieces"]
             self.req_tree.insert(
                 "", "end",
                 values=(x["side"], x["brand"], x["spec"], x["batch"], x["grade"],
                         pieces, self.REQ_STATUS_TEXT[x["status"]], x["note"]),
-                tag=tag)
+                tags=(tag, ztag))
         # 列头箭头：当前排序列标 ▲/▼，其余恢复普通文字
         heads = {"side": "栏", "brand": "厂家", "spec": "规格", "batch": "批号",
                  "grade": "等级", "pieces": "件数", "status": "状态", "note": "说明"}
@@ -1478,6 +2270,7 @@ class AssistantApp:
             if self.req_sort_col == c:
                 arrow = " ▲" if not self.req_sort_reverse else " ▼"
             self.req_tree.heading(c, text=txt + arrow)
+        self._update_req_metrics()
 
     def _export_req_csv(self):
         if not self.req_data:
@@ -1538,26 +2331,39 @@ class AssistantApp:
             tree.delete(i)
         only = self.fix_only_var.get()
         sign = self.fix_diff_sign.get()
-        for r in self.fix_rows:
-            if only and r["status"] in ("正常", "正常(无POC基准)"):
+        for idx, r in enumerate(self.fix_rows):
+            status = r["status"]
+            if only and status in ("正常", "正常(无POC基准)"):
                 continue
             if not self._pass_filters("fix", r):
                 continue
-            if r["status"] in ("单包重量错误值", "单包重量不符"):
+            # 颜色规范：正常=绿；待核/待确认=蓝（蓝色只用于待确认）；偏重=橙；偏轻/错误值/缺失=红
+            if status in ("正常", "正常(无POC基准)"):
+                tag = "ok"
+            elif "待核" in status or "待确认" in status:
+                tag = "pending"
+            elif status in ("单包重量错误值", "单包重量缺失"):
                 tag = "bad"
-            elif r["status"] in ("单包重量缺失", "结存重不符") or "待核" in r["status"]:
-                tag = "warn"
             else:
-                tag = ""
+                wd = r.get("weight_diff")
+                if wd is None:
+                    tag = "bad"
+                elif wd > 0:
+                    tag = "heavy"
+                else:
+                    tag = "light"
             poc_unit = "" if r["poc_unit"] is None else f"{r['poc_unit']:.2f}"
             pack = r["pack_weight"] if r["pack_weight"] is not None else (r["pack_raw"] or "")
             table_unit = "" if r["table_unit"] is None else f"{r['table_unit']:.2f}"
             expected = "" if r["expected_weight"] is None else f"{r['expected_weight']:.2f}"
             diff = "" if r["weight_diff"] is None else f"{r['weight_diff'] * sign:+.2f}"
+            ztag = "zebra_odd" if idx % 2 else "zebra_even"
+            tags = (tag, ztag) if tag else (ztag,)
             tree.insert("", "end", values=(
                 r["batch_no"], r["brand"], r["spec"], r["grade"],
                 r["pieces"], r["weight"], expected, diff, table_unit, pack, poc_unit,
-                r["status"], r["reason"]), tags=(tag,))
+                status, r["reason"]), tags=tags)
+        self._update_fix_metrics()
 
     # ---------- 共用 ----------
     def _enable_copy(self, tree, kind=None):
@@ -1922,6 +2728,7 @@ class AssistantApp:
             self._log(f"页签刷新提示: {e}")
         self._sync_cfg(save_path=False)
         self.read_list()
+        self._update_cloud_badges()
         try:
             mt_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(f)))
             self._log(f"已读取最新同步表: {f}（更新于 {mt_s}，页签 {self.cfg.get('_resolved_sheet', '')}）")
@@ -2107,6 +2914,7 @@ class AssistantApp:
         title = self._dir_title(d)
         # 防抖等待期间仍可继续点选其他方向；执行按钮立即置灰，但方向单选不锁，只执行最后一次选择
         self._set_dir_switch_ui(True, list_name, lock_options=False)
+        self._update_status_bar()
         if auto_open:
             self._log(f"[方向切换] 选中『{title}』，目标 POC 页面={list_name or '全部出入库（无单一列表页）'}；"
                       f"防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms，只执行最后一次选择")
@@ -2275,6 +3083,7 @@ class AssistantApp:
             self._page_not_ready_dirs[d] = {"reason": poc_error, "ts": time.time()}
         # 无论 POC 页面是否就绪都恢复界面控件（不允许卡在置灰状态）
         self._set_dir_switch_ui(False)
+        self._update_status_bar()
         if rows_err:
             self._log(f"[方向切换] 『{title}』本地清单读取失败：{rows_err}")
             try:
@@ -2441,17 +3250,26 @@ class AssistantApp:
 
         try:
             poc_com.run_with_com(_work, self._log, "比对/回读")
+            self._poc_live_connected = True
         except _DateSyncError as e:
             ok_read = False
+            self._poc_live_connected = False
             self.poc_read_error = str(e)
             self.poc_date_sync_failed = True
             self._log(f"[停止读取] {e}")
         except Exception as e:
             ok_read = False
+            self._poc_live_connected = False
             self.poc_read_error = poc_com.describe(e)
             self._log(f"连接 POC 失败: {self.poc_read_error}（{type(e).__name__}: {e}）")
         self.poc_read_ok = ok_read
         self.poc_state = "ok" if ok_read else "fail"
+        if not ok_read:
+            self._poc_live_connected = False
+        try:
+            self._ui(self._update_status_bar)
+        except Exception:
+            pass
         if date and ok_read:
             keep, drop = [], 0
             for d in details:
@@ -2478,6 +3296,8 @@ class AssistantApp:
     def _set_poc_fence(self, ok, msg=""):
         """POC 没连通就熔断：禁录入、行标「核对失败」、顶部红色告警。"""
         self.poc_state = "ok" if ok else "fail"
+        if not ok:
+            self._poc_live_connected = False
         self.poc_fail_msg = "" if ok else (msg or self.poc_read_error or "未知原因")
         try:
             self.run_btn.configure(state="normal" if ok else "disabled")
@@ -2485,6 +3305,7 @@ class AssistantApp:
             pass
         if ok:
             self._log("[POC 连通] 核对有效，可以开始录入")
+            self._update_status_bar()
             return
         for x in getattr(self, "rows", []):
             if x.get("kind") in ("purchase", "transfer"):
@@ -2494,6 +3315,7 @@ class AssistantApp:
         self._render()
         self._log(f"[熔断] POC 未连通（{self.poc_fail_msg}）：已禁用「开始录入」，"
                   f"入库行状态改为「核对失败」，请点『重连 POC』后重新比对")
+        self._update_status_bar()
 
     def promote_recorded(self, items, kind):
         """录入成功的行只在界面上回填为「已录」；合计表的 POC 数一律来自 POC 真实单据，
@@ -2861,6 +3683,7 @@ class AssistantApp:
             self._follow_latest_sheet()
             self.read_list(check_cloud=False, trigger="auto")
             self._cache_src_mtime()
+            self._update_cloud_badges()
         except Exception as e:
             self._log(f"[自动刷新] 应用云端最新副本失败：{e}")
 
@@ -2973,11 +3796,12 @@ class AssistantApp:
         parent = self.tree.insert(
             "", "end", open=True, tags=("block",),
             text=f"{title}　·　{n} 条")
-        for x in rows:
+        for idx, x in enumerate(rows):
             state = x.get("record_state", "") or ""
             tag = {"新增": "rec_new", "已录": "rec_ok", "待核对": "rec_warn",
                    "核对失败": "rec_fail", "录入待确认": "rec_pend"}.get(state, "")
-            tags = (tag,) if tag else ()
+            ztag = "zebra_odd" if idx % 2 else "zebra_even"
+            tags = (tag, ztag) if tag else (ztag,)
             self.tree.insert(parent, "end", tags=tags, values=(
                 x["row"], x["brand"], x["spec"], x["grade"], x["batch_no"],
                 x["pieces"], x["weight"], state, x["remark"], self._owner_text(x)))
@@ -3027,8 +3851,26 @@ class AssistantApp:
         _, ip, iw = core.summarize(in_rows)
         _, op, ow = core.summarize(out_rows)
         self.group_var.set(f"入库 {len(in_rows)} 条 {ip:.2f}件 / {iw}；出库 {len(out_rows)} 条 {op:.2f}件 / {ow}")
+        # 指标卡 / 明细计数与日志共用同一份 shown 真实汇总
+        try:
+            self.metric_count_var.set(str(n))
+            self.metric_pieces_var.set(f"{pcs:.2f}")
+            self.metric_weight_var.set(f"{wt:,.2f}")
+            self.metric_count_sub_var.set(
+                f"{core.DIRECTIONS.get(self.direction.get(), '')} · 页签 {sheet or '—'}")
+            self.metric_pieces_sub_var.set(
+                f"入库 {ip:.2f} 件 · 出库 {op:.2f} 件")
+            self.metric_weight_sub_var.set("按报表重量合计")
+            self.detail_count_var.set(f"{n} 条记录")
+            try:
+                self.detail_count_lbl.set_text(f"{n} 条记录", fg=uik.PRIMARY, bg=uik.PRIMARY_SOFT)
+            except Exception:
+                pass
+        except Exception:
+            pass
         self._log(f"读取到 {n} 条，合计 {pcs:.2f} 件 / {wt}（页签 {sheet}）{warn}")
         self._render_totals()
+        self._update_status_bar()
 
     def _render_totals(self):
         """报表合计 vs POC 已录合计，按采购/调拨/出库分组核对，差异标红。"""
@@ -3064,25 +3906,54 @@ class AssistantApp:
             ("调拨出库", ("转出",)),
             ("总出库", ("领用", "转出")),
         ]
-        for label, kinds in groups:
+        n_ok = n_bad = 0
+        for row_idx, (label, kinds) in enumerate(groups):
             rrows = [x for x in self.rows if x["kind"] in kinds]
             rp, rw = agg(rrows)
             pv = poc_agg(kinds)
             if pv is None and getattr(self, "poc_read_ok", False):
                 pv = (0.0, 0.0)   # 回读成功但当天该类别确实没有单据：按 0 算，并如实显示件差
+            ztag = "zebra_odd" if row_idx % 2 else "zebra_even"
             if pv is None:
                 err = getattr(self, "poc_read_error", "") or ""
                 text = "回读失败" if err else "未回读"
-                self.tot_tree.insert("", "end", values=(label, rp, "—", "—", rw, "—", "—", text), tag="bad")
+                n_bad += 1
+                self.tot_tree.insert("", "end",
+                                     values=(label, rp, "—", "—", rw, "—", "—", text),
+                                     tags=("bad", ztag))
                 continue
             pp, pw = pv
             dp = round(rp - pp, 2)
             dw = round(rw - pw, 2)
             ok = abs(dp) < 1e-6 and abs(dw) <= max(0.02 * rw, 0.01)
             tag = "ok" if ok else "bad"
+            if ok:
+                n_ok += 1
+            else:
+                n_bad += 1
             self.tot_tree.insert("", "end",
                                  values=(label, rp, pp, dp, rw, pw, dw, "一致" if ok else "不符"),
-                                 tag=tag)
+                                 tags=(tag, ztag))
+        # 指标卡「差异数」与 POC 合计核对表共用同一结果：非一致（不符/未回读/回读失败）均计数
+        try:
+            self.tot_ok_pill.set_text(f"一致 {n_ok} 项", uik.SUCCESS, uik.SUCCESS_SOFT)
+            self.tot_bad_pill.set_text(f"差异 {n_bad} 项", uik.DANGER, uik.DANGER_SOFT)
+            self.metric_diff_var.set(str(n_bad))
+            color = uik.SUCCESS if n_bad == 0 else uik.DANGER
+            self.metric_diff_sub_var.set(
+                "与 POC 合计核对一致" if n_bad == 0 else f"POC 合计核对 {n_bad} 项非一致")
+            if getattr(self, "_metric_widgets", None) and len(self._metric_widgets) > 3:
+                w = self._metric_widgets[3]
+                try:
+                    w["value"].configure(fg=color)
+                    if w.get("sub") is not None:
+                        w["sub"].configure(fg=color)
+                    w["dot"].delete("all")
+                    w["dot"].create_oval(1, 1, 7, 7, fill=color, outline="")
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
 
     # ---------- 结存对账 ----------
@@ -3369,12 +4240,16 @@ class AssistantApp:
         if self.sort_col:
             rows.sort(key=lambda d: self._sort_key(self.sort_col, d),
                       reverse=self.sort_reverse)
-        for d in rows:
-            self.bal_tree.insert("", "end", values=(
+        for idx, d in enumerate(rows):
+            tag = "ok" if d["direction"] == "一致" else (
+                "warn" if d["direction"] == "重量尾差" else "bad")
+            ztag = "zebra_odd" if idx % 2 else "zebra_even"
+            self.bal_tree.insert("", "end", tags=(tag, ztag), values=(
                 d["brand"], d["spec"], d["batch_no"], d["grade"],
                 d["table_pieces"], d["table_weight"],
                 d["poc_pieces"], d["poc_weight"],
                 d["diff_pieces"], d["diff_weight"], d["direction"], d["note"]))
+        self._update_balance_metrics()
 
     def export_diff(self):
         if not self.diff_rows:
@@ -3953,6 +4828,14 @@ class AssistantApp:
             self.cache_usage_var.set(
                 f"缓存占用：{cur:.2f} MB / 上限 {limit:g} MB（{state}）｜日志 {ov['logs']['files']} 个 {ov['logs']['mb']:.2f}MB · "
                 f"截图 {ov['shots']['files']} 个 {ov['shots']['mb']:.2f}MB · 归档 {ov['archive']['files']} 个 {ov['archive']['mb']:.2f}MB")
+            if hasattr(self, "cache_status_var"):
+                self.cache_status_var.set(
+                    f"缓存占用：{cur:.2f} MB / {limit:g} MB（{state}）")
+            if hasattr(self, "status_cache_lbl"):
+                try:
+                    self.status_cache_lbl.configure(fg=color)
+                except Exception:
+                    pass
             if self.cache_usage_lbl is not None:
                 try:
                     self.cache_usage_lbl.configure(foreground=color)
@@ -6189,6 +7072,11 @@ class AssistantApp:
             self.log.insert("end", msg + "\n")
             self.log.see("end")
             self.log.configure(state="disabled")
+            try:
+                preview = msg if len(msg) <= 110 else msg[:110] + "…"
+                self.log_preview_var.set(preview)
+            except Exception:
+                pass
         try:
             self.root.after(0, _append)
         except Exception:
@@ -6426,7 +7314,14 @@ class AssistantApp:
 
 
 def main():
-    root = tk.Tk()
+    if _tb is not None:
+        root = _tb.Window(themename="bootstrap-light")
+        try:
+            root._uik_bootstrap = True
+        except Exception:
+            pass
+    else:
+        root = tk.Tk()
     AssistantApp(root)
     root.mainloop()
 
