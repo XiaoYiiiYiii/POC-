@@ -5064,7 +5064,8 @@ class AssistantApp:
             tdate = self._target_date()
             booked = []
             for x in use_rows:
-                rec = poc_ledger.get(tdate, x.get("batch_no"), x.get("grade"))
+                # 台账必须按方向查：采购入库/调拨入库单不能把同批号的领用出库行误判为“已录”
+                rec = poc_ledger.get(tdate, x.get("batch_no"), x.get("grade"), x.get("kind"))
                 if rec and rec.get("doc_no"):
                     x["record_state"] = "已录"
                     x["doc_no"] = rec["doc_no"]
@@ -5290,7 +5291,7 @@ class AssistantApp:
         import poc_ledger
         keep = []
         for x in rows or []:
-            rec = poc_ledger.get(date, x.get("batch_no"), x.get("grade"))
+            rec = poc_ledger.get(date, x.get("batch_no"), x.get("grade"), x.get("kind"))
             if rec and rec.get("doc_no"):
                 x["record_state"] = "已录"
                 x["doc_no"] = rec["doc_no"]

@@ -21,11 +21,32 @@ except Exception:
 LEDGER = _cfg_path("poc_ledger.json")
 
 
-def _key(date: str, batch: str, grade: str = "") -> str:
+def _norm_kind(kind: str) -> str:
+    """把台账方向统一成大类：purchase（采购入库）/ transfer（调拨入库）/ outbound（领用、转出等出库）。
+    台账必须按方向区分：同一业务日同一批号可能既有入库单又有领用出库单，不能互相判成“已录”。"""
+    s = str(kind or "").strip().lower()
+    if not s:
+        return ""
+    if s in ("purchase", "采购", "采购入库", "入", "入库"):
+        return "purchase"
+    if s in ("transfer", "调拨", "调拨入库", "转入"):
+        return "transfer"
+    if s in ("outbound", "out", "领用", "领用出库", "转出", "其它出库", "其他出库", "出", "出库"):
+        return "outbound"
+    return s
+
+
+def _base_key(date: str, batch: str, grade: str = "") -> str:
     import re
     b = re.sub(r"\s+", "", str(batch or "")).upper()
     g = re.sub(r"\s+", "", str(grade or "")).upper().lstrip("试").rstrip("过")
     return f"{date}|{b}|{g}"
+
+
+def _key(date: str, batch: str, grade: str = "", kind: str = "") -> str:
+    base = _base_key(date, batch, grade)
+    nk = _norm_kind(kind)
+    return f"{base}|{nk}" if nk else base
 
 
 def load() -> dict:
@@ -47,9 +68,27 @@ def _save(data: dict) -> None:
         pass
 
 
-def get(date: str, batch: str, grade: str = ""):
-    """查台账：命中返回记录 dict，未命中返回 None。"""
-    return (load().get("rows") or {}).get(_key(date, batch, grade))
+def get(date: str, batch: str, grade: str = "", kind: str = ""):
+    """查台账：只返回与请求方向一致的记录；命中返回记录 dict，未命中返回 None。
+    兼容旧版无方向的台账键：旧记录自身 kind 必须与本次请求方向一致才算命中
+    （例如 12-20 的采购入库/调拨入库单 20IW... 绝不能被当成领用出库已录而跳过）。"""
+    rows = (load().get("rows") or {})
+    nk = _norm_kind(kind)
+    if nk:
+        rec = rows.get(_key(date, batch, grade, nk))
+        if isinstance(rec, dict):
+            return rec
+        base = _base_key(date, batch, grade)
+        # 旧键（date|batch|grade）无方向后缀：仅当记录自身 kind 同方向才命中
+        old = rows.get(base)
+        if isinstance(old, dict) and _norm_kind(old.get("kind")) == nk:
+            return old
+        # 同 base 下可能有多条不同方向的新格式记录
+        for k, v in rows.items():
+            if isinstance(v, dict) and k.startswith(base + "|") and _norm_kind(v.get("kind")) == nk:
+                return v
+        return None
+    return rows.get(_key(date, batch, grade))
 
 
 def day_rows(date: str) -> list:
@@ -60,13 +99,21 @@ def day_rows(date: str) -> list:
 
 def put(date: str, batch: str, grade: str, doc_no: str, pieces=0.0, weight=0.0,
         kind: str = "", note: str = "") -> None:
-    """记一条（同一业务日期+批号+等级只保留最新一条）。"""
+    """记一条（同一业务日期+批号+等级+方向只保留最新一条）。"""
     data = load()
-    data.setdefault("rows", {})
-    data["rows"][_key(date, batch, grade)] = {
+    rows = data.setdefault("rows", {})
+    nk = _norm_kind(kind)
+    key = _key(date, batch, grade, nk)
+    # 旧版无方向键若与本次方向一致，写入新键后顺手移除以避免同一记录两份
+    if nk:
+        legacy = _base_key(date, batch, grade)
+        if legacy != key and isinstance(rows.get(legacy), dict) \
+                and _norm_kind(rows[legacy].get("kind")) == nk:
+            rows.pop(legacy, None)
+    rows[key] = {
         "date": date, "batch": str(batch or "").strip(), "grade": str(grade or "").strip(),
         "doc_no": str(doc_no or "").strip(), "pieces": float(pieces or 0),
-        "weight": float(weight or 0), "kind": kind, "note": note,
+        "weight": float(weight or 0), "kind": nk or str(kind or "").strip(), "note": note,
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     data["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
