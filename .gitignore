@@ -14,6 +14,8 @@ poc_details_cache.json
 *.err
 *.png
 *.jpg
+# 入口定位标准模板图需要入库（换电脑/改版直接替换同名 png 即可）
+!templates/*.png
 __pycache__/
 *.pyc
 debug_shots/

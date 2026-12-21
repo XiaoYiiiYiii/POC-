@@ -2058,10 +2058,11 @@ class AssistantApp:
         t.start()
 
     def _dir_switch_worker(self, gen, d, title, list_name, snap_cfg, cached_rows=None):
-        """后台线程：确保 POC 目标列表页就绪（标题含列表名 + 行数稳定 + 查询结束，
-        15 秒超时自动重开重试 3 次），并读取本地清单。不碰任何 Tk 控件/变量。"""
+        """后台线程：确保 POC 目标列表页就绪（顶部入口按下/选中 + 状态栏 OCR 出现“操作模块:列表名” + 列表加载完成，
+        15 秒超时自动重新激活并重跑三级定位点击、重试 3 次），并读取本地清单。不碰任何 Tk 控件/变量。"""
         t0 = time.time()
         poc_ok, poc_info, poc_error = True, {}, ""
+        entry_warnings = []
         if list_name:
             try:
                 from poc_outbound import PocClient, ANCHORS, ListPageNotReadyError
@@ -2079,6 +2080,7 @@ class AssistantApp:
                     poc_ok = False
                     poc_error = str(e)
                     poc_info = dict(e.info or {})
+                entry_warnings = list(getattr(client, "entry_template_warnings", []) or [])
             except Exception as e:
                 poc_ok = False
                 poc_error = f"连接/切换 POC 页面失败：{type(e).__name__}: {e}"
@@ -2102,6 +2104,7 @@ class AssistantApp:
         res = {"gen": gen, "d": d, "title": title, "list_name": list_name,
                "poc_ok": poc_ok, "poc_info": poc_info, "poc_error": poc_error,
                "rows": rows, "rows_err": rows_err, "rows_reused": rows_reused,
+               "entry_warnings": entry_warnings,
                "elapsed": round(time.time() - t0, 3)}
         self._ui(lambda r=res: self._on_dir_switch_done(r))
         return res
@@ -2160,6 +2163,18 @@ class AssistantApp:
         if poc_ok:
             self._log(f"[方向切换] 『{title}』目标页面={list_name or '全部出入库（无单一列表页）'} 就绪 ✔ "
                       f"（等待耗时={elapsed:.2f}s 重试次数={int(poc_info.get('retries') or 0)} 就绪结果=成功）")
+            ew = list(res.get("entry_warnings") or [])
+            if ew:
+                names = "、".join(ew)
+                self._log(f"[入口模板提醒] {names} 连续多次仅靠图标模板匹配才命中，建议补一张新模板图"
+                          f"（放入 templates/<入口名>.png）")
+                try:
+                    messagebox.showinfo(
+                        "该入口建议补一张新模板图",
+                        f"入口『{names}』连续多次只能靠图标模板匹配命中（接口/OCR 未命中）。\n"
+                        "建议重新截取该入口（图标+文字）覆盖 templates 目录下同名 png，无需改代码。")
+                except Exception:
+                    pass
             # 兼容原行为：勾选「自动比对 POC」时后台比对已录（不阻塞界面）
             try:
                 if self.auto_mark_var.get():
@@ -5616,7 +5631,7 @@ class AssistantApp:
                     self._run_watchdog = _wd
                 except Exception as _e:
                     self._log(f"[看门狗] 启动失败（继续执行）: {_e}")
-            # 开单前强制页面就绪：出库列表页标题含目标名 + 行数稳定 + 查询结束；
+            # 开单前强制页面就绪：顶部入口按下/选中 + 状态栏 OCR 出现“操作模块:列表名” + 列表加载完成（行数稳定、查询结束）；
             # 超时自动重开重试 3 次，仍失败明确提示“出库列表页未就绪”并中止本次方向全部任务
             _list_name = str(self.cfg.get("list_window_name") or "原料领用出库列表")
             try:
