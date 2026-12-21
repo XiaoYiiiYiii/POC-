@@ -8,6 +8,7 @@
   "auto_connect_poc": false,
   "auto_mark_poc": false,
   "auto_sync_poc_date": true,
+  "auto_open_poc_list_on_dir": false,
   "sheet_name": "",
   "header_row": 3,
   "data_start_row": 5,

@@ -134,6 +134,8 @@ def read_list_date_controls(client, list_name):
     """
     child = client._find_mdi_child(list_name)
     if child is None:
+        child = getattr(client, "main", None)
+    if child is None:
         return None
     out = {}
     for key, aid in DATE_IDS.items():
@@ -184,7 +186,7 @@ def _poll_ctrl_aligned(child, target, timeout=3.0):
         time.sleep(0.4)
 
 
-def sync_read_dates(client, list_names, date_str, log=None):
+def sync_read_dates(client, list_names, date_str, log=None, navigate=True):
     """读取 POC 数据前，把列表查询日期同步到助手选定的业务日期。
 
     口径（用户要求）：
@@ -202,9 +204,12 @@ def sync_read_dates(client, list_names, date_str, log=None):
     if not target:
         return True, ""
     for list_name in list_names or []:
-        client.navigate_to(list_name)
-        time.sleep(1.0)
+        if navigate:
+            client.navigate_to(list_name)
+            time.sleep(1.0)
         child = client._find_mdi_child(list_name)
+        if child is None:
+            child = getattr(client, "main", None)
         if child is None:
             msg = f"POC 日期切换失败，打不开列表『{list_name}』，当前仍为未知日期，已停止读取"
             log(f"[日期同步] 『{list_name}』{msg}")

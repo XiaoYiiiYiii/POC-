@@ -1188,9 +1188,12 @@ class PocClient:
 
     def ensure_list_page(self, list_name: str, timeout: float = None, retries: int = None,
                          allow_reuse: bool = True, reuse_ttl: float = None,
-                         log=None, raise_on_fail: bool = True) -> dict:
+                         log=None, raise_on_fail: bool = True,
+                         sync_date: str = "") -> dict:
         """确保 POC 目标列表页就绪：顶部入口呈按下/选中 + 底部状态栏 OCR 出现“操作模块:目标列表名” + 中间列表加载完成（行数稳定、查询结束）。
         未就绪时自动重新激活 POC、重跑三级定位点击并重试；仍失败抛 ListPageNotReadyError（带 info）。
+        sync_date：仅手动执行（开始录入等）时传入助手业务日期——在点击列表【查询】之前先把 SDate/EDate 对齐到该业务日期
+        （绝不用系统当天日期覆盖查询条件）；日期同步失败不重试，直接抛错中止。
         每次切换/重试都把 目标页面/等待耗时/重试次数/就绪结果 写入日志。
         allow_reuse=True 时，同一次运行短时间切回已就绪页面直接复用、不重复查询。"""
         log = log or self._ensure_log()
@@ -1199,7 +1202,8 @@ class PocClient:
         retries = max(0, retries)
         ttl = float(self.LIST_PAGE_READY_TTL if reuse_ttl is None else reuse_ttl)
         t_all = time.time()
-        if allow_reuse and ttl > 0:
+        # 需要同步业务日期时绝不复用旧页面缓存：必须重新确认/写入列表查询日期后再查
+        if allow_reuse and ttl > 0 and not sync_date:
             reused = self._try_reuse_list_page(list_name, ttl, log=log)
             if reused is not None:
                 return reused
@@ -1207,6 +1211,7 @@ class PocClient:
         last_reason = ""
         retries_done = 0
         last_elapsed = 0.0
+        date_sync_failed = False
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
                 retries_done = attempt - 1
@@ -1227,6 +1232,18 @@ class PocClient:
                 time.sleep(0.15)
                 # 三级视觉定位点击顶部入口（每级先激活 POC；不使用固定坐标/窗口标题）
                 self.navigate_to(list_name)
+                if sync_date:
+                    # 只在用户主动录入时按助手业务日期对齐列表查询日期，且必须在点【查询】之前完成
+                    try:
+                        import poc_preflight as _pf
+                        _okd, _msgd = _pf.sync_read_dates(self, [list_name], str(sync_date), log, navigate=False)
+                    except Exception as _e_dt:
+                        _okd, _msgd = False, f"列表查询日期同步异常：{type(_e_dt).__name__}: {_e_dt}"
+                    if not _okd:
+                        last_elapsed = round(time.time() - t_att, 3)
+                        last_reason = _msgd or "列表查询日期同步失败"
+                        date_sync_failed = True
+                        break
                 # 入口点击后给页面一点启动时间，再点一次【查询】刷新（查不到按钮不算失败，由就绪探测判定）
                 time.sleep(0.45)
                 self._click_list_query(list_name, wait=0.15)
@@ -1270,15 +1287,20 @@ class PocClient:
                 time.sleep(0.4)
         total_elapsed = round(time.time() - t_all, 3)
         info = {"ok": False, "list_name": list_name, "reused": False,
-                "attempts": max_attempts, "retries": retries_done,
+                "attempts": max_attempts if not date_sync_failed else 1,
+                "retries": retries_done, "date_sync_failed": bool(date_sync_failed),
                 "elapsed": total_elapsed, "reason": last_reason,
                 "timeout": timeout, "retries_allowed": retries}
         log(f"[页面切换] 目标页面={list_name} 等待耗时={total_elapsed:.2f}s "
             f"重试次数={retries_done} 就绪结果=失败（{last_reason}）")
         if raise_on_fail:
-            prefix = "出库列表页未就绪" if ("出库" in list_name) else "入库列表页未就绪"
-            msg = (f"{prefix}：{list_name}（等待 {timeout:.0f}s × {max_attempts} 次，重试 {retries_done} 次仍失败；"
-                   f"原因：{last_reason}）。已中止本次方向的任务，禁止带未打开页面继续执行。")
+            if date_sync_failed:
+                msg = (f"POC 日期切换失败：{last_reason}。"
+                       f"已中止本次方向任务，未录入任何单据（绝不用系统当天日期覆盖查询条件）。")
+            else:
+                prefix = "出库列表页未就绪" if ("出库" in list_name) else "入库列表页未就绪"
+                msg = (f"{prefix}：{list_name}（等待 {timeout:.0f}s × {max_attempts} 次，重试 {retries_done} 次仍失败；"
+                       f"原因：{last_reason}）。已中止本次方向的任务，禁止带未打开页面继续执行。")
             raise ListPageNotReadyError(msg, info=info)
         return info
 
@@ -2664,16 +2686,22 @@ class PocClient:
                     return str(v or "").strip()
         return ""
 
+    def _row_spec_note(self, row: dict, item: dict) -> str:
+        """规格仅作提示：POC 主数据规格写法可能与 Excel 清单略有差异（如清单 55t/24f / POC 55dt/24f），
+        批号+等级一致时以 POC 实际带出的规格为准，不因写法差异阻断录入。"""
+        rspec = self._norm(self._row_col(row, "规格"))
+        wspec = self._norm(item.get("spec"))
+        if wspec and rspec and rspec != wspec:
+            return f"规格 单据={self._row_col(row, '规格')} 清单={item.get('spec')}（按 POC 主数据）"
+        return ""
+
     def _row_identity_problems(self, row: dict, item: dict) -> list:
+        """行身份核对：以批号（唯一键）+ 等级（区分同批号不同等级）为准；规格写法差异只提示不阻断。"""
         probs = []
         rb = self._norm_batch(self._row_col(row, "批号", "批次"))
         wb = self._norm_batch(item.get("batch_no"))
         if rb != wb:
             probs.append(f"批号 单据={rb or '空'} 清单={wb}")
-        rspec = self._norm(self._row_col(row, "规格"))
-        wspec = self._norm(item.get("spec"))
-        if wspec and rspec != wspec:
-            probs.append(f"规格 单据={rspec or '空'} 清单={wspec}")
         rgrade = self._row_col(row, "等级")
         wgrade = str(item.get("grade") or "").strip()
         if wgrade and self._norm(rgrade) != self._norm(wgrade) and not self._grade_eq(rgrade, wgrade):
@@ -2754,6 +2782,9 @@ class PocClient:
             vals3 = grid.row_values(vis[idx2]) if (idx2 is not None and idx2 < len(vis)) else {}
             probs = self._row_all_problems(vals3, item)
             if not probs:
+                _sn = self._row_spec_note(vals3, item)
+                if _sn:
+                    log(f"  ℹ 第 {line_no} 行{_sn}")
                 log(f"  第 {line_no} 行回读一致 ✔ 批号={self._row_col(vals3, '批号')} "
                     f"规格={self._row_col(vals3, '规格')} 等级={self._row_col(vals3, '等级')} "
                     f"件数={self._row_col(vals3, '件数')} 重量={self._row_col(vals3, '重量')}")
@@ -3209,9 +3240,15 @@ class PocClient:
                 total = total2
         idx, bottom_vals = self._locate_bottom_target(grid, item)
         if idx is None:
+            _bp = self._row_identity_problems(bottom_vals, item) if bottom_vals else ["底行未读到任何单元格"]
+            _bb = self._row_col(bottom_vals, "批号", "批次") or "空"
+            _br = self._row_col(bottom_vals, "等级") or "空"
             raise RuntimeError(
-                f"第{line_no}条 新增行身份不符：表格底行批号="
-                f"{self._row_col(bottom_vals, '批号', '批次') or '空'}，清单={item['batch_no']}；已停止")
+                f"第{line_no}条 新增行身份不符：表格底行批号={_bb}，清单={item['batch_no']}；"
+                f"底行等级={_br}，清单={item.get('grade') or '空'}；差异：{'；'.join(_bp) or '未读到底行'}；已停止")
+        _sn0 = self._row_spec_note(bottom_vals, item)
+        if _sn0:
+            print(f"  ℹ 第{line_no}条 {_sn0}")
         print(f"  [明细] 记录计数 {cur}/{total}，末行批号={item['batch_no']} 确认，开始填件数/重量…")
 
         # 6) 填最后一行：写件数 → 回读重量（不符写清单重量）→ 批号/规格/等级/件数/重量逐格回读，
@@ -3334,9 +3371,11 @@ class PocClient:
                 problems.append(f"第 {i} 行不符：{'；'.join(pr)}")
                 log(f"  [整单复核] 第 {i}/{len(items)} 行 {self._row_col(row, '批号')} ✘ {'；'.join(pr)}")
             else:
+                _sn = self._row_spec_note(row, it)
                 log(f"  [整单复核] 第 {i}/{len(items)} 行 批号={self._row_col(row, '批号')} "
                     f"规格={self._row_col(row, '规格')} 等级={self._row_col(row, '等级')} "
-                    f"件数={self._row_col(row, '件数')} 重量={self._row_col(row, '重量')} 一致 ✔")
+                    f"件数={self._row_col(row, '件数')} 重量={self._row_col(row, '重量')} 一致 ✔"
+                    + (f"（{_sn}）" if _sn else ""))
         if total is not None and total != len(items):
             problems.append(f"行数不符：单据记录数 {total} 行，清单 {len(items)} 行")
         for no in sorted(rows_by_no):
@@ -4123,9 +4162,10 @@ class PocClient:
         self._adjust_total = total
         idx, bottom_vals = self._locate_bottom_target(grid, item)
         if idx is None:
+            _bp = self._row_identity_problems(bottom_vals, item) if bottom_vals else ["底行未读到任何单元格"]
             raise RuntimeError(
                 f"明细新增行身份不符：底行批号={self._row_col(bottom_vals, '批号', '批次') or '空'}，"
-                f"清单批号={item['batch_no']} 等级={item.get('grade', '')}；已停止该条")
+                f"清单批号={item['batch_no']} 等级={item.get('grade', '')}；差异：{'；'.join(_bp) or '未读到底行'}；已停止该条")
         self._adjust_line += 1
         print(f"  [补平明细] 记录计数 {cur}/{total}，末行批号={item['batch_no']} 确认，填件数/重量…")
         self._fill_detail_qty(item)

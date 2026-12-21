@@ -167,13 +167,16 @@ class AssistantApp:
         self.poc_state = "unknown"      # unknown / ok / fail（fail 时禁止录入）
         self.poc_fail_msg = ""
         self.poc_date_sync_failed = False  # 最近一次读取是否因「POC 日期切换失败」被中止
-        # 三个 POC 行为开关（持久化到 data 下配置）：
+        # 四个 POC 行为开关（持久化到 data 下配置）：
         #   启动后自动连接 POC —— 默认关闭；关闭时启动/自动刷新都不碰 POC 任何页面
         #   自动比对 POC     —— 默认取消勾选；勾选后手动读表才自动复用当天缓存/连接比对
         #   读取前自动同步 POC 日期 —— 默认勾选；读/录前先把 POC 列表日期对齐到业务日期
+        #   切换方向时自动打开 POC 列表 —— 默认关闭；关闭时切换方向只读本地清单，绝不连接/导航/查询 POC
         self.auto_connect_var = tk.BooleanVar(value=bool(self.cfg.get("auto_connect_poc", False)))
         self.auto_mark_var = tk.BooleanVar(value=bool(self.cfg.get("auto_mark_poc", False)))
         self.auto_sync_date_var = tk.BooleanVar(value=bool(self.cfg.get("auto_sync_poc_date", True)))
+        self.auto_open_list_on_dir_var = tk.BooleanVar(
+            value=bool(self.cfg.get("auto_open_poc_list_on_dir", False)))
         self.diff_rows = []
         self.only_diff = tk.BooleanVar(value=True)
         # 补平：当前计划 / 失败待重跑条目（两段式执行用）
@@ -631,17 +634,22 @@ class AssistantApp:
         self.limit_var = tk.StringVar(value="0")
         ttk.Entry(optf, textvariable=self.limit_var, width=6).pack(side="left")
 
-        # POC 行为开关：默认「启动后自动连接 POC」关、「自动比对 POC」不勾、「读取前自动同步 POC 日期」勾
-        pocf = ttk.LabelFrame(parent, text="POC 选项（默认：启动不连 POC · 不自动比对 · 读取前自动同步日期）")
+        # POC 行为开关：默认「启动后自动连接 POC」关、「切换方向自动打开 POC 列表」关、
+        # 「自动比对 POC」不勾、「读取前自动同步 POC 日期」勾
+        pocf = ttk.LabelFrame(parent, text="POC 选项（默认：启动不连 POC · 切换方向不碰 POC · 读取前自动同步日期）")
         pocf.pack(side="bottom", fill="x", **pad)
-        ttk.Checkbutton(pocf, text="启动后自动连接 POC", variable=self.auto_connect_var,
-                        command=self._on_poc_opt_change).pack(side="left", padx=8)
-        ttk.Checkbutton(pocf, text="读取前自动同步 POC 日期", variable=self.auto_sync_date_var,
-                        command=self._on_poc_opt_change).pack(side="left", padx=8)
-        ttk.Checkbutton(pocf, text="自动比对 POC", variable=self.auto_mark_var,
-                        command=self._on_poc_opt_change).pack(side="left", padx=8)
-        ttk.Label(pocf, text="说明：启动/自动刷新只读本地 Excel，不连接 POC；需要核对请手动点『比对 POC 已录』或『开始录入』",
-                  foreground="#666").pack(side="left", padx=(12, 0))
+        pocrow = ttk.Frame(pocf)
+        pocrow.pack(fill="x")
+        ttk.Checkbutton(pocrow, text="启动后自动连接 POC", variable=self.auto_connect_var,
+                        command=self._on_poc_opt_change).pack(side="left", padx=6)
+        ttk.Checkbutton(pocrow, text="切换方向时自动打开 POC 列表", variable=self.auto_open_list_on_dir_var,
+                        command=self._on_poc_opt_change).pack(side="left", padx=6)
+        ttk.Checkbutton(pocrow, text="读取前自动同步 POC 日期", variable=self.auto_sync_date_var,
+                        command=self._on_poc_opt_change).pack(side="left", padx=6)
+        ttk.Checkbutton(pocrow, text="自动比对 POC", variable=self.auto_mark_var,
+                        command=self._on_poc_opt_change).pack(side="left", padx=6)
+        ttk.Label(pocf, text="说明：方向切换/自动刷新只读本地 Excel，不连接、不导航、不查询 POC（不改日期/仓库）；只有手动点『比对 POC 已录』或『开始录入』才连接 POC 并按助手业务日期同步查询（绝不用系统当天日期覆盖）",
+                  foreground="#666").pack(anchor="w", padx=6, pady=(0, 3))
 
         btns = ttk.Frame(parent)
         btns.pack(side="bottom", fill="x", **pad)
@@ -1961,7 +1969,17 @@ class AssistantApp:
             return "原料其它入库列表"
         return ""
 
+    def _auto_open_poc_on_dir(self):
+        """『切换方向时自动打开 POC 列表』开关（默认关闭）。关闭时方向切换只读本地清单。"""
+        try:
+            return bool(self.auto_open_list_on_dir_var.get())
+        except Exception:
+            return bool(self.cfg.get("auto_open_poc_list_on_dir", False))
+
     def _dir_loading_text(self, list_name):
+        auto_open = self._auto_open_poc_on_dir()
+        if not auto_open:
+            return "正在加载本地清单…"
         if list_name:
             return f"正在切换并加载{list_name}…"
         return "正在切换并加载全部出入库清单…"
@@ -2042,7 +2060,8 @@ class AssistantApp:
 
     def _on_dir_change(self, _event=None):
         """方向单选变化：防抖（只执行最后一次选择），切到具体方向时把录入类型一起带过去；
-        立即标记切换中（暂停自动刷新、不阻塞界面），防抖结束后后台线程确保 POC 对应列表页就绪 + 读本地清单。"""
+        立即标记切换中（暂停自动刷新、不阻塞界面），防抖结束后后台线程只读本地 Excel 清单。
+        默认绝不连接/导航/查询 POC；仅当『切换方向时自动打开 POC 列表』显式勾选时才保留旧联动。"""
         d = self.direction.get()
         for title, (key, _kinds) in RECORD_TYPES.items():
             if key == d:
@@ -2057,12 +2076,17 @@ class AssistantApp:
         self._dir_switch_gen += 1
         gen = self._dir_switch_gen
         self._dir_switching = True          # 切换期间暂停自动刷新（含防抖等待）
-        list_name = self._poc_list_for_direction(d)
+        auto_open = self._auto_open_poc_on_dir()
+        list_name = self._poc_list_for_direction(d) if auto_open else ""
         title = self._dir_title(d)
         # 防抖等待期间仍可继续点选其他方向；执行按钮立即置灰，但方向单选不锁，只执行最后一次选择
         self._set_dir_switch_ui(True, list_name, lock_options=False)
-        self._log(f"[方向切换] 选中『{title}』，目标 POC 页面={list_name or '全部出入库（无单一列表页）'}；"
-                  f"防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms，只执行最后一次选择")
+        if auto_open:
+            self._log(f"[方向切换] 选中『{title}』，目标 POC 页面={list_name or '全部出入库（无单一列表页）'}；"
+                      f"防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms，只执行最后一次选择")
+        else:
+            self._log(f"[方向切换] 选中『{title}』；仅重新读取本地 Excel 清单（不连接/不导航/不查询 POC，"
+                      f"不改 POC 查询条件），防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms，只执行最后一次选择")
         self._dir_switch_after_id = self.root.after(
             self._DIR_SWITCH_DEBOUNCE_MS, lambda g=gen, dd=d: self._start_dir_switch(g, dd))
 
@@ -2078,7 +2102,8 @@ class AssistantApp:
         if gen != self._dir_switch_gen:
             return
         self._dir_switch_after_id = None
-        list_name = self._poc_list_for_direction(d)
+        auto_open = self._auto_open_poc_on_dir()
+        list_name = self._poc_list_for_direction(d) if auto_open else ""
         title = self._dir_title(d)
         # 切换开始：方向选项/执行按钮置灰 + 加载提示；窗口保持可拖动、日志继续滚动
         self._set_dir_switch_ui(True, list_name)
@@ -2096,6 +2121,7 @@ class AssistantApp:
             if path and os.path.exists(path):
                 snap_cfg["excel_path"] = path
             snap_cfg["sheet_name"] = sheet
+            snap_cfg["auto_open_poc_list_on_dir"] = auto_open
             if ep and os.path.exists(ep):
                 snap_cfg["poc_export_path"] = ep
             if rp and self._valid_req_path(rp):
@@ -2103,28 +2129,37 @@ class AssistantApp:
             cache = (self._dir_load_cache or {}).get(d) or {}
             cached_rows = None
             if (cache and (time.time() - float(cache.get("ts") or 0)) <= self._dir_load_reuse_ttl
-                    and cache.get("rows") is not None and not self._page_not_ready_dirs.get(d)):
+                    and cache.get("rows") is not None
+                    and (not auto_open or not self._page_not_ready_dirs.get(d))):
                 cached_rows = cache.get("rows")
         except Exception as e:
             self._log(f"[方向切换] 准备后台加载失败: {type(e).__name__}: {e}")
             self._dir_switching = False
             self._set_dir_switch_ui(False)
             return
-        self._log(f"[方向切换] 后台线程开始：『{title}』→ 目标页面={list_name or '全部出入库（无单一列表页）'}；"
-                  + ("本地清单命中短期缓存，直接复用不重复读表" if cached_rows is not None else "读取本地 Excel 清单")
-                  + "；界面不阻塞")
+        if auto_open:
+            self._log(f"[方向切换] 后台线程开始：『{title}』→ 目标页面={list_name or '全部出入库（无单一列表页）'}；"
+                      + ("本地清单命中短期缓存，直接复用不重复读表" if cached_rows is not None else "读取本地 Excel 清单")
+                      + "；界面不阻塞")
+        else:
+            self._log(f"[方向切换] 后台线程开始：『{title}』读取本地 Excel 清单"
+                      + ("（复用短期缓存）" if cached_rows is not None else "")
+                      + "；仅本地读表，不连接/不导航/不查询 POC；界面不阻塞")
         t = threading.Thread(
             target=self._com_thread(self._dir_switch_worker, "方向切换"),
             args=(gen, d, title, list_name, snap_cfg, cached_rows), daemon=True)
         t.start()
 
     def _dir_switch_worker(self, gen, d, title, list_name, snap_cfg, cached_rows=None):
-        """后台线程：确保 POC 目标列表页就绪（顶部入口按下/选中 + 状态栏 OCR 出现“操作模块:列表名” + 列表加载完成，
-        15 秒超时自动重新激活并重跑三级定位点击、重试 3 次），并读取本地清单。不碰任何 Tk 控件/变量。"""
+        """后台线程：读取本地 Excel 清单。
+        默认只读本地表，不碰 POC；仅当 POC 选项『切换方向时自动打开 POC 列表』已勾选时，
+        才额外把 POC 目标列表页切到前台并做就绪检测（旧联动）。不碰任何 Tk 控件/变量。"""
         t0 = time.time()
+        auto_open = bool(snap_cfg.get("auto_open_poc_list_on_dir", False))
+        poc_skipped = not auto_open
         poc_ok, poc_info, poc_error = True, {}, ""
         entry_warnings = []
-        if list_name:
+        if auto_open and list_name:
             try:
                 from poc_outbound import PocClient, ANCHORS, ListPageNotReadyError
                 rt = dict(snap_cfg.get("runtime") or {})
@@ -2163,6 +2198,7 @@ class AssistantApp:
                 rows_err = f"{type(e).__name__}: {e}"
                 self._log(f"[方向切换] 读取本地清单失败：{rows_err}")
         res = {"gen": gen, "d": d, "title": title, "list_name": list_name,
+               "auto_open": auto_open, "poc_skipped": poc_skipped,
                "poc_ok": poc_ok, "poc_info": poc_info, "poc_error": poc_error,
                "rows": rows, "rows_err": rows_err, "rows_reused": rows_reused,
                "entry_warnings": entry_warnings,
@@ -2171,7 +2207,8 @@ class AssistantApp:
         return res
 
     def _on_dir_switch_done(self, res):
-        """主线程：切换完成收尾（过时的旧选择结果直接丢弃，不覆盖当前方向）。"""
+        """主线程：切换完成收尾（过时的旧选择结果直接丢弃，不覆盖当前方向）。
+        默认仅本地读表：不标记/不拦截 POC 页面未就绪，也不触发任何 POC 比对/连接。"""
         gen = res.get("gen")
         if gen != self._dir_switch_gen:
             self._log(f"[方向切换] 丢弃过时结果：『{res.get('title')}』（代数 {gen} ≠ 最新 {self._dir_switch_gen}）")
@@ -2180,7 +2217,9 @@ class AssistantApp:
         d = res.get("d")
         title = res.get("title") or self._dir_title(d)
         list_name = res.get("list_name") or ""
-        poc_ok = bool(res.get("poc_ok"))
+        auto_open = bool(res.get("auto_open", self._auto_open_poc_on_dir()))
+        poc_skipped = bool(res.get("poc_skipped", not auto_open)) or (not auto_open)
+        poc_ok = True if poc_skipped else bool(res.get("poc_ok"))
         poc_info = res.get("poc_info") or {}
         poc_error = res.get("poc_error") or ""
         rows = res.get("rows")
@@ -2188,14 +2227,21 @@ class AssistantApp:
         elapsed = float(res.get("elapsed") or 0.0)
         self._dir_switch_log.append({
             "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "direction": d, "title": title,
-            "target_page": list_name, "elapsed": elapsed,
-            "retries": int(poc_info.get("retries") or 0),
+            "target_page": list_name if auto_open else "",
+            "elapsed": elapsed,
+            "retries": int(poc_info.get("retries") or 0) if auto_open else 0,
             "ready": bool(poc_ok), "reused": bool(poc_info.get("reused")),
-            "reason": poc_error or poc_info.get("reason") or rows_err,
+            "poc_skipped": bool(poc_skipped),
+            "reason": rows_err if poc_skipped else (poc_error or poc_info.get("reason") or rows_err),
         })
         if len(self._dir_switch_log) > 100:
             self._dir_switch_log = self._dir_switch_log[-100:]
-        if poc_ok:
+        if poc_skipped:
+            # 方向切换不碰 POC：清掉历史遗留的“方向未就绪”标记，避免误拦开始录入
+            self._page_not_ready_dirs.pop(d, None)
+            if rows is not None:
+                self._dir_load_cache[d] = {"ts": time.time(), "rows": rows, "list_name": ""}
+        elif poc_ok:
             self._page_not_ready_dirs.pop(d, None)
             if rows is not None:
                 self._dir_load_cache[d] = {"ts": time.time(), "rows": rows, "list_name": list_name}
@@ -2220,7 +2266,10 @@ class AssistantApp:
                 self._log(f"[方向切换] 刷新清单界面出错: {type(e).__name__}: {e}")
             self._log(f"[方向切换] 完成：『{title}』本地清单 {len(rows)} 条"
                       + ("（复用缓存）" if res.get("rows_reused") else "")
+                      + ("（仅本地读表，未操作 POC）" if poc_skipped else "")
                       + f"；耗时 {elapsed:.2f}s")
+        if poc_skipped:
+            return
         if poc_ok:
             self._log(f"[方向切换] 『{title}』目标页面={list_name or '全部出入库（无单一列表页）'} 就绪 ✔ "
                       f"（等待耗时={elapsed:.2f}s 重试次数={int(poc_info.get('retries') or 0)} 就绪结果=成功）")
@@ -2236,12 +2285,6 @@ class AssistantApp:
                         "建议重新截取该入口（图标+文字）覆盖 templates 目录下同名 png，无需改代码。")
                 except Exception:
                     pass
-            # 兼容原行为：勾选「自动比对 POC」时后台比对已录（不阻塞界面）
-            try:
-                if self.auto_mark_var.get():
-                    self.auto_annotate()
-            except Exception:
-                pass
         else:
             self._log(f"[方向切换] 『{title}』就绪结果=失败：{poc_error}；已中止本次方向任务，禁止开始录入。"
                       f"（目标页面={list_name or '无'} 等待耗时={elapsed:.2f}s 重试次数={int(poc_info.get('retries') or 0)}）")
@@ -2754,8 +2797,10 @@ class AssistantApp:
             self.cfg["auto_connect_poc"] = bool(self.auto_connect_var.get())
             self.cfg["auto_mark_poc"] = bool(self.auto_mark_var.get())
             self.cfg["auto_sync_poc_date"] = bool(self.auto_sync_date_var.get())
+            self.cfg["auto_open_poc_list_on_dir"] = bool(self.auto_open_list_on_dir_var.get())
             self._save_cfg()
             self._log(f"[POC选项] 启动后自动连接 POC={'开' if self.cfg['auto_connect_poc'] else '关'}，"
+                      f"切换方向时自动打开 POC 列表={'开' if self.cfg['auto_open_poc_list_on_dir'] else '关'}，"
                       f"自动比对 POC={'开' if self.cfg['auto_mark_poc'] else '关'}，"
                       f"读取前自动同步 POC 日期={'开' if self.cfg['auto_sync_poc_date'] else '关'}")
         except Exception as e:
@@ -4982,17 +5027,9 @@ class AssistantApp:
             return
         title = self.record_dir.get()
         key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
-        # 方向切换加载中 / 该方向列表页未就绪：禁止开始录入，绝不带未打开页面继续跑
+        # 方向切换加载中禁止开始录入；POC 列表页就绪改为在真正开始录入/比对时由对应流程现场检测（切换方向不再碰 POC）
         if getattr(self, "_dir_switching", False):
-            messagebox.showinfo("正在切换并加载列表页", "方向切换/列表页加载尚未完成，请稍候再开始录入。")
-            return
-        _nr = (getattr(self, "_page_not_ready_dirs", {}) or {}).get(key)
-        if _nr:
-            why = _nr.get("reason") or "列表页未就绪"
-            self._log(f"[开始录入已中止] 方向『{title}』列表页未就绪：{why}")
-            messagebox.showwarning("列表页未就绪，已中止本次方向任务",
-                                   f"方向『{title}』的 POC 列表页未就绪：\n{why}\n\n"
-                                   "已中止本次方向任务。请确认 POC 已打开并登录后，重新点选该方向加载成功再录入。")
+            messagebox.showinfo("正在加载本地清单", "方向切换/本地清单加载尚未完成，请稍候再开始录入。")
             return
         limit = 0
         try:
@@ -5583,7 +5620,7 @@ class AssistantApp:
         # 开单前查重：POC 同方向（领用出库列表）已有同批号单据 → 记为『已完成（已存在单号）』并跳过
         existing_items = []
         try:
-            _ex_rows = client.list_existing_docs("out")
+            _ex_rows = client.list_existing_docs("out", refresh=False)
             _ex_map = {}
             for _r in _ex_rows or []:
                 _ex_map.setdefault(_r.get("batch"), []).append(_r)
@@ -5952,14 +5989,25 @@ class AssistantApp:
             # 开单前强制页面就绪：顶部入口按下/选中 + 状态栏 OCR 出现“操作模块:列表名” + 列表加载完成（行数稳定、查询结束）；
             # 超时自动重开重试 3 次，仍失败明确提示“出库列表页未就绪”并中止本次方向全部任务
             _list_name = str(self.cfg.get("list_window_name") or "原料领用出库列表")
+            _want_sync_date = bool(self.cfg.get("auto_sync_poc_date", True))
+            if _want_sync_date:
+                self._log(f"[日期同步] 手动开始录入：打开『{_list_name}』并先按助手业务日期 {_biz_date} 对齐查询日期"
+                          f"（不使用系统当天日期）…")
+            else:
+                self._log("[日期同步] 『读取前自动同步 POC 日期』未勾选：保持 POC 当前查询日期，不用系统日期覆盖")
             try:
                 _pinfo = client.ensure_list_page(_list_name, timeout=15.0, retries=3,
-                                                 allow_reuse=True, log=self._log, raise_on_fail=True)
+                                                 allow_reuse=True, log=self._log, raise_on_fail=True,
+                                                 sync_date=(_biz_date if _want_sync_date else ""))
                 if _pinfo.get("ok"):
                     self._page_not_ready_dirs.pop("outbound", None)
             except ListPageNotReadyError as e:
-                self._log(f"[出库列表页未就绪] {e}；已中止本次方向任务，不保存任何单据")
-                self._ui(lambda m=str(e): messagebox.showwarning("出库列表页未就绪，已中止本次方向任务", m))
+                if (getattr(e, "info", None) or {}).get("date_sync_failed"):
+                    self._log(f"[出库已中止] {e}；未修改/录入任何单据")
+                    self._ui(lambda m=str(e): messagebox.showerror("POC 日期切换失败", m))
+                else:
+                    self._log(f"[出库列表页未就绪] {e}；已中止本次方向任务，不保存任何单据")
+                    self._ui(lambda m=str(e): messagebox.showwarning("出库列表页未就绪，已中止本次方向任务", m))
                 return
             res = self._process_outbound_docs(client, rows, tag="领用出库")
             ok_n = len(res["success"])
