@@ -2580,6 +2580,8 @@ class PocClient:
         time.sleep(0.3)
         # 填写基础信息：领用部门 / 操作人 / 领用人（UIA AutomationId 自动选，缺项会在保存前拦截）
         self.fill_base_info()
+        # 领用出库单日期默认跟随 POC 当天日期，必须强制写成业务日期并回读断言，否则保存前表头校验必失败
+        self._ensure_outbound_date()
         self._outbound_require_review = True
         self._outbound_review_ok = False
         try:
@@ -2590,6 +2592,26 @@ class PocClient:
             self._outbound_total = 0
             print(f"  [明细] 读取初始记录数失败（按 0 计）：{type(e).__name__}: {e}")
         self._shot("doc_open")
+
+    def _ensure_outbound_date(self):
+        """领用出库单开单后立刻把『日期』(tDate) 写成业务日期并回读断言；
+        不一致/设置失败直接抛错中止本单，不再等到保存前才因表头日期不符失败。"""
+        date = str(getattr(self, "doc_date", "") or "").strip()
+        if not date or not getattr(self, "doc_hwnd", None):
+            return ""
+        import poc_preflight as pf
+        log = self._ensure_log()
+        try:
+            self._force_front(self.doc_hwnd, maximize=False)
+            time.sleep(0.15)
+        except Exception:
+            pass
+        got = pf.ensure_doc_date(self, self.doc_hwnd, date, log)
+        try:
+            self._shot("doc_date")
+        except Exception:
+            pass
+        return got
 
     def _doc_win(self):
         return self.ua.ControlFromHandle(self.doc_hwnd)

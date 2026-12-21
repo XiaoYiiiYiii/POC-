@@ -5405,7 +5405,10 @@ class AssistantApp:
                     self._log("  [需人工补] " + w)
                 missing, values = client.validate_outbound_header()
                 if missing:
-                    detail = "、".join(f"{m}={values.get(m, '') or '空'}" for m in missing)
+                    # 缺字段显示「字段=空/当前值」；日期不一致等已是完整描述的条目原样显示，避免误写成「=空」
+                    detail = "、".join(
+                        (f"{m}={values.get(m, '') or '空'}" if m in values else str(m))
+                        for m in missing)
                     raise RuntimeError(f"出库单表头必填项不完整：{detail}；已禁止保存")
                 self._log("  [表头] " + "，".join(f"{k}={v}" for k, v in values.items() if k != "日期" and v)
                           + f"，日期={values.get('日期', client.doc_date)} 校验通过 ✔")
