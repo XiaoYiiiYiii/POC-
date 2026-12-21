@@ -176,6 +176,14 @@ def _candidate_dirs(cfg: dict) -> list:
     wd = os.path.join(os.path.expanduser("~"), "WPSDrive")
     if os.path.isdir(wd):
         dirs.append(wd)
+    # 助手自动下载的云端最新副本缓存：按修改时间参与“最新可读副本”竞争；
+    # 本地 WPS 同步文件一旦更新得更晚会自动胜出，不会被旧缓存钉死。
+    try:
+        ccd = cloud_cache_dir(create=False)
+        if os.path.isdir(ccd):
+            dirs.append(ccd)
+    except Exception:
+        pass
     seen, out = set(), []
     for d in dirs:
         if d and os.path.isdir(d) and d not in seen:
@@ -304,18 +312,19 @@ def latest_downloaded(cfg: dict) -> str:
     raise FileNotFoundError(f"候选目录里名称含 {pat!r} 的表格均不可读（占位/损坏/锁文件）")
 
 
-def cloud_version(cfg: dict, timeout: int = 6):
-    """匿名解析分享链接，返回云端文件版本 {fver, fsize, fname}；取不到返回 None。
-
-    该接口无需登录票据即可访问；下载直链接口才需要登录态，因此这里只能做
-    版本/大小比对，不能直接代下载最新文件。
-    """
-    import urllib.request
+def _cloud_sid(cfg: dict):
+    """从分享链接解析金山文档分享码；不是 /l/ 链接返回空串。"""
     url = (cfg.get("cloud_url") or "").strip()
     m = re.search(r"/l/([A-Za-z0-9]+)", url)
-    if not m:
+    return m.group(1) if m else ""
+
+
+def cloud_version(cfg: dict, timeout: int = 6):
+    """匿名解析分享链接，返回云端文件版本 {fver, fsize, fname}；取不到返回 None。"""
+    import urllib.request
+    sid = _cloud_sid(cfg)
+    if not sid:
         return None
-    sid = m.group(1)
     api = f"https://drive.kdocs.cn/api/v5/links/{sid}"
     try:
         req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
@@ -325,6 +334,146 @@ def cloud_version(cfg: dict, timeout: int = 6):
         return {"fver": fi.get("fver"), "fsize": fi.get("fsize"), "fname": fi.get("fname")}
     except Exception:
         return None
+
+
+def cloud_cache_dir(create: bool = True) -> str:
+    """本机云端最新副本缓存目录（放在 data/ 下，不覆盖 WPS 同步目录里的文件）。"""
+    try:
+        import poc_paths
+        d = poc_paths.data_path("cloud_cache")
+    except Exception:
+        d = os.path.join(HERE, "data", "cloud_cache")
+    if create:
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+    return d
+
+
+def is_cloud_cache_path(path: str) -> bool:
+    """判断路径是不是助手自己下载的云端最新缓存副本。"""
+    try:
+        base = os.path.abspath(cloud_cache_dir(create=False))
+        return os.path.abspath(path or "").startswith(base + os.sep)
+    except Exception:
+        return False
+
+
+def cloud_cache_meta() -> dict:
+    """读取最近一次云端副本下载记录（fver/fsize/fname/path/saved_at）。"""
+    try:
+        p = os.path.join(cloud_cache_dir(create=False), "_meta.json")
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def cloud_cache_is_current(cv: dict) -> bool:
+    """缓存副本是否已对应云端当前 fver/fsize 且文件可读。"""
+    if not cv or not cv.get("fsize"):
+        return False
+    meta = cloud_cache_meta()
+    p = meta.get("path") or ""
+    if not p or not os.path.exists(p):
+        return False
+    try:
+        if int(meta.get("fsize") or 0) != int(cv.get("fsize") or 0):
+            return False
+        if cv.get("fver") is not None and meta.get("fver") != cv.get("fver"):
+            return False
+    except Exception:
+        return False
+    return bool(_probe_sheets(p))
+
+
+def cloud_download(cfg: dict, fname: str = "", fver=None, expected_size=None,
+                   timeout: int = 30) -> str:
+    """从金山文档分享链接下载最新表格到 data/cloud_cache/（原子替换）。
+
+    匿名下载流程：先取 /api/office/file/<sid>/download 返回的临时 download_url，
+    再下载实体文件；下载后校验 ZIP 文件头与可选字节数，写临时文件成功再替换，
+    绝不修改/覆盖用户 WPS 同步目录里的原文件。失败抛异常由调用方决定是否回退本地。
+    """
+    import urllib.request
+    sid = _cloud_sid(cfg)
+    if not sid:
+        raise ValueError("配置里没有有效的云端分享链接 cloud_url")
+    pat = (cfg.get("excel_name_pattern") or "库存报表").strip()
+    if not fname:
+        cv = cloud_version(cfg, timeout=min(timeout, 8)) or {}
+        fname = cv.get("fname") or ""
+        if expected_size is None:
+            expected_size = cv.get("fsize")
+        if fver is None:
+            fver = cv.get("fver")
+    fname = os.path.basename(fname or "").strip() or (pat + ".xlsx")
+    if pat and pat not in fname:
+        fname = f"{pat}_{fname}"
+    cache_dir = cloud_cache_dir(create=True)
+    dest = os.path.join(cache_dir, fname)
+
+    # 已下载并校验过同一版本就直接复用，避免自动轮询重复下载 3.8MB
+    meta = cloud_cache_meta()
+    if (os.path.exists(dest) and fver is not None and meta.get("fver") == fver
+            and (expected_size is None or int(meta.get("fsize") or 0) == int(expected_size))
+            and _probe_sheets(dest)):
+        return dest
+
+    headers = {"User-Agent": "Mozilla/5.0",
+               "Referer": f"https://www.kdocs.cn/view/l/{sid}"}
+    api = f"https://www.kdocs.cn/api/office/file/{sid}/download"
+    req = urllib.request.Request(api, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        j = json.loads(resp.read().decode("utf-8"))
+    dl = (j.get("download_url") or "").strip()
+    if not dl:
+        raise RuntimeError("云端未返回下载直链（分享链接可能失效或已关闭下载）")
+
+    # 临时文件必须仍以 .xlsx 结尾，否则 openpyxl 会按扩展名拒绝打开
+    tmp = dest + ".part.xlsx"
+    try:
+        req2 = urllib.request.Request(dl, headers={"User-Agent": "Mozilla/5.0",
+                                                   "Referer": f"https://www.kdocs.cn/l/{sid}"})
+        total = 0
+        with urllib.request.urlopen(req2, timeout=timeout) as resp, open(tmp, "wb") as f:
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+                total += len(chunk)
+        if total < 1024:
+            raise RuntimeError(f"下载文件异常（仅 {total} 字节）")
+        with open(tmp, "rb") as f:
+            if f.read(2) != b"PK":
+                raise RuntimeError("下载文件不是有效的 xlsx（缺少 ZIP 文件头）")
+        if expected_size and int(expected_size) != total:
+            # 云端版本在下载期间又变了：先判断 xlsx 是否完整可读，可读则保留并在下轮再拉
+            if not _probe_sheets(tmp):
+                raise RuntimeError(f"下载大小 {total} 与云端 {expected_size} 不一致且文件不可读")
+        if not _probe_sheets(tmp):
+            raise RuntimeError("下载的表格无法被 openpyxl 打开")
+        os.replace(tmp, dest)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+
+    meta = {"fver": fver, "fsize": total, "fname": fname, "path": dest,
+            "saved_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    mp = os.path.join(cache_dir, "_meta.json")
+    mtmp = mp + ".part"
+    try:
+        with open(mtmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(mtmp, mp)
+    except Exception:
+        pass
+    return dest
 
 
 def _resolve_sheet_names(path: str) -> list:

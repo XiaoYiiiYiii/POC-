@@ -266,6 +266,11 @@ class AssistantApp:
         self.cache_usage_lbl = None
         self._run_id = ""
         self._last_auto_clean = 0.0
+        # ---- 云端报表自动同步（匿名下载最新副本到 data/cloud_cache/）----
+        self._cloud_sync_busy = False
+        self._cloud_next_check = 0.0
+        self._cloud_last_warn_key = ""
+        self._cloud_last_ok_key = ""
         self.error_export_dir_var = tk.StringVar(
             value=str(self.cfg.get("error_export_dir") or os.path.join(HERE, "_poc_data", "error_exports")))
         try:
@@ -1869,12 +1874,33 @@ class AssistantApp:
             self._sync_cfg()
 
     def _pull_cloud(self):
-        """重新扫描本地同步目录，取最新可读报表并重读清单。
+        """取云端最新报表并重读清单。
 
-        前置：云端表由 WPS 客户端同步到本地同步文件夹（E 盘 / WPSDrive / 下载目录）。
-        纯脚本无法直连金山文档取最新（需浏览器登录票据，接口 403），因此这里只做
-        本地目录扫描 + 重读，不强制打开浏览器、不要求手动下载。
+        先比对金山文档分享链接的云端版本（fver/fsize）：本地副本落后时直接匿名下载
+        最新 xlsx 到 data/cloud_cache/（不覆盖 WPS 同步目录），再重读；下载失败则回退
+        扫描本地同步目录。不强制打开浏览器、不要求手动下载。
         """
+        try:
+            cv = core.cloud_version(self.cfg, timeout=8)
+            if cv and cv.get("fsize"):
+                fsize = int(cv["fsize"])
+                try:
+                    cur = core.resolve_source_path(self.cfg)
+                    cur_size = os.path.getsize(cur)
+                except Exception:
+                    cur, cur_size = "", 0
+                if cur_size != fsize:
+                    self._log(f"[刷新最新表] 检测到云端报表更新（fver {cv.get('fver')} / {fsize} 字节，"
+                              f"本地 {cur_size} 字节），正在下载最新副本…")
+                    try:
+                        p = core.cloud_download(
+                            self.cfg, fname=cv.get("fname") or "", fver=cv.get("fver"),
+                            expected_size=fsize, timeout=30)
+                        self._log(f"[刷新最新表] 云端最新副本已下载：{p}")
+                    except Exception as e:
+                        self._log(f"[刷新最新表] 云端下载失败（回退本地扫描）: {type(e).__name__}: {e}")
+        except Exception as e:
+            self._log(f"[刷新最新表] 云端版本检查失败（回退本地扫描）: {type(e).__name__}: {e}")
         try:
             f = core.latest_downloaded(self.cfg)
         except Exception as e:
@@ -2304,8 +2330,13 @@ class AssistantApp:
             return
         try:
             p = core.resolve_source_path(self.cfg)
-            self._log(f"数据源：本地副本「{p}」（WPS 表格客户端未打开该表；"
-                      "在 WPS 表格客户端打开库存表后可直读、免下载）")
+            if core.is_cloud_cache_path(p):
+                meta = core.cloud_cache_meta()
+                self._log(f"数据源：云端最新副本「{p}」（自动下载 fver {meta.get('fver', '?')} / "
+                          f"{meta.get('fsize', '?')} 字节，下载于 {meta.get('saved_at', '?')}）")
+            else:
+                self._log(f"数据源：本地副本「{p}」（WPS 表格客户端未打开该表；"
+                          "在 WPS 表格客户端打开库存表后可直读、免下载）")
         except Exception:
             self._log("数据源：WPS 客户端未找到库存表，本地副本也未定位到")
 
@@ -2761,11 +2792,22 @@ class AssistantApp:
         except Exception:
             pass
 
+    def _poc_automation_busy(self):
+        """是否正在执行 POC 录入/补平/回读：忙碌期间不让自动刷新换掉当前清单。"""
+        return bool(getattr(self, "_adjust_running", False)
+                    or getattr(self, "enh_busy", False)
+                    or getattr(self, "_run_watchdog", None) is not None
+                    or getattr(self, "_stock_busy", False))
+
     def _auto_tick(self):
         """定时跨目录取最新可读副本；路径或修改时间变了就自动重读刷新，无需手动点刷新。
-        方向切换（防抖等待/后台加载）期间暂停自动刷新，加载完成后自动恢复。"""
+        同时按自动刷新间隔检查云端版本，发现云端比本地新就自动下载最新副本并重读。
+        方向切换（防抖等待/后台加载）或 POC 任务执行期间暂停自动刷新，结束后自动恢复。"""
         if getattr(self, "_dir_switching", False) or getattr(self, "_dir_switch_after_id", None) is not None:
             self.root.after(1000, self._auto_tick)
+            return
+        if self._poc_automation_busy():
+            self.root.after(max(10, self.auto_interval) * 1000, self._auto_tick)
             return
         if self.auto_var.get():
             try:
@@ -2781,7 +2823,46 @@ class AssistantApp:
                     self.read_list(check_cloud=False, trigger="auto")
             except Exception:
                 pass
+            self._maybe_start_cloud_sync()
         self.root.after(max(10, self.auto_interval) * 1000, self._auto_tick)
+
+    def _maybe_start_cloud_sync(self):
+        """按自动刷新间隔在后台检查云端版本；不阻塞界面、不碰 POC。"""
+        if getattr(self, "_cloud_sync_busy", False) or self._poc_automation_busy():
+            return
+        if not bool(self.cfg.get("cloud_auto_sync", True)):
+            return
+        if not (self.cfg.get("cloud_url") or "").strip():
+            return
+        now = time.time()
+        if now < getattr(self, "_cloud_next_check", 0.0):
+            return
+        self._cloud_next_check = now + max(10, int(self.auto_interval))
+        self._cloud_sync_busy = True
+
+        def _run():
+            try:
+                self._cloud_check_and_pull(manual=False)
+            finally:
+                self._cloud_sync_busy = False
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_cloud_pulled(self, cv, path):
+        """后台下载完云端最新副本后，回主线程切到新副本并重读本地清单。"""
+        try:
+            if self._poc_automation_busy():
+                return
+            self._log(f"[自动刷新] 云端最新报表已下载（fver {cv.get('fver')} / {cv.get('fsize')} 字节），正在重读…")
+            self._src_path = path
+            try:
+                self._last_mtime = os.path.getmtime(path)
+            except Exception:
+                self._last_mtime = 0.0
+            self._follow_latest_sheet()
+            self.read_list(check_cloud=False, trigger="auto")
+            self._cache_src_mtime()
+        except Exception as e:
+            self._log(f"[自动刷新] 应用云端最新副本失败：{e}")
 
     def _on_interval_change(self, *a):
         try:
@@ -2807,19 +2888,51 @@ class AssistantApp:
             self._log(f"保存 POC 选项失败: {e}")
 
     def _check_cloud_freshness(self):
-        """比对本地副本大小与云端版本，本地滞后时明确告警，避免把旧数据当最新。"""
+        """手动读表后的后台云端检查：本地滞后时自动下载云端最新副本并重读，不再只告警。"""
+        if getattr(self, "_cloud_sync_busy", False):
+            return
+        self._cloud_sync_busy = True
         try:
-            p = core.resolve_source_path(self.cfg)
-            local_size = os.path.getsize(p)
-        except Exception:
-            return
-        cv = core.cloud_version(self.cfg)
-        if not cv or not cv.get("fsize"):
-            return
-        if cv["fsize"] != local_size:
-            self._log(f"⚠ 本地副本滞后：云端 fver {cv.get('fver')} / {cv['fsize']} 字节，"
-                      f"本地 {local_size} 字节；当前显示的不是最新，请在 WPS 客户端打开"
-                      f"表格触发同步后再点刷新。")
+            self._cloud_check_and_pull(manual=True)
+        finally:
+            self._cloud_sync_busy = False
+
+    def _cloud_check_and_pull(self, manual=False):
+        try:
+            cfg = dict(self.cfg)
+            cv = core.cloud_version(cfg, timeout=6)
+            if not cv or not cv.get("fsize"):
+                return
+            fver, fsize = cv.get("fver"), int(cv["fsize"])
+            try:
+                cur = core.resolve_source_path(cfg)
+                cur_size = os.path.getsize(cur)
+            except Exception:
+                cur, cur_size = "", 0
+            if core.is_cloud_cache_path(cur):
+                # 当前读的就是云缓存副本：按 fver/fsize 精确判断，版本没变不重复下载
+                if core.cloud_cache_is_current(cv):
+                    return
+            elif cur_size == fsize:
+                # 当前读的是 WPS 本地同步副本且大小已与云端一致：无需下载
+                if getattr(self, "_cloud_last_warn_key", ""):
+                    self._log(f"[自动刷新] 本地副本已与云端一致（fver {fver} / {fsize} 字节）")
+                self._cloud_last_warn_key = ""
+                self._cloud_last_ok_key = f"{fver}:{fsize}"
+                return
+            self._log(f"[自动刷新] 检测到云端报表更新（fver {fver} / {fsize} 字节，"
+                      f"本地 {cur_size} 字节），正在下载最新副本…")
+            p = core.cloud_download(cfg, fname=cv.get("fname") or "", fver=fver,
+                                    expected_size=fsize, timeout=30)
+            self._cloud_last_warn_key = ""
+            self._cloud_last_ok_key = f"{fver}:{fsize}"
+            self._ui(lambda cv=cv, p=p: self._on_cloud_pulled(cv, p))
+        except Exception as e:
+            key = str(cv.get("fver")) if isinstance(locals().get("cv"), dict) else ""
+            if key != getattr(self, "_cloud_last_warn_key", ""):
+                self._cloud_last_warn_key = key
+                self._log(f"⚠ 云端报表更新但自动下载失败（{type(e).__name__}: {e}）；"
+                          "当前仍显示本地旧副本，请点『刷新最新表』重试。")
 
     def _owner_text(self, x):
         d = self.direction.get()
