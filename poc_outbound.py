@@ -548,6 +548,18 @@ class PocClient:
                 self.on_heartbeat()
         except Exception:
             pass
+        # 看门狗在暂停前请求“重新激活窗口 + 重连接口”：在主线程（STA）重绑 UIA 句柄
+        wd = getattr(self, "_watchdog", None)
+        if wd is not None and getattr(wd, "need_reconnect", False):
+            wd.need_reconnect = False
+            try:
+                h = int(getattr(self.main, "NativeWindowHandle", 0) or 0) or int(wd._hwnd() or 0)
+                if h:
+                    self.main = self.ua.ControlFromHandle(h)
+                    self._force_front(h, maximize=True)
+                    time.sleep(0.2)
+            except Exception:
+                pass
         chk = self.pause_check or self.health_check
         if chk is not None:
             r = chk()

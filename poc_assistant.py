@@ -238,6 +238,19 @@ class AssistantApp:
         self.tune_cap_var = tk.StringVar(value=str(_atcfg.get("cap", 3.00)))
         self.tune_step_var = tk.StringVar(value=str(_atcfg.get("step", 0.05)))
         self.tune_upstep_var = tk.StringVar(value=str(_atcfg.get("up_step", 0.20)))
+        # ---- POC 看门狗（分级探测 + 忙碌自动恢复）设置 ----
+        _wdcfg = dict(self.cfg.get("watchdog") or {})
+        self.wd_msg_timeout_var = tk.StringVar(value=str(int(_wdcfg.get("msg_timeout_ms") or 5000)))
+        self.wd_busy_wait_var = tk.StringVar(value=str(float(_wdcfg.get("busy_wait_sec") or 45)))
+        self.wd_probe_interval_var = tk.StringVar(value=str(float(_wdcfg.get("probe_interval_sec") or 2.0)))
+        self.wd_confirm_count_var = tk.StringVar(value=str(int(_wdcfg.get("confirm_count") or 3)))
+        self.wd_recover_retries_var = tk.StringVar(
+            value=str(int(_wdcfg.get("recover_retries") if _wdcfg.get("recover_retries") is not None else 2)))
+        self.wd_auto_dismiss_var = tk.BooleanVar(value=bool(_wdcfg.get("auto_dismiss_popup", True)))
+        self.poc_health_var = tk.StringVar(value="")
+        self._last_run_progress_text = ""
+        self._watchdog_busy_text = ""
+        self._last_wd_busy_log = ""
         self.log_retention_var = tk.StringVar(value=str(int(self.cfg.get("log_retention_days") or 30)))
         self.log_auto_clean_var = tk.BooleanVar(value=bool(self.cfg.get("log_auto_clean", True)))
         self.shot_retention_var = tk.StringVar(value=str(int(self.cfg.get("shot_retention_days") or 7)))
@@ -326,6 +339,12 @@ class AssistantApp:
         self.cache_usage_lbl = ttk.Label(logbar2, textvariable=self.cache_usage_var, foreground="#1f6f3f")
         self.cache_usage_lbl.pack(side="left")
         ttk.Button(logbar2, text="打开缓存目录", command=self._on_open_cache_dir).pack(side="right", padx=(4, 0))
+        # 状态栏：POC 忙碌等待 / 当前进度 / 暂停摘要（始终可见，与日志口径一致）
+        pocbar = ttk.Frame(logf)
+        pocbar.pack(fill="x", padx=6, pady=(2, 0))
+        self.poc_health_lbl = ttk.Label(pocbar, textvariable=self.poc_health_var, foreground="#b35c00",
+                                        font=("Microsoft YaHei UI", 9, "bold"))
+        self.poc_health_lbl.pack(side="left")
         logrow = ttk.Frame(logf)
         logrow.pack(fill="both", expand=True, padx=6, pady=4)
         self.log = tk.Text(logrow, height=6, wrap="word", state="disabled", font=("Consolas", 9))
@@ -399,6 +418,26 @@ class AssistantApp:
         ttk.Label(tunef, text="默认 最小0.30 / 最大3.00 / 步长0.05 / 失败+0.20；冷启动用保守默认值，跑顺后自动收窄并记住每步成功率与稳定控件定位方式。",
                   foreground="#666", wraplength=860, justify="left").grid(
             row=2, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 6))
+
+        # ---- POC 看门狗（分级探测 + 忙碌自动恢复） ----
+        wdf = ttk.LabelFrame(parent, text="POC 看门狗（消息超时先分级探测，不直接判死；忙碌/加载慢进入等待恢复，期间不点击）")
+        wdf.pack(fill="x", **pad)
+        ttk.Label(wdf, text="消息超时(毫秒):").grid(row=0, column=0, sticky="e", padx=(8, 4), pady=6)
+        ttk.Entry(wdf, textvariable=self.wd_msg_timeout_var, width=8).grid(row=0, column=1, sticky="w", pady=6)
+        ttk.Label(wdf, text="忙碌等待上限(秒):").grid(row=0, column=2, sticky="e", padx=(12, 4), pady=6)
+        ttk.Entry(wdf, textvariable=self.wd_busy_wait_var, width=8).grid(row=0, column=3, sticky="w", pady=6)
+        ttk.Label(wdf, text="探测间隔(秒):").grid(row=0, column=4, sticky="e", padx=(12, 4), pady=6)
+        ttk.Entry(wdf, textvariable=self.wd_probe_interval_var, width=6).grid(row=0, column=5, sticky="w", pady=6)
+        ttk.Label(wdf, text="连续探测次数:").grid(row=1, column=0, sticky="e", padx=(8, 4), pady=6)
+        ttk.Entry(wdf, textvariable=self.wd_confirm_count_var, width=8).grid(row=1, column=1, sticky="w", pady=6)
+        ttk.Label(wdf, text="恢复重试次数:").grid(row=1, column=2, sticky="e", padx=(12, 4), pady=6)
+        ttk.Entry(wdf, textvariable=self.wd_recover_retries_var, width=8).grid(row=1, column=3, sticky="w", pady=6)
+        ttk.Checkbutton(wdf, text="识别到模态弹窗(保存确认/错误提示/审核警告)时自动点『确定/是/关闭』",
+                        variable=self.wd_auto_dismiss_var).grid(row=1, column=4, columnspan=2, sticky="w", padx=(12, 8), pady=6)
+        ttk.Label(wdf, text="默认 消息超时5000ms / 忙碌上限45秒 / 每2秒探测一次 / 连续3次才进入忙碌等待 / 恢复重试2次；"
+                            "进程消失或窗口句柄失效才立即暂停，持续超上限仍无响应才判定真异常（暂停前先重新激活窗口并重连接口）。",
+                  foreground="#666", wraplength=880, justify="left").grid(
+            row=2, column=0, columnspan=6, sticky="w", padx=8, pady=(0, 6))
 
         # ---- 日志 / 缓存自动清理 ----
         logf2 = ttk.LabelFrame(parent, text="日志与截图缓存管理（按日期归档，只清截图/日志，不碰进度文件与 POC 配置）")
@@ -484,6 +523,19 @@ class AssistantApp:
         except Exception:
             messagebox.showwarning("提示", "磁盘占用上限必须是大于 0 的数字（MB）。")
             return
+        try:
+            wd_msg = int(float(self.wd_msg_timeout_var.get().strip() or "5000"))
+            wd_busy = float(self.wd_busy_wait_var.get().strip() or "45")
+            wd_intv = float(self.wd_probe_interval_var.get().strip() or "2.0")
+            wd_cnt = int(float(self.wd_confirm_count_var.get().strip() or "3"))
+            wd_retry = int(float(self.wd_recover_retries_var.get().strip() or "2"))
+            if not (500 <= wd_msg <= 60000 and 5 <= wd_busy <= 300 and 0.2 <= wd_intv <= 10
+                    and 1 <= wd_cnt <= 10 and 0 <= wd_retry <= 5):
+                raise ValueError
+        except Exception:
+            messagebox.showwarning("提示", "看门狗参数不合法：消息超时 500~60000 毫秒；忙碌等待 5~300 秒；"
+                                           "探测间隔 0.2~10 秒；连续探测 1~10 次；恢复重试 0~5 次。")
+            return
         fo = dict(self.cfg.get("fixed_outbound") or {})
         fo.update({"operator": op, "receiver": rc, "max_rows_per_doc": mr})
         self.cfg["fixed_outbound"] = fo
@@ -496,6 +548,11 @@ class AssistantApp:
         self.cfg["auto_archive_before_delete"] = bool(self.auto_archive_var.get())
         self.cfg["cache_limit_mb"] = cache_limit
         self.cfg["error_export_dir"] = self.error_export_dir_var.get().strip()
+        self.cfg["watchdog"] = {
+            "msg_timeout_ms": wd_msg, "busy_wait_sec": wd_busy, "probe_interval_sec": wd_intv,
+            "confirm_count": wd_cnt, "recover_retries": wd_retry,
+            "auto_dismiss_popup": bool(self.wd_auto_dismiss_var.get()),
+        }
         try:
             core.save_config(dict(self.cfg, sheet_name=""))
             if self._adaptive_mod is not None:
@@ -503,10 +560,14 @@ class AssistantApp:
             self.set_status_var.set(
                 f"已保存：操作人={op}，领用人={rc}，单张行数上限={mr} 条；"
                 f"调速 下限={floor}s/上限={cap}s/步长={step}s/失败+{up_step}s；"
+                f"看门狗 超时{wd_msg}ms/忙碌等待{wd_busy:g}s/间隔{wd_intv:g}s/连续{wd_cnt}次/恢复{wd_retry}次/"
+                f"自动处理弹窗={'开' if self.cfg['watchdog']['auto_dismiss_popup'] else '关'}；"
                 f"自动清理={'开' if self.cfg['log_auto_clean'] else '关'}（日志{days}天/成功截图{shot_days}天/"
                 f"失败截图{fail_days}天/最近{keep_runs}次），上限{cache_limit:g}MB")
             self._log(f"[助手设置] 已保存 操作人={op} 领用人={rc} 单张行数上限={mr}；"
                       f"自适应 下限={floor} 上限={cap} 步长={step} 失败加档={up_step}；"
+                      f"看门狗 超时={wd_msg}ms 忙碌等待={wd_busy}s 探测间隔={wd_intv}s 连续探测={wd_cnt}次 "
+                      f"恢复重试={wd_retry}次 自动处理弹窗={self.cfg['watchdog']['auto_dismiss_popup']}；"
                       f"自动清理={self.cfg['log_auto_clean']} 日志{days}天 成功截图{shot_days}天 "
                       f"失败截图{fail_days}天 保留最近{keep_runs}次 先归档={self.cfg['auto_archive_before_delete']} "
                       f"上限={cache_limit}MB")
@@ -3953,23 +4014,192 @@ class AssistantApp:
                 lst.pop(i)
                 return
 
-    def _start_client_watchdog(self, client, timeout_sec: float = 180.0):
-        """给 PocClient 挂 POC 看门狗：无响应/进程消失/长时间不刷新 → pause_check 抛 PocPauseError。"""
+    def _watchdog_settings(self) -> dict:
+        try:
+            cfg = getattr(self, "cfg", None) or {}
+            if self._resume_mod is not None and hasattr(self._resume_mod, "watchdog_config"):
+                return self._resume_mod.watchdog_config(cfg)
+        except Exception:
+            pass
+        return {"msg_timeout_ms": 5000, "busy_wait_sec": 45.0, "probe_interval_sec": 2.0,
+                "confirm_count": 3, "recover_retries": 2, "auto_dismiss_popup": True}
+
+    def _on_watchdog_status(self, text: str):
+        """看门狗线程回调：忙碌等待期间在状态栏显示『POC 忙碌中，已等待 X 秒』；恢复后还原进度文本。"""
+        text = str(text or "")
+        def _apply():
+            self._watchdog_busy_text = text
+            try:
+                if text:
+                    self.poc_health_var.set(f"⏳ {text}")
+                else:
+                    self.poc_health_var.set(self._last_run_progress_text or "")
+            except Exception:
+                pass
+        self._ui(_apply)
+
+    def _on_watchdog_recover(self, hwnd, attempt: int = 1):
+        """看门狗判定真异常前请求的恢复尝试：重新激活 POC 主窗（只用 win32，不跨线程碰 UIA）。"""
+        try:
+            import win32gui
+            import win32con
+            h = int(hwnd or 0)
+            if h and win32gui.IsWindow(h):
+                if win32gui.IsIconic(h):
+                    win32gui.ShowWindow(h, win32con.SW_RESTORE)
+                try:
+                    win32gui.ShowWindow(h, win32con.SW_SHOW)
+                except Exception:
+                    pass
+                try:
+                    win32gui.BringWindowToTop(h)
+                except Exception:
+                    pass
+                try:
+                    win32gui.SetForegroundWindow(h)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _attach_watchdog(self, client, timeout_sec: float = 180.0):
+        """按助手设置创建并挂上看门狗：分级探测 + 忙碌自动恢复 + 弹窗自动处理。"""
         if self._resume_mod is None:
             return None
+        wc = self._watchdog_settings()
+        wd = self._resume_mod.RunWatchdog(
+            lambda: getattr(getattr(client, "main", None), "NativeWindowHandle", 0) or 0,
+            timeout_sec=timeout_sec, log=self._log,
+            msg_timeout_ms=wc["msg_timeout_ms"], busy_wait_sec=wc["busy_wait_sec"],
+            probe_interval_sec=wc["probe_interval_sec"], confirm_count=wc["confirm_count"],
+            recover_retries=wc["recover_retries"], auto_dismiss_popup=wc["auto_dismiss_popup"],
+            status_cb=self._on_watchdog_status, recover_cb=self._on_watchdog_recover).start()
+        wd.touch()
+        client.on_heartbeat = wd.touch
+        client.pause_check = wd.check
+        client.health_check = client.pause_check
+        client._watchdog = wd
+        self._run_watchdog = wd
+        self._log(f"[POC看门狗] 已启动：消息超时={wc['msg_timeout_ms']}ms 忙碌等待上限={wc['busy_wait_sec']:g}s "
+                  f"探测间隔={wc['probe_interval_sec']:g}s 连续探测={wc['confirm_count']}次 "
+                  f"恢复重试={wc['recover_retries']}次 自动处理弹窗={'开' if wc['auto_dismiss_popup'] else '关'}")
+        return wd
+
+    def _start_client_watchdog(self, client, timeout_sec: float = 180.0):
+        """给 PocClient 挂 POC 看门狗（分级探测 + 忙碌自动恢复）。"""
         try:
-            wd = self._resume_mod.RunWatchdog(
-                lambda: getattr(getattr(client, "main", None), "NativeWindowHandle", 0) or 0,
-                timeout_sec=timeout_sec, log=self._log).start()
-            wd.touch()
-            client.on_heartbeat = wd.touch
-            client.pause_check = lambda: wd.reason
-            client.health_check = client.pause_check
-            self._run_watchdog = wd
-            return wd
+            return self._attach_watchdog(client, timeout_sec)
         except Exception as e:
             self._log(f"[看门狗] 启动失败（继续执行）: {e}")
             return None
+
+    def _set_progress_status(self, text: str):
+        """更新常驻状态栏（忙碌等待期间不覆盖忙碌提示，恢复后再还原）。"""
+        self._last_run_progress_text = str(text or "")
+        if getattr(self, "_watchdog_busy_text", ""):
+            return
+        try:
+            self._ui(lambda t=str(text): self.poc_health_var.set(t))
+        except Exception:
+            pass
+
+    def _refresh_progress_status(self, tp, prefix: str = "进度") -> str:
+        if tp is None or not getattr(tp, "data", None):
+            return ""
+        try:
+            cur = (tp.data or {}).get("current") or {}
+            text = f"{prefix}：{tp.progress_line()}"
+            if cur.get("step"):
+                text += f"；当前步骤：{cur['step']}"
+        except Exception:
+            text = ""
+        self._set_progress_status(text)
+        return text
+
+    def _pause_shot(self, batch: str, reason: str) -> str:
+        """真异常暂停时截取 POC 全屏（含可能的弹窗）到失败截图目录，并登记到本次失败截屏清单。"""
+        d = self._log_dir()
+        path = ""
+        try:
+            lm = getattr(self, "_log_manager", None)
+            if lm is not None:
+                path = lm.capture_failure_shot(batch, reason, log_dir=d, poc_hwnd=0,
+                                               prefix="暂停全屏", run_id=getattr(self, "_run_id", "") or None)
+                lm.append_error_event(f"[暂停] 批号={batch} 原因={reason} 全屏截图={path or '(截屏失败)'}", log_dir=d)
+            else:
+                from PIL import ImageGrab
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                safe_b = re.sub(r'[\\/:*?"<>|\s]+', "_", str(batch or "未知"))[:40]
+                safe_r = re.sub(r'[\\/:*?"<>|\s]+', "_", str(reason or ""))[:40]
+                path = os.path.join(d, f"暂停全屏_{stamp}_{safe_b}_{safe_r}.png")
+                ImageGrab.grab().save(path)
+        except Exception as e:
+            path = ""
+            try:
+                self._log(f"  [暂停全屏截图失败] {type(e).__name__}: {e}")
+            except Exception:
+                pass
+        if path:
+            try:
+                with self._run_ctx_lock:
+                    if path not in self._run_fail_shots:
+                        self._run_fail_shots.append(path)
+            except Exception:
+                pass
+        return path
+
+    def _pause_report(self, tp, err, flow_label: str, fallback_rows: int = 0, wd=None) -> dict:
+        """真异常暂停统一报告：全屏截图 + 进度/下一步/当前步骤/弹窗文字（日志与弹窗口径一致）。"""
+        reason = str(getattr(err, "reason", err) or "")
+        wd = wd if wd is not None else getattr(self, "_run_watchdog", None)
+        popup = dict(getattr(wd, "last_popup", None) or {}) if wd is not None else {}
+        pop_text = str(popup.get("text") or popup.get("title") or "")
+        if tp is not None:
+            try:
+                sm = tp.summary()
+                cur = (tp.data or {}).get("current") or {}
+            except Exception:
+                sm, cur = {}, {}
+        else:
+            sm, cur = {}, {}
+        total = int(sm.get("total", fallback_rows) or fallback_rows or 0)
+        done = int(sm.get("done", 0) or 0)
+        entered = int(sm.get("entered", 0) or 0)
+        processed = int(sm.get("processed", done + entered) or 0)
+        failed = int(sm.get("failed", 0) or 0)
+        next_batch = str(sm.get("next_batch") or "")
+        step = str(cur.get("step") or "")
+        batch = str(cur.get("batch_no") or next_batch or "批量")
+        try:
+            if tp is not None:
+                tp.mark_paused(reason)
+        except Exception:
+            pass
+        shot = self._pause_shot(batch, f"POC异常暂停：{reason}")
+        brief = (f"已完成 {processed} 条 / 共 {total} 条（已保存单据 {done} 条，已录入待保存 {entered} 条，"
+                 f"失败 {failed} 条）；下一条批号：{next_batch or '—'}")
+        log_line = (f"[{flow_label}已暂停] {reason}；{brief}；当前步骤：{step or '—'}；"
+                    f"弹窗文字：{pop_text or '无'}；暂停全屏截图：{shot or '(截屏失败)'}；断点已保存，重启后可续跑。")
+        msg = (f"检测到 POC 真异常，已暂停（不再硬点）：\n{reason}\n\n"
+               f"弹窗文字：{pop_text or '无'}\n"
+               f"进度：{brief}\n"
+               f"当前步骤：{step or '—'}\n"
+               f"暂停全屏截图：{shot or '(截屏失败)'}\n\n"
+               "断点进度已保存，重启助手可续跑。")
+        try:
+            self._log(log_line)
+        except Exception:
+            pass
+        try:
+            self._last_run_progress_text = f"⏸ {flow_label}已暂停：{brief}；当前步骤：{step or '—'}"
+            self._watchdog_busy_text = ""
+            self._ui(lambda t=self._last_run_progress_text: self.poc_health_var.set(t))
+        except Exception:
+            pass
+        return {"log": log_line, "msg": msg, "brief": brief, "shot": shot,
+                "next_batch": next_batch, "processed": processed, "total": total,
+                "done": done, "entered": entered, "failed": failed, "step": step,
+                "popup_text": pop_text}
 
     def _stop_client_watchdog(self, wd=None):
         try:
@@ -4095,19 +4325,13 @@ class AssistantApp:
             client.doc_date = biz_date
             self._log(f"[补平] POC 连接成功，业务日期={client.doc_date}，"
                       f"保存={rt['save_document']} 审核={rt['approve_document']}")
-            # 看门狗：POC 进程消失 / 窗口无响应 / 长时间不刷新 → 立即暂停不硬点，进度已逐条落盘
-            if self._resume_mod is not None:
-                try:
-                    _wd = self._resume_mod.RunWatchdog(
-                        lambda: getattr(getattr(client, "main", None), "NativeWindowHandle", 0) or 0,
-                        timeout_sec=180.0, log=self._log).start()
-                    _wd.touch()
-                    client.on_heartbeat = _wd.touch
-                    client.pause_check = lambda: _wd.reason
-                    client.health_check = client.pause_check
-                    self._run_watchdog = _wd
-                except Exception as _e:
-                    self._log(f"[看门狗] 启动失败（继续执行）: {_e}")
+            # 看门狗：分级探测 + 忙碌等待自动恢复（进程消失/句柄失效/长时间无响应才暂停）
+            _wd = self._start_client_watchdog(client)
+            if tp is not None:
+                _sm0 = tp.summary()
+                if _sm0.get("done") or _sm0.get("entered"):
+                    self._log(f"[断点续跑] 跳过已完成 {_sm0['done']} 条、本次待执行 {total - _sm0['done']} 条"
+                              + (f"（其中已录入待保存 {_sm0['entered']} 条将重新录入）" if _sm0.get("entered") else ""))
 
             def _check_one(it, got):
                 wb = client._norm_batch(it["batch_no"])
@@ -4263,8 +4487,15 @@ class AssistantApp:
                         seq += 1
                         msg_i = f"补平中… {seq}/{total}  {tag} {item['batch_no']} {item['pieces']}件"
                         self._ui(lambda s=msg_i: self.adj_stat.set(s))
+                        if tp is not None:
+                            try:
+                                tp.set_step(f"{tag}第 {i}/{len(chunk)} 条（总 {seq}/{total}）：{item['batch_no']}",
+                                            batch_no=item.get("batch_no", ""))
+                            except Exception:
+                                pass
                         self._log(f"  {tag} {i}/{len(chunk)}（总 {seq}/{total}）："
                                   f"{item['batch_no']} {item['pieces']} 件 / {item['weight']} kg")
+                        self._refresh_progress_status(tp, prefix="补平进度")
                         # 2.1) 确保单据窗已打开；3 次重试仍失败 → 这一条标失败跳过，继续下一条
                         try:
                             _ensure_doc(kind, item)
@@ -4285,6 +4516,15 @@ class AssistantApp:
                         try:
                             if client.add_adjust_detail(item):   # 内含 件数>0 重量>0 断言
                                 ok_items.append(item)
+                                # 明细已录入并逐格回读：立即写断点（阶段=已录入待保存 + 已完成计数）
+                                if tp is not None:
+                                    try:
+                                        tid = item.get("_task_id")
+                                        if tid is not None:
+                                            tp.mark_entered(tid, step=f"{tag}已录入第 {i}/{len(chunk)} 条（待保存）")
+                                    except Exception:
+                                        pass
+                                self._refresh_progress_status(tp, prefix="补平进度")
                             else:
                                 _fail_item(kind, item, "POC 存货参照未唯一匹配，已跳过，请人工核实")
                         except Exception as e:
@@ -4390,6 +4630,9 @@ class AssistantApp:
                                           + (f"（单号 {no}）" if no else "")
                                           + ("（件数0·按重量调减）" if x.get("weight_only") else ""))
                         all_ok_items.extend(ok_items)
+                        if tp is not None:
+                            self._log(f"[补平进度] {tp.progress_line()}")
+                        self._refresh_progress_status(tp, prefix="补平进度")
                     try:
                         client.close_adjust_doc()
                     except Exception:
@@ -4503,20 +4746,9 @@ class AssistantApp:
             tb = traceback.format_exc()
             _pause_cls = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
             if _pause_cls is not None and isinstance(e, _pause_cls):
-                # POC 无响应/进程消失/长时间不刷新：不硬点，立即暂停；已完成的已落盘，重启可续跑
-                sm = tp.summary() if tp is not None else {}
-                x_done = sm.get("done", 0)
-                x_total = sm.get("total", total)
-                self._log(f"[补平已暂停] {e.reason}；进度已保存至第 {x_done} 条（共 {x_total} 条），重启后可续跑。"
-                          f"当前未完成条目保持『待执行』。")
-                if tp is not None:
-                    try:
-                        tp.save()
-                    except Exception:
-                        pass
-                msgp = (f"检测到 POC 异常，已立即暂停（不硬点）：\n{e.reason}\n\n"
-                        f"进度已保存至第 {x_done} 条（已完成 {x_done} 条 / 共 {x_total} 条）。\n"
-                        "重启后可续跑：重新打开助手会提示『从断点继续 / 只重跑失败条目 / 重新开始』。")
+                # POC 真异常（进程消失/句柄失效/持续超过忙碌等待上限）：暂停；全屏截图 + 进度口径与日志一致
+                rep = self._pause_report(tp, e, "补平", fallback_rows=total)
+                msgp = rep["msg"] + "\n\n重启后可续跑：重新打开助手会提示『从断点继续 / 只重跑失败条目 / 重新开始』。"
                 self._ui(lambda m=msgp: messagebox.showwarning("已暂停，进度已保存", m))
                 return
             why = ""
@@ -4741,6 +4973,10 @@ class AssistantApp:
 
     # ---------- 录入 ----------
     def start_run(self):
+        try:
+            self._resume_task_date = ""     # 全新开始录入，不沿用上次断点任务日期
+        except Exception:
+            pass
         if not self.rows:
             messagebox.showinfo("提示", "请先读取清单")
             return
@@ -5383,7 +5619,24 @@ class AssistantApp:
             self._log(f"  [防重] 查询领用出库已有单据失败（继续，但不能保证无重复）: {type(e).__name__}: {e}")
         if not rows:
             return {"success": [], "failed": [], "docs": [], "existing": existing_items, "aborted": False}
+        # 断点进度：续跑前清掉上一轮未保存草稿的『已录入待保存』标记（这些条目需重新录入），并打印跳过/待执行
+        if tp is not None:
+            try:
+                _ids = [it.get("_task_id") for it in rows if it.get("_task_id") is not None]
+                if _ids:
+                    tp.clear_entered(_ids)
+                _smx = tp.summary()
+                self._log(f"[断点续跑] 跳过已完成 {_smx['done']} 条、本次待执行 {len(rows)} 条（共 {_smx['total']} 条）")
+                self._refresh_progress_status(tp, prefix="出库进度")
+            except Exception:
+                pass
         max_rows = self._outbound_max_rows()
+        if tp is not None:
+            try:
+                tp.set_step(f"准备开单：本次待执行 {len(rows)} 条", batch_no=rows[0].get("batch_no", ""))
+                self._refresh_progress_status(tp, prefix="出库进度")
+            except Exception:
+                pass
         if max_rows <= 0 or max_rows >= len(rows):
             chunks = [list(rows)]
         else:
@@ -5398,6 +5651,12 @@ class AssistantApp:
         for ci, chunk in enumerate(chunks, 1):
             part = f"{tag}单第{ci}/{len(chunks)}张" if len(chunks) > 1 else f"{tag}单"
             self._log(f"===== {part}：{len(chunk)} 条 =====")
+            if tp is not None:
+                try:
+                    tp.set_step(f"开单并填写表头：{part}（{len(chunk)} 条）", batch_no=chunk[0].get("batch_no", ""))
+                    self._refresh_progress_status(tp, prefix="出库进度")
+                except Exception:
+                    pass
             try:
                 self._log("已连接 POC，导航到出库列表并开单…")
                 client.open_new_outbound()
@@ -5415,6 +5674,14 @@ class AssistantApp:
                 ok_items = []
                 for i, item in enumerate(chunk, 1):
                     idx_all += 1
+                    _step_txt = (f"录入第 {i}/{len(chunk)} 条（总计第 {idx_all}/{len(rows)} 条）："
+                                 f"{item['batch_no']}")
+                    if tp is not None:
+                        try:
+                            tp.set_step(_step_txt, batch_no=item.get("batch_no", ""))
+                            self._refresh_progress_status(tp, prefix="出库进度")
+                        except Exception:
+                            pass
                     self._log(f"录入第 {i}/{len(chunk)} 条（第 {idx_all}/{len(rows)} 条）："
                               f"{item['batch_no']} {item['pieces']} 件 / {item.get('weight')} kg")
                     if progress_cb:
@@ -5424,6 +5691,16 @@ class AssistantApp:
                             pass
                     client.enter_one(item, i)
                     ok_items.append(item)
+                    # 该行已录入并逐格回读确认：立即原子写入断点（阶段=已录入待保存 + 已完成计数/下一步）
+                    if tp is not None:
+                        try:
+                            tid = item.get("_task_id")
+                            if tid is not None:
+                                tp.mark_entered(tid, step=f"已录入第 {idx_all}/{len(rows)} 条（待保存）：{item['batch_no']}")
+                            self._log(f"[出库进度] {tp.progress_line()}")
+                            self._refresh_progress_status(tp, prefix="出库进度")
+                        except Exception:
+                            pass
             except ListPageNotReadyError as e:
                 # 列表页掉线/未就绪：立即中止本次方向全部剩余任务，不带未打开页面继续跑
                 self._log(f"[{part} 已中止] {e}；后续单据不再执行")
@@ -5510,6 +5787,13 @@ class AssistantApp:
             ftr = rev.get("footer", (None, None))
             self._log(f"[整单复核通过] {part} 行数={len(ok_items)} 合计={dpcs}件/{dwt}kg "
                       f"底部合计OCR={ftr[0]}件/{ftr[1]}kg 逐行回读全部一致 ✔")
+            if tp is not None:
+                try:
+                    tp.set_step(f"{part} 整单复核通过（{len(ok_items)} 行/{dpcs}件/{dwt}kg），准备保存",
+                                batch_no=ok_items[0].get("batch_no", "") if ok_items else "")
+                    self._refresh_progress_status(tp, prefix="出库进度")
+                except Exception:
+                    pass
             try:
                 client.save()
             except Exception as e:
@@ -5542,6 +5826,24 @@ class AssistantApp:
                       f"合计={dpcs}件/{dwt}kg 逐行回读校验=通过"
                       + (f"（拆单第{ci}/{len(chunks)}张）" if len(chunks) > 1 else "")
                       + ("（未勾保存草稿，仅停留草稿）" if not client.cfg["save_document"] else ""))
+            # 保存成功并回读单号后：立即逐条把状态/已完成条数/单号/当前步骤原子写入断点（不等审核）
+            if tp is not None:
+                try:
+                    for it in ok_items:
+                        tid = it.get("_task_id")
+                        if tid is not None:
+                            tp.mark_done(tid, doc_no=doc_no or "", note="已保存单据，待审核/已完成")
+                    tp.set_step(f"{part} 已保存并回读单号={doc_no or '(未读到)'}（{len(ok_items)} 行/{dpcs}件/{dwt}kg）",
+                                batch_no=ok_items[0].get("batch_no", "") if ok_items else "", doc_no=doc_no or "")
+                    self._log(f"[出库进度] {tp.progress_line()}")
+                    self._refresh_progress_status(tp, prefix="出库进度")
+                except Exception:
+                    pass
+            if tp is not None:
+                try:
+                    tp.set_step(f"{part} 审核单据：{doc_no or '(未读到)'}", doc_no=doc_no or "")
+                except Exception:
+                    pass
             try:
                 client.approve()
                 if client.cfg.get("approve_document"):
@@ -5577,6 +5879,12 @@ class AssistantApp:
                             tp.mark_done(tid, doc_no=doc_no or "")
                     except Exception:
                         pass
+            if tp is not None:
+                try:
+                    self._log(f"[出库进度] {tp.progress_line()}")
+                    self._refresh_progress_status(tp, prefix="出库进度")
+                except Exception:
+                    pass
             success.extend(ok_items)
             try:
                 client.close_doc()
@@ -5587,12 +5895,23 @@ class AssistantApp:
 
     def _run_outbound(self, rows):
         self._begin_run_tracking("领用出库")
+        # 续跑沿用断点任务里的业务日期（重启后助手页签可能已变，不能跟着变）
+        _resume_date = str(getattr(self, "_resume_task_date", "") or "").strip()
+        _cur_sheet_date = ""
+        try:
+            _cur_sheet_date = self._target_date()
+        except Exception:
+            pass
+        _biz_date = _resume_date or _cur_sheet_date
+        if _resume_date:
+            self._log(f"[断点续跑] 业务日期沿用断点任务日期={_resume_date}"
+                      + (f"（助手当前页签={_cur_sheet_date}）" if _cur_sheet_date and _cur_sheet_date != _resume_date else ""))
         # 断点续跑：若调用方未预设进度（例如直接调用），先按条拆任务落盘
         if getattr(self, "_run_progress", None) is None or not getattr(self._run_progress, "data", None):
             try:
                 if self._resume_mod is not None:
                     tp = self._resume_mod.TaskProgress()
-                    date = self._target_date()
+                    date = _biz_date
                     wh = self._task_warehouse()
                     tp.create_run("outbound", "领用出库", rows, action="领用出库",
                                   warehouse=wh, date=date,
@@ -5618,22 +5937,18 @@ class AssistantApp:
             client.attach()
             client.page_log = self._log
             try:
-                client.doc_date = self._target_date()
+                client.doc_date = _biz_date or self._target_date()
             except Exception:
                 pass
-            # 看门狗：POC 无响应/进程消失/长时间不刷新 → 立即暂停，不硬点
-            if self._resume_mod is not None:
-                try:
-                    _wd = self._resume_mod.RunWatchdog(
-                        lambda: getattr(getattr(client, "main", None), "NativeWindowHandle", 0) or 0,
-                        timeout_sec=180.0, log=self._log).start()
-                    _wd.touch()
-                    client.on_heartbeat = _wd.touch
-                    client.pause_check = lambda: _wd.reason
-                    client.health_check = client.pause_check
-                    self._run_watchdog = _wd
-                except Exception as _e:
-                    self._log(f"[看门狗] 启动失败（继续执行）: {_e}")
+            # 看门狗：分级探测 + 忙碌等待自动恢复（不再一超时就暂停）
+            _wd = self._start_client_watchdog(client)
+            if tp is not None:
+                _sm0 = tp.summary()
+                if _sm0.get("done") or _sm0.get("entered"):
+                    self._log(f"[断点续跑] 跳过已完成 {_sm0['done']} 条、本次待执行 {len(rows)} 条"
+                              + (f"（另有已录入待保存 {_sm0['entered']} 条，未保存草稿需重新录入）"
+                                 if _sm0.get("entered") else ""))
+                self._refresh_progress_status(tp, prefix="出库进度")
             # 开单前强制页面就绪：顶部入口按下/选中 + 状态栏 OCR 出现“操作模块:列表名” + 列表加载完成（行数稳定、查询结束）；
             # 超时自动重开重试 3 次，仍失败明确提示“出库列表页未就绪”并中止本次方向全部任务
             _list_name = str(self.cfg.get("list_window_name") or "原料领用出库列表")
@@ -5666,17 +5981,8 @@ class AssistantApp:
         except Exception as e:
             _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
             if _pc is not None and isinstance(e, _pc):
-                sm = tp.summary() if tp is not None else {}
-                self._log(f"[出库已暂停] {e.reason}；进度已保存至第 {sm.get('done', 0)} 条（共 {sm.get('total', len(rows))} 条），"
-                          "未完成条目保持『待执行』，重启后可续跑。")
-                if tp is not None:
-                    try:
-                        tp.save()
-                    except Exception:
-                        pass
-                msgp = (f"检测到 POC 异常，已立即暂停（不硬点）：\n{e.reason}\n\n"
-                        f"进度已保存至第 {sm.get('done', 0)} 条（已完成 {sm.get('done', 0)} 条 / 共 "
-                        f"{sm.get('total', len(rows))} 条）。\n重启后可续跑。")
+                rep = self._pause_report(tp, e, "出库", fallback_rows=len(rows), wd=_wd)
+                msgp = rep["msg"]
                 self._ui(lambda m=msgp: messagebox.showwarning("已暂停，进度已保存", m))
             else:
                 self._log(f"录入出错: {e}")
@@ -5687,6 +5993,10 @@ class AssistantApp:
                 if _wd is not None:
                     _wd.stop()
                 self._run_watchdog = None
+            except Exception:
+                pass
+            try:
+                self._resume_task_date = ""
             except Exception:
                 pass
             self.root.after(0, lambda: self.run_btn.configure(state="normal"))
@@ -5778,10 +6088,11 @@ class AssistantApp:
             frm.pack(fill="both", expand=True)
             ttk.Label(frm, text=f"上次任务「{d.get('title') or d.get('flow') or '任务'}」尚未全部完成",
                       font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
-            ttk.Label(frm, text=f"已完成 {sm['done']} 条 / 共 {sm['total']} 条"
-                                f"（失败 {sm['failed']} 条，待执行 {sm['pending']} 条；"
-                                f"更新于 {d.get('updated') or '—'}）",
-                      foreground="#1f4f8f").pack(anchor="w", pady=(6, 10))
+            ttk.Label(frm, text=f"已完成 {sm['processed']} 条 / 共 {sm['total']} 条"
+                                f"（已保存单据 {sm['done']} 条，已录入待保存 {sm.get('entered', 0)} 条，"
+                                f"失败 {sm['failed']} 条，待执行 {sm['pending']} 条；"
+                                f"下一条批号：{sm.get('next_batch') or '—'}；更新于 {d.get('updated') or '—'}）",
+                      foreground="#1f4f8f", wraplength=560, justify="left").pack(anchor="w", pady=(6, 10))
             ttk.Label(frm, text=f"续跑前请确认：\n"
                                 f"  ① POC 已打开并已登录\n"
                                 f"  ② 日期已切到目标值：{exp_date}\n"
@@ -5804,8 +6115,9 @@ class AssistantApp:
             ttk.Button(btns, text="重新开始",
                        command=lambda: _go("restart", True)).pack(side="left", padx=(0, 8))
             ttk.Button(btns, text="稍后处理（保留进度）", command=dlg.destroy).pack(side="right")
-            self._log(f"[断点续跑] 检测到未完成任务：已完成 {sm['done']}/{sm['total']} 条，"
-                      f"失败 {sm['failed']}，待执行 {sm['pending']}；已弹出续跑选项")
+            self._log(f"[断点续跑] 检测到未完成任务：已完成 {sm['processed']}/{sm['total']} 条"
+                      f"（已保存单据 {sm['done']}，已录入待保存 {sm.get('entered', 0)}），"
+                      f"失败 {sm['failed']}，待执行 {sm['pending']}，下一条批号={sm.get('next_batch') or '—'}；已弹出续跑选项")
         except Exception as e:
             try:
                 self._log(f"[断点续跑] 启动检查异常: {type(e).__name__}: {e}")
@@ -5843,6 +6155,25 @@ class AssistantApp:
                                        "检测到 POC 登录窗口：请先完成登录，再回来续跑。\n进度已保留。")
                 self._log("[断点续跑] POC 尚未登录，续跑取消，进度保留")
                 return
+            # 续跑前重新探测 POC 状态：进程/窗口句柄是否有效、是否被残留弹窗挡住（自动处理）、是否响应
+            try:
+                if hasattr(self._resume_mod, "probe_poc_before_resume"):
+                    pinfo = self._resume_mod.probe_poc_before_resume(poc_h, log=self._log, cfg=self.cfg)
+                else:
+                    pinfo = {"ok": True, "reason": "", "popup": None}
+            except Exception as _pe:
+                pinfo = {"ok": False, "reason": f"续跑前探测异常：{type(_pe).__name__}: {_pe}", "popup": None}
+            if not pinfo.get("ok"):
+                self._log(f"[断点续跑] 续跑前 POC 状态探测未通过：{pinfo.get('reason')}；续跑取消，进度保留")
+                messagebox.showwarning("续跑前确认未通过",
+                                       f"{pinfo.get('reason') or 'POC 状态异常'}\n\n"
+                                       "请确认 POC 已打开并响应后再续跑。\n进度已保留，不会丢失。")
+                return
+            _pp = pinfo.get("popup") or {}
+            if _pp:
+                self._log(f"[断点续跑] 续跑前残留弹窗已处理/探测：{( _pp.get('text') or _pp.get('title') or '')[:120]}"
+                          f"（自动点击={_pp.get('button') if _pp.get('handled') else '未处理'}）")
+            self._log("[断点续跑] 续跑前探测通过：POC 进程正常、窗口句柄有效、窗口响应正常、无未处理残留弹窗")
             cur_date = ""
             try:
                 cur_date = self._target_date() if (self.sheet_var.get() or self.cfg.get("_resolved_sheet")) else ""
@@ -5857,6 +6188,18 @@ class AssistantApp:
             if not messagebox.askyesno("续跑前确认", tip):
                 return
             self._log(f"[断点续跑] 用户确认 POC 已登录、日期={exp_date}、仓库={exp_wh}，开始续跑 {len(tasks)} 条（flow={flow}, mode={mode}）")
+            try:
+                cur_wh = self._task_warehouse()
+                if exp_wh and cur_wh and exp_wh != cur_wh:
+                    self._log(f"[断点续跑] ⚠ 断点任务仓库={exp_wh} 与助手当前仓库={cur_wh} 不一致，请确认 POC 已切到任务仓库")
+            except Exception:
+                pass
+            try:
+                _smr = tp.summary()
+                self._log(f"[断点续跑] 跳过已完成 {_smr['done']} 条、本次待执行 {len(tasks)} 条"
+                          + (f"（另有已录入待保存 {_smr['entered']} 条未保存，将重新录入）" if _smr.get("entered") else ""))
+            except Exception:
+                pass
             self._run_progress = tp
             self._resume_flow_extra = data.get("extra") or {}
             # 还原保存/审核开关
@@ -5882,6 +6225,7 @@ class AssistantApp:
                 return
             rows = [t["item"] for t in tasks]
             if flow == "outbound":
+                self._resume_task_date = exp_date
                 self._begin_run_tracking("领用出库(续跑)")
                 self.run_btn.configure(state="disabled")
                 threading.Thread(target=self._com_thread(self._run_outbound, "出库续跑"),
