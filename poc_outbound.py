@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+import threading
 
 from adaptive_tuner import AdaptiveTuner
 
@@ -49,6 +50,14 @@ except Exception:
 
 DEFAULT_CFG = _cfg_path("poc_outbound_config.json")
 DEBUG_DIR = os.path.join(HERE, "debug_shots")
+
+
+class ListPageNotReadyError(RuntimeError):
+    """POC 目标列表页未就绪（页面标题/表格加载/查询状态未通过就绪检测）。
+    info 里带 目标页面/等待耗时/重试次数/就绪结果/原因，供日志与弹窗明确提示。"""
+    def __init__(self, message: str, info: dict = None):
+        super().__init__(message)
+        self.info = dict(info or {})
 
 
 def _tuned_step(key: str):
@@ -731,20 +740,26 @@ class PocClient:
         return self._wait(lambda: self._find_child(title) is not None, timeout)
 
     def _find_mdi_child(self, name: str):
-        target = None
+        """在主窗 UIA 树找 MDI 子窗：先精确标题匹配，再包含式匹配（页面标题含目标列表名）。"""
+        exact = None
+        partial = None
         def walk(ctrl, depth=0):
-            nonlocal target
-            if depth > 8 or target:
+            nonlocal exact, partial
+            if depth > 8 or exact:
                 return
             try:
-                if ctrl.ControlTypeName == "WindowControl" and ctrl.Name == name:
-                    target = ctrl; return
+                if ctrl.ControlTypeName == "WindowControl":
+                    nm = (ctrl.Name or "").strip()
+                    if nm == name:
+                        exact = ctrl; return
+                    if partial is None and name and name in nm:
+                        partial = ctrl
                 for ch in ctrl.GetChildren():
                     walk(ch, depth + 1)
             except Exception:
                 pass
         walk(self.main)
-        return target
+        return exact or partial
 
     def _find_child_hwnd(self, title: str):
         """按标题取窗口句柄：优先在主窗 UIA 树内找 MDI 子窗（先精确、再包含式模糊匹配，
@@ -818,6 +833,272 @@ class PocClient:
             child.SetActive(); time.sleep(self._step())
         else:
             raise RuntimeError(f"未配置导航图标: {list_name}")
+
+    # ---- 列表页就绪检测（页面标题含目标名 + 表格行数稳定 + 查询结束） ----
+    _LIST_PAGE_READY = {}          # list_name -> {"ts": 成功就绪时间, "rows": 行数, "hwnd": 句柄}
+    _LIST_PAGE_CACHE_LOCK = threading.Lock()
+    LIST_PAGE_READY_TTL = 120.0    # 同一次运行内短时间切回可直接复用，不重复查询
+    LIST_PAGE_READY_TIMEOUT = 15.0
+    LIST_PAGE_READY_RETRIES = 3
+
+    def _list_query_state(self, child):
+        """探测列表页查询状态：返回 (query_enabled: True/False/None, busy_text: str)。
+        查询按钮不可用或页面出现『正在查询/加载中/请稍候』文字都视为查询未结束。"""
+        q_enabled = None
+        busy_text = ""
+
+        def walk(x, d=0):
+            nonlocal q_enabled, busy_text
+            if d > 12 or busy_text:
+                return
+            try:
+                nm = (x.Name or "").strip()
+                ct = x.ControlTypeName
+                if ct == "ButtonControl" and nm in ("查询", "搜索"):
+                    try:
+                        en = bool(x.IsEnabled)
+                    except Exception:
+                        en = True
+                    # 同页可能有多个按钮，只要『查询』按钮不可用就判定查询中
+                    q_enabled = en if q_enabled is None else (q_enabled and en)
+                elif ct in ("TextControl", "PaneControl"):
+                    if any(k in nm for k in ("正在查询", "查询中", "正在加载", "加载中", "请稍候")):
+                        busy_text = nm
+                        return
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(child)
+        return q_enabled, busy_text
+
+    def _count_list_rows(self, child) -> int:
+        """数列表网格当前行号种类（不复制数据，只判断加载是否稳定）。"""
+        rns = set()
+
+        def walk(x, d=0):
+            if d > 14:
+                return
+            try:
+                if x.ControlTypeName == "DataItemControl":
+                    m = re.match(r"^(.+?)\s*row\s*(\d+)\s*$", (x.Name or "").strip())
+                    if m:
+                        rns.add(int(m.group(2)))
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(child)
+        return len(rns)
+
+    def _list_page_probe(self, list_name: str) -> dict:
+        """单次就绪探测：标题包含目标列表名 + 句柄有效 + 查询状态结束 + 当前行数。"""
+        child = self._find_mdi_child(list_name)
+        if child is None:
+            return {"found": False, "title": "", "rows": None, "query_enabled": None,
+                    "busy_text": "", "reason": f"页面标题未找到『{list_name}』"}
+        try:
+            hwnd = child.NativeWindowHandle
+            title = (child.Name or "").strip()
+        except Exception:
+            return {"found": False, "title": "", "rows": None, "query_enabled": None,
+                    "busy_text": "", "reason": "页面窗口句柄失效"}
+        if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
+            return {"found": False, "title": title, "rows": None, "query_enabled": None,
+                    "busy_text": "", "reason": "页面窗口句柄失效"}
+        if list_name not in title:
+            return {"found": True, "title": title, "rows": None, "query_enabled": None,
+                    "busy_text": "", "reason": f"页面标题不符：当前『{title}』不含『{list_name}』"}
+        q_enabled, busy_text = self._list_query_state(child)
+        rows = self._count_list_rows(child)
+        return {"found": True, "title": title, "rows": rows, "query_enabled": q_enabled,
+                "busy_text": busy_text, "hwnd": hwnd, "reason": ""}
+
+    def _wait_list_page_ready(self, list_name: str, timeout: float = None, log=None):
+        """在 timeout 内轮询等待：标题含目标列表名、查询结束（查询按钮可用且无查询中文字）、
+        行数连续 3 次一致（稳定）。返回 (ok, reason, info)。"""
+        log = log or (lambda m: None)
+        timeout = float(self.LIST_PAGE_READY_TIMEOUT if timeout is None else timeout)
+        t0 = time.time()
+        last_count = None
+        stable = 0
+        last_reason = "等待页面出现"
+        last_info = {}
+        while time.time() - t0 < timeout:
+            try:
+                pr = self._list_page_probe(list_name)
+            except Exception as e:
+                pr = {"found": False, "rows": None, "reason": f"探测异常：{type(e).__name__}: {e}"}
+            last_info = pr
+            if not pr.get("found"):
+                last_reason = pr.get("reason") or "页面未出现"
+                stable, last_count = 0, None
+            elif pr.get("reason"):
+                last_reason = pr["reason"]
+                stable, last_count = 0, None
+            elif pr.get("busy_text"):
+                last_reason = f"查询未结束（{pr['busy_text']}）"
+                stable, last_count = 0, None
+            elif pr.get("query_enabled") is False:
+                last_reason = "查询未结束（查询按钮不可用）"
+                stable, last_count = 0, None
+            else:
+                cnt = pr.get("rows")
+                if last_count is not None and cnt == last_count:
+                    stable += 1
+                else:
+                    stable = 0
+                last_count = cnt
+                if stable >= 2:
+                    return True, "", {"rows": cnt, "title": pr.get("title", ""),
+                                      "elapsed": round(time.time() - t0, 3)}
+                last_reason = f"行数未稳定（当前 {cnt} 条，连续 {stable + 1} 次一致）"
+            # 自适应轮询 0.35s；校验类固定节奏，不被压缩
+            time.sleep(0.35)
+        return False, last_reason or "就绪检测超时", {
+            "rows": last_count, "title": (last_info or {}).get("title", ""),
+            "elapsed": round(time.time() - t0, 3)}
+
+    def _ensure_log(self):
+        """页面就绪日志输出：优先走助手 _log（写界面+日期目录日志），没有时 print。"""
+        lg = getattr(self, "page_log", None)
+        return lg if callable(lg) else print
+
+    def _invalidate_list_page_cache(self, list_name: str = None):
+        try:
+            with PocClient._LIST_PAGE_CACHE_LOCK:
+                if list_name:
+                    PocClient._LIST_PAGE_READY.pop(list_name, None)
+                else:
+                    PocClient._LIST_PAGE_READY.clear()
+        except Exception:
+            pass
+
+    def _try_reuse_list_page(self, list_name: str, ttl: float, log=None) -> dict:
+        """短时间已成功就绪的列表页：只要 MDI 子窗仍存在且句柄有效，切回前台即可复用，
+        不重复点导航/不重复查询。返回 info 或 None。"""
+        log = log or (lambda m: None)
+        if ttl <= 0:
+            return None
+        with PocClient._LIST_PAGE_CACHE_LOCK:
+            rec = dict(PocClient._LIST_PAGE_READY.get(list_name) or {})
+        if not rec:
+            return None
+        age = time.time() - float(rec.get("ts") or 0)
+        if age < 0 or age > float(ttl):
+            return None
+        t0 = time.time()
+        child = self._find_mdi_child(list_name)
+        if child is None:
+            return None
+        try:
+            hwnd = child.NativeWindowHandle
+            alive = bool(hwnd) and ctypes.windll.user32.IsWindow(hwnd)
+        except Exception:
+            alive = False
+        if not alive:
+            return None
+        time.sleep(0.05)
+        pr = self._list_page_probe(list_name)
+        if pr.get("reason") or pr.get("query_enabled") is False or pr.get("busy_text"):
+            return None
+        # 切回该页签并置前，让用户/后续开单操作落在正确页面（不点查询）
+        try:
+            self._force_front(hwnd, maximize=False)
+            child.SetActive()
+            time.sleep(0.15)
+        except Exception:
+            pass
+        elapsed = round(time.time() - t0, 3)
+        info = {"ok": True, "list_name": list_name, "reused": True, "attempts": 1,
+                "retries": 0, "elapsed": elapsed, "rows": pr.get("rows"),
+                "reason": "", "title": pr.get("title", ""), "cache_age": round(age, 1),
+                "ttl": ttl}
+        log(f"[页面切换] 目标页面={list_name} 等待耗时={elapsed:.2f}s 重试次数=0 就绪结果=成功（复用 {age:.1f}s 前已就绪页面，跳过重复查询）")
+        return info
+
+    def ensure_list_page(self, list_name: str, timeout: float = None, retries: int = None,
+                         allow_reuse: bool = True, reuse_ttl: float = None,
+                         log=None, raise_on_fail: bool = True) -> dict:
+        """确保 POC 目标列表页就绪：标题含目标列表名 + 表格加载完成（行数稳定）+ 查询状态结束。
+        未就绪时自动导航/重新打开该页面并重试；仍失败抛 ListPageNotReadyError（带 info）。
+        每次切换/重试都把 目标页面/等待耗时/重试次数/就绪结果 写入日志。
+        allow_reuse=True 时，同一次运行短时间切回已就绪页面直接复用、不重复查询。"""
+        log = log or self._ensure_log()
+        timeout = float(self.LIST_PAGE_READY_TIMEOUT if timeout is None else timeout)
+        retries = int(self.LIST_PAGE_READY_RETRIES if retries is None else retries)
+        retries = max(0, retries)
+        ttl = float(self.LIST_PAGE_READY_TTL if reuse_ttl is None else reuse_ttl)
+        t_all = time.time()
+        if allow_reuse and ttl > 0:
+            reused = self._try_reuse_list_page(list_name, ttl, log=log)
+            if reused is not None:
+                return reused
+        max_attempts = retries + 1
+        last_reason = ""
+        retries_done = 0
+        last_elapsed = 0.0
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                retries_done = attempt - 1
+            t_att = time.time()
+            try:
+                # 重试时先把未就绪/超时的目标页签关掉，再重新导航打开一张干净的页面
+                if attempt > 1:
+                    old = self._find_mdi_child(list_name)
+                    if old is not None:
+                        try:
+                            h = old.NativeWindowHandle
+                            if h:
+                                ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)
+                                time.sleep(0.5)
+                        except Exception:
+                            pass
+                self._force_front(self.main.NativeWindowHandle, maximize=True)
+                time.sleep(0.15)
+                self.navigate_to(list_name)
+                # 切回旧页签不会自动重查：点一次【查询】刷新；查询状态由就绪检测判断结束
+                self._click_list_query(list_name, wait=0.15)
+                ok, reason, det = self._wait_list_page_ready(list_name, timeout=timeout, log=log)
+                last_elapsed = round(time.time() - t_att, 3)
+                if ok:
+                    with PocClient._LIST_PAGE_CACHE_LOCK:
+                        PocClient._LIST_PAGE_READY[list_name] = {
+                            "ts": time.time(), "rows": det.get("rows"),
+                            "hwnd": self._find_mdi_child(list_name).NativeWindowHandle
+                            if self._find_mdi_child(list_name) is not None else 0,
+                        }
+                    info = {"ok": True, "list_name": list_name, "reused": False,
+                            "attempts": attempt, "retries": retries_done,
+                            "elapsed": round(time.time() - t_all, 3),
+                            "last_attempt_elapsed": last_elapsed,
+                            "rows": det.get("rows"), "title": det.get("title", ""),
+                            "reason": "", "timeout": timeout, "ttl": ttl}
+                    log(f"[页面切换] 目标页面={list_name} 等待耗时={info['elapsed']:.2f}s "
+                        f"重试次数={retries_done} 就绪结果=成功（第{attempt}/{max_attempts}次，行数={det.get('rows')}）")
+                    return info
+                last_reason = reason
+                log(f"[页面就绪] 目标页面={list_name} 第{attempt}/{max_attempts}次未就绪（等待 {last_elapsed:.2f}s）：{reason}")
+            except Exception as e:
+                last_elapsed = round(time.time() - t_att, 3)
+                last_reason = f"{type(e).__name__}: {e}"
+                log(f"[页面就绪] 目标页面={list_name} 第{attempt}/{max_attempts}次异常（等待 {last_elapsed:.2f}s）：{last_reason}")
+            if attempt < max_attempts:
+                log(f"[页面切换] 目标页面={list_name} 超时/未就绪，自动重新打开该页面并重试（第 {attempt}/{retries} 次重试）…")
+                time.sleep(0.4)
+        total_elapsed = round(time.time() - t_all, 3)
+        info = {"ok": False, "list_name": list_name, "reused": False,
+                "attempts": max_attempts, "retries": retries_done,
+                "elapsed": total_elapsed, "reason": last_reason,
+                "timeout": timeout, "retries_allowed": retries}
+        log(f"[页面切换] 目标页面={list_name} 等待耗时={total_elapsed:.2f}s "
+            f"重试次数={retries_done} 就绪结果=失败（{last_reason}）")
+        if raise_on_fail:
+            prefix = "出库列表页未就绪" if ("出库" in list_name) else "入库列表页未就绪"
+            msg = (f"{prefix}：{list_name}（等待 {timeout:.0f}s × {max_attempts} 次，重试 {retries_done} 次仍失败；"
+                   f"原因：{last_reason}）。已中止本次方向的任务，禁止带未打开页面继续执行。")
+            raise ListPageNotReadyError(msg, info=info)
+        return info
 
     # ---- 填写出库单基础信息（全部按 UIA AutomationId 操作，不依赖固定屏幕坐标） ----
     # 领用出库单据窗字段：key=(AutomationId, 中文名, 默认值)
@@ -1330,6 +1611,12 @@ class PocClient:
             except Exception:
                 pass
         time.sleep(0.6)
+        # 子窗全关后页面就绪缓存失效
+        try:
+            with PocClient._LIST_PAGE_CACHE_LOCK:
+                PocClient._LIST_PAGE_READY.clear()
+        except Exception:
+            pass
         # 若弹了“是否保存草稿”确认框，选『不保存/否』，避免卡住
         self._discard_confirm_if_any()
 
@@ -1337,8 +1624,10 @@ class PocClient:
         """只关闭残留单据窗/弹窗，保留已打开的列表页签（不清空工作区）。
         白名单=配置导航图标里的列表名 + 当前 LIST_NAME；其余 MDI 子窗（单据窗、残留弹窗）关闭。"""
         icons = (self.full_cfg or {}).get("anchors", {}).get("nav", {}).get("icons", {})
-        keep = set(icons.keys())
-        keep.add(getattr(self, "LIST_NAME", None))
+        keep = {k for k in icons.keys() if k}
+        for k in (getattr(self, "LIST_NAME", None), (self.cfg or {}).get("list_window_name")):
+            if k:
+                keep.add(k)
         children = []
 
         def walk(c, d=0):
@@ -1354,8 +1643,9 @@ class PocClient:
                 pass
         walk(self.main)
         for ch in children:
-            name = ch.Name or ""
-            if name in keep:
+            name = (ch.Name or "").strip()
+            # 页面标题可能带日期/后缀：只要包含任一列表名就保留，避免把预加载好的列表页签关掉
+            if any(k == name or (k in name) for k in keep):
                 continue  # 保留列表页签
             try:
                 hwnd = ch.NativeWindowHandle
@@ -2079,14 +2369,19 @@ class PocClient:
     def open_new_outbound(self):
         self._t_sleep("open_doc")
         list_name = self.cfg["list_window_name"]
-        # 先关闭 POC 里所有残留的列表/旧单据/弹窗，避免占用新增入口
-        self._close_all_mdi_children()
-        # 主窗强制最大化并置前：自绘菜单/工具栏只在前台无遮挡时坐标点击才命中
+        # 只关闭残留单据窗/弹窗，保留已打开的列表页签（方向切换预加载的列表页可直接复用）
+        self._close_doc_windows()
+        # 主窗强制最大化并置前：自绘菜单/工具栏只在前台无遮挡时点击才命中
         self._force_front(self.main.NativeWindowHandle, maximize=True)
-        self.navigate_to(list_name)
+        # 强校验：列表页就绪（标题含列表名 + 行数稳定 + 查询结束）后才允许开单；
+        # 未就绪自动重开并重试，仍失败抛 ListPageNotReadyError，绝不带未打开页面继续
+        self.ensure_list_page(list_name, timeout=self.LIST_PAGE_READY_TIMEOUT,
+                              retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=True,
+                              log=self._ensure_log(), raise_on_fail=True)
         child = self._find_mdi_child(list_name)
         if child is None:
-            raise RuntimeError(f"未打开『{list_name}』页面")
+            raise ListPageNotReadyError(f"未打开『{list_name}』页面：出库列表页未就绪",
+                                        info={"list_name": list_name, "ok": False, "reason": "页面未找到"})
         self._force_front(child.NativeWindowHandle, maximize=False)
         time.sleep(0.3)
 
@@ -3198,7 +3493,9 @@ class PocClient:
             self.doc_hwnd = None
             try:
                 self._close_doc_windows()
-                self.navigate_to(list_name)
+                self.ensure_list_page(list_name, timeout=self.LIST_PAGE_READY_TIMEOUT,
+                                      retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=True,
+                                      log=self._ensure_log(), raise_on_fail=True)
                 child = self._find_mdi_child(list_name)
                 if child is None:
                     for _ in range(16):
@@ -3826,14 +4123,13 @@ class PocClient:
         is_in = kind == "inbound"
         list_name = "原料其它入库列表" if is_in else "原料其它出库列表"
         try:
-            self.navigate_to(list_name)
-            time.sleep(0.8)
+            self.ensure_list_page(list_name, timeout=self.LIST_PAGE_READY_TIMEOUT,
+                                  retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=False,
+                                  log=self._ensure_log(), raise_on_fail=True)
             child = self._find_mdi_child(list_name)
             if child is not None:
                 self._force_front(child.NativeWindowHandle, maximize=False)
-                time.sleep(0.3)
-            # 已打开的列表页签切回来不会自动重查：必须点一次【查询】，否则读到空列表/旧数据
-            self._click_list_query(list_name)
+                time.sleep(0.2)
             rows = self._list_doc_rows_for(list_name)
         except Exception as e:
             print(f"  [防重] 读取 {list_name} 失败: {type(e).__name__}: {e}")
@@ -3866,16 +4162,19 @@ class PocClient:
             list_name = "原料其它出库列表"
         else:
             list_name = str(self.cfg.get("list_window_name") or "原料领用出库列表")
+        # 先确保列表页就绪（含标题/行数稳定/查询结束）；未就绪抛 ListPageNotReadyError 中止，不读空列表
+        self.ensure_list_page(list_name, timeout=self.LIST_PAGE_READY_TIMEOUT,
+                              retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=not refresh,
+                              log=self._ensure_log(), raise_on_fail=True)
         try:
-            self.navigate_to(list_name)
-            time.sleep(0.8)
             child = self._find_mdi_child(list_name)
             if child is not None:
                 self._force_front(child.NativeWindowHandle, maximize=False)
-                time.sleep(0.3)
-            if refresh:
-                self._click_list_query(list_name)
+                time.sleep(0.2)
+            # ensure 内已点过【查询】并等待「行数稳定 + 查询结束」；这里不再重复查询
             rows = self._list_doc_rows_for(list_name)
+        except ListPageNotReadyError:
+            raise
         except Exception as e:
             print(f"  [查重] 读取 {list_name} 失败: {type(e).__name__}: {e}")
             return []
@@ -3902,13 +4201,13 @@ class PocClient:
         import pyautogui
         list_name = "原料其它入库列表" if kind == "inbound" else "原料其它出库列表"
         doc_title = "原料入库-其他" if kind == "inbound" else "原料出库-其他"
-        self.navigate_to(list_name)
-        time.sleep(1.0)
+        self.ensure_list_page(list_name, timeout=self.LIST_PAGE_READY_TIMEOUT,
+                              retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=False,
+                              log=self._ensure_log(), raise_on_fail=True)
         child = self._find_mdi_child(list_name)
         if child is not None:
             self._force_front(child.NativeWindowHandle, maximize=False)
-            time.sleep(0.4)
-        self._click_list_query(list_name)
+            time.sleep(0.2)
         rows = self._list_doc_rows_for(list_name)
         details, seen = [], set()
         for r in rows:
@@ -4048,10 +4347,13 @@ class PocInboundClient(PocClient):
         self._force_front(self.main.NativeWindowHandle, maximize=True)
         time.sleep(0.4)
 
-        self.navigate_to(self.LIST_NAME)
+        self.ensure_list_page(self.LIST_NAME, timeout=self.LIST_PAGE_READY_TIMEOUT,
+                              retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=True,
+                              log=self._ensure_log(), raise_on_fail=True)
         child = self._find_mdi_child(self.LIST_NAME)
         if child is None:
-            raise RuntimeError(f"未打开『{self.LIST_NAME}』列表页")
+            raise ListPageNotReadyError(f"未打开『{self.LIST_NAME}』列表页：入库列表页未就绪",
+                                        info={"list_name": self.LIST_NAME, "ok": False, "reason": "页面未找到"})
         self._force_front(child.NativeWindowHandle, maximize=False)
         time.sleep(0.4)
 
@@ -5162,10 +5464,13 @@ class PocTransferClient(PocInboundClient):
         self._force_front(self.main.NativeWindowHandle, maximize=True)
         time.sleep(0.4)
 
-        self.navigate_to(self.LIST_NAME)
+        self.ensure_list_page(self.LIST_NAME, timeout=self.LIST_PAGE_READY_TIMEOUT,
+                              retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=True,
+                              log=self._ensure_log(), raise_on_fail=True)
         child = self._find_mdi_child(self.LIST_NAME)
         if child is None:
-            raise RuntimeError(f"未打开『{self.LIST_NAME}』列表页")
+            raise ListPageNotReadyError(f"未打开『{self.LIST_NAME}』列表页：列表页未就绪",
+                                        info={"list_name": self.LIST_NAME, "ok": False, "reason": "页面未找到"})
         self._force_front(child.NativeWindowHandle, maximize=False)
         time.sleep(0.4)
 

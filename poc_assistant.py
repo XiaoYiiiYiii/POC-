@@ -135,6 +135,17 @@ class AssistantApp:
         self.direction = tk.StringVar(value="inbound_mixed")
         # 开始录入的“录入类型”下拉（采购+调拨入库 / 采购入库 / 领用出库 / 调拨入库），与单据方向单选联动
         self.record_dir = tk.StringVar(value="采购+调拨入库")
+        # ---- 方向切换：防抖 / 后台加载 / 加载提示 / 列表页复用缓存 ----
+        self._dir_radios = {}             # key -> Radiobutton 控件引用
+        self._dir_switch_after_id = None  # 防抖定时器
+        self._dir_switch_gen = 0          # 递增代数：旧选择/旧线程结果作废
+        self._dir_switching = False       # 正在切换（含防抖等待/后台加载），期间暂停自动刷新
+        self._dir_switch_loading_var = tk.StringVar(value="")
+        self.dir_loading_lbl = None
+        self._dir_load_cache = {}         # key -> {"ts", "rows", "list_name"} 同一次运行短期复用
+        self._page_not_ready_dirs = {}    # key -> {"reason", "ts"} 页面未就绪禁止开单
+        self._dir_load_reuse_ttl = 60.0   # 本地清单短期复用秒数
+        self._dir_switch_log = []         # 最近切换日志摘要（测试/排查用）
         # 清单块顺序：in_first 入库在上 / out_first 出库在上
         self.order_var = tk.StringVar(value="in_first")
         # 自动刷新：定时重读本地文件，文件被 WPS 同步更新后自动刷新界面
@@ -509,8 +520,13 @@ class AssistantApp:
         top = ttk.LabelFrame(parent, text="单据方向")
         top.pack(fill="x", **pad)
         for key, title in core.DIRECTIONS.items():
-            ttk.Radiobutton(top, text=title, value=key, variable=self.direction,
-                            command=self._on_dir_change).pack(side="left", padx=10, pady=6)
+            rb = ttk.Radiobutton(top, text=title, value=key, variable=self.direction,
+                                 command=self._on_dir_change)
+            rb.pack(side="left", padx=10, pady=6)
+            self._dir_radios[key] = rb
+        self.dir_loading_lbl = ttk.Label(top, textvariable=self._dir_switch_loading_var,
+                                         foreground="#0a58ca", font=("Microsoft YaHei", 9, "bold"))
+        self.dir_loading_lbl.pack(side="left", padx=12)
 
         readf = ttk.Frame(parent)
         readf.pack(anchor="w", padx=6, pady=2)
@@ -1867,15 +1883,127 @@ class AssistantApp:
         except Exception:
             pass
 
-    def _on_dir_change(self):
-        # 单据方向单选是“看哪类清单”，切到具体方向时把录入类型一起带过去
+    # ---------- 单据方向切换：防抖 + 后台线程加载 + POC 页面就绪 ----------
+    _DIR_SWITCH_DEBOUNCE_MS = 280
+
+    def _dir_title(self, key):
+        return core.DIRECTIONS.get(key, key)
+
+    def _poc_list_for_direction(self, key):
+        """方向 → 需要先打开并就绪的 POC 列表页名；all 无单一列表页返回空串。"""
+        cfg = self.cfg or {}
+        if key == "outbound":
+            return str(cfg.get("list_window_name") or "原料领用出库列表")
+        if key in ("inbound_purchase", "inbound_mixed"):
+            return "原料采购入库列表"
+        if key == "inbound_transfer":
+            return "原料其它入库列表"
+        return ""
+
+    def _dir_loading_text(self, list_name):
+        if list_name:
+            return f"正在切换并加载{list_name}…"
+        return "正在切换并加载全部出入库清单…"
+
+    def _dir_exec_buttons(self):
+        names = ("run_btn", "adj_btn", "auto_run_btn", "mark_btn", "recon_btn",
+                 "clean_btn", "retry_btn", "fetch_btn", "auto_stop_btn")
+        return [getattr(self, n, None) for n in names]
+
+    def _set_dir_switch_ui(self, busy, list_name="", lock_options=True):
+        """切换加载期间：方向单选/录入类型下拉/执行按钮置灰，显示加载提示；完成后恢复。
+        lock_options=False（防抖等待期）：执行按钮立即置灰，方向单选暂不置灰以便连续快点只执行最后一次。"""
+        def _apply():
+            try:
+                st = "disabled" if busy else "normal"
+                if lock_options:
+                    for rb in (self._dir_radios or {}).values():
+                        try:
+                            rb.configure(state=st)
+                        except Exception:
+                            pass
+                    try:
+                        self.record_combo.configure(state="disabled" if busy else "readonly")
+                    except Exception:
+                        pass
+                if busy:
+                    for b in self._dir_exec_buttons():
+                        if b is not None:
+                            try:
+                                b.configure(state="disabled")
+                            except Exception:
+                                pass
+                    self._dir_switch_loading_var.set(self._dir_loading_text(list_name))
+                    try:
+                        self.root.configure(cursor="watch")
+                    except Exception:
+                        pass
+                else:
+                    # 恢复执行按钮（补平/重跑失败按各自既有业务状态恢复）
+                    for n in ("auto_run_btn", "mark_btn", "recon_btn", "clean_btn", "fetch_btn"):
+                        b = getattr(self, n, None)
+                        if b is not None:
+                            try:
+                                b.configure(state="normal")
+                            except Exception:
+                                pass
+                    try:
+                        rb_run = getattr(self, "run_btn", None)
+                        if rb_run is not None:
+                            rb_run.configure(state="disabled" if getattr(self, "poc_state", "") == "fail" else "normal")
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(self, "_update_adjust_buttons"):
+                            self._update_adjust_buttons()
+                    except Exception:
+                        pass
+                    try:
+                        has_fail = bool(any((self._adjust_fail_plan or {}).values()))
+                        if getattr(self, "retry_btn", None) is not None:
+                            self.retry_btn.configure(state="normal" if has_fail else "disabled")
+                    except Exception:
+                        pass
+                    self._dir_switch_loading_var.set("")
+                    try:
+                        self.root.configure(cursor="")
+                    except Exception:
+                        pass
+            except Exception as e:
+                try:
+                    self._log(f"[方向切换] 刷新界面控件状态失败: {e}")
+                except Exception:
+                    pass
+        if threading.current_thread() is threading.main_thread():
+            _apply()
+        else:
+            self._ui(_apply)
+
+    def _on_dir_change(self, _event=None):
+        """方向单选变化：防抖（只执行最后一次选择），切到具体方向时把录入类型一起带过去；
+        立即标记切换中（暂停自动刷新、不阻塞界面），防抖结束后后台线程确保 POC 对应列表页就绪 + 读本地清单。"""
         d = self.direction.get()
         for title, (key, _kinds) in RECORD_TYPES.items():
             if key == d:
                 self.record_dir.set(title)
                 break
-        if self.rows:
-            self.read_list()
+        if self._dir_switch_after_id is not None:
+            try:
+                self.root.after_cancel(self._dir_switch_after_id)
+            except Exception:
+                pass
+            self._dir_switch_after_id = None
+        self._dir_switch_gen += 1
+        gen = self._dir_switch_gen
+        self._dir_switching = True          # 切换期间暂停自动刷新（含防抖等待）
+        list_name = self._poc_list_for_direction(d)
+        title = self._dir_title(d)
+        # 防抖等待期间仍可继续点选其他方向；执行按钮立即置灰，但方向单选不锁，只执行最后一次选择
+        self._set_dir_switch_ui(True, list_name, lock_options=False)
+        self._log(f"[方向切换] 选中『{title}』，目标 POC 页面={list_name or '全部出入库（无单一列表页）'}；"
+                  f"防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms，只执行最后一次选择")
+        self._dir_switch_after_id = self.root.after(
+            self._DIR_SWITCH_DEBOUNCE_MS, lambda g=gen, dd=d: self._start_dir_switch(g, dd))
 
     def _on_record_dir_change(self, _event=None):
         """录入类型下拉变化：同步单据方向，让清单显示与要录的类型一致。"""
@@ -1883,6 +2011,171 @@ class AssistantApp:
         if self.direction.get() != key:
             self.direction.set(key)
             self._on_dir_change()
+
+    def _start_dir_switch(self, gen, d):
+        """防抖结束：代数仍是最新才真正启动后台加载；旧选择直接丢弃不查询。"""
+        if gen != self._dir_switch_gen:
+            return
+        self._dir_switch_after_id = None
+        list_name = self._poc_list_for_direction(d)
+        title = self._dir_title(d)
+        # 切换开始：方向选项/执行按钮置灰 + 加载提示；窗口保持可拖动、日志继续滚动
+        self._set_dir_switch_ui(True, list_name)
+        try:
+            # 取 Tk 变量快照（Tk 只能在主线程读）；后台线程只读快照，绝不碰 Tk
+            path = self.path_var.get().strip()
+            sheet = self.sheet_var.get().strip()
+            ep = self.poc_export_var.get().strip()
+            rp = self.req_var.get().strip()
+            try:
+                import copy as _copy
+                snap_cfg = _copy.deepcopy(dict(self.cfg))
+            except Exception:
+                snap_cfg = dict(self.cfg)
+            if path and os.path.exists(path):
+                snap_cfg["excel_path"] = path
+            snap_cfg["sheet_name"] = sheet
+            if ep and os.path.exists(ep):
+                snap_cfg["poc_export_path"] = ep
+            if rp and self._valid_req_path(rp):
+                snap_cfg["req_path"] = rp
+            cache = (self._dir_load_cache or {}).get(d) or {}
+            cached_rows = None
+            if (cache and (time.time() - float(cache.get("ts") or 0)) <= self._dir_load_reuse_ttl
+                    and cache.get("rows") is not None and not self._page_not_ready_dirs.get(d)):
+                cached_rows = cache.get("rows")
+        except Exception as e:
+            self._log(f"[方向切换] 准备后台加载失败: {type(e).__name__}: {e}")
+            self._dir_switching = False
+            self._set_dir_switch_ui(False)
+            return
+        self._log(f"[方向切换] 后台线程开始：『{title}』→ 目标页面={list_name or '全部出入库（无单一列表页）'}；"
+                  + ("本地清单命中短期缓存，直接复用不重复读表" if cached_rows is not None else "读取本地 Excel 清单")
+                  + "；界面不阻塞")
+        t = threading.Thread(
+            target=self._com_thread(self._dir_switch_worker, "方向切换"),
+            args=(gen, d, title, list_name, snap_cfg, cached_rows), daemon=True)
+        t.start()
+
+    def _dir_switch_worker(self, gen, d, title, list_name, snap_cfg, cached_rows=None):
+        """后台线程：确保 POC 目标列表页就绪（标题含列表名 + 行数稳定 + 查询结束，
+        15 秒超时自动重开重试 3 次），并读取本地清单。不碰任何 Tk 控件/变量。"""
+        t0 = time.time()
+        poc_ok, poc_info, poc_error = True, {}, ""
+        if list_name:
+            try:
+                from poc_outbound import PocClient, ANCHORS, ListPageNotReadyError
+                rt = dict(snap_cfg.get("runtime") or {})
+                rt["dry_run"] = True          # 只做页面切换/就绪检测，不保存不录入
+                client = PocClient(rt, ANCHORS, full_cfg=snap_cfg)
+                client.page_log = self._log
+                client.attach()
+                try:
+                    poc_info = client.ensure_list_page(
+                        list_name, timeout=15.0, retries=3, allow_reuse=True,
+                        reuse_ttl=float(PocClient.LIST_PAGE_READY_TTL), log=self._log,
+                        raise_on_fail=True)
+                except ListPageNotReadyError as e:
+                    poc_ok = False
+                    poc_error = str(e)
+                    poc_info = dict(e.info or {})
+            except Exception as e:
+                poc_ok = False
+                poc_error = f"连接/切换 POC 页面失败：{type(e).__name__}: {e}"
+                poc_info = {"ok": False, "list_name": list_name, "reason": poc_error}
+                self._log(f"[方向切换] 目标页面={list_name} 就绪结果=失败（{poc_error}）")
+        rows, rows_err, rows_reused = None, "", False
+        if cached_rows is not None:
+            rows = cached_rows
+            rows_reused = True
+            self._log(f"[方向切换] 本地清单复用缓存（{len(rows)} 条，{self._dir_load_reuse_ttl:.0f}s 内不重复读表）")
+        else:
+            try:
+                try:
+                    self._log_source()
+                except Exception:
+                    pass
+                rows = core.read_all_rows(snap_cfg) if d == "all" else core.read_rows(snap_cfg, d)
+            except Exception as e:
+                rows_err = f"{type(e).__name__}: {e}"
+                self._log(f"[方向切换] 读取本地清单失败：{rows_err}")
+        res = {"gen": gen, "d": d, "title": title, "list_name": list_name,
+               "poc_ok": poc_ok, "poc_info": poc_info, "poc_error": poc_error,
+               "rows": rows, "rows_err": rows_err, "rows_reused": rows_reused,
+               "elapsed": round(time.time() - t0, 3)}
+        self._ui(lambda r=res: self._on_dir_switch_done(r))
+        return res
+
+    def _on_dir_switch_done(self, res):
+        """主线程：切换完成收尾（过时的旧选择结果直接丢弃，不覆盖当前方向）。"""
+        gen = res.get("gen")
+        if gen != self._dir_switch_gen:
+            self._log(f"[方向切换] 丢弃过时结果：『{res.get('title')}』（代数 {gen} ≠ 最新 {self._dir_switch_gen}）")
+            return
+        self._dir_switching = False
+        d = res.get("d")
+        title = res.get("title") or self._dir_title(d)
+        list_name = res.get("list_name") or ""
+        poc_ok = bool(res.get("poc_ok"))
+        poc_info = res.get("poc_info") or {}
+        poc_error = res.get("poc_error") or ""
+        rows = res.get("rows")
+        rows_err = res.get("rows_err") or ""
+        elapsed = float(res.get("elapsed") or 0.0)
+        self._dir_switch_log.append({
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "direction": d, "title": title,
+            "target_page": list_name, "elapsed": elapsed,
+            "retries": int(poc_info.get("retries") or 0),
+            "ready": bool(poc_ok), "reused": bool(poc_info.get("reused")),
+            "reason": poc_error or poc_info.get("reason") or rows_err,
+        })
+        if len(self._dir_switch_log) > 100:
+            self._dir_switch_log = self._dir_switch_log[-100:]
+        if poc_ok:
+            self._page_not_ready_dirs.pop(d, None)
+            if rows is not None:
+                self._dir_load_cache[d] = {"ts": time.time(), "rows": rows, "list_name": list_name}
+        else:
+            self._page_not_ready_dirs[d] = {"reason": poc_error, "ts": time.time()}
+        # 无论 POC 页面是否就绪都恢复界面控件（不允许卡在置灰状态）
+        self._set_dir_switch_ui(False)
+        if rows_err:
+            self._log(f"[方向切换] 『{title}』本地清单读取失败：{rows_err}")
+            try:
+                self.stat_var.set(f"读表失败：{rows_err}")
+            except Exception:
+                pass
+        elif rows is not None:
+            self.rows = rows
+            try:
+                self._ensure_poc_stock()
+                self._backfill_supplier()
+                self._render()
+                self._cache_src_mtime()
+            except Exception as e:
+                self._log(f"[方向切换] 刷新清单界面出错: {type(e).__name__}: {e}")
+            self._log(f"[方向切换] 完成：『{title}』本地清单 {len(rows)} 条"
+                      + ("（复用缓存）" if res.get("rows_reused") else "")
+                      + f"；耗时 {elapsed:.2f}s")
+        if poc_ok:
+            self._log(f"[方向切换] 『{title}』目标页面={list_name or '全部出入库（无单一列表页）'} 就绪 ✔ "
+                      f"（等待耗时={elapsed:.2f}s 重试次数={int(poc_info.get('retries') or 0)} 就绪结果=成功）")
+            # 兼容原行为：勾选「自动比对 POC」时后台比对已录（不阻塞界面）
+            try:
+                if self.auto_mark_var.get():
+                    self.auto_annotate()
+            except Exception:
+                pass
+        else:
+            self._log(f"[方向切换] 『{title}』就绪结果=失败：{poc_error}；已中止本次方向任务，禁止开始录入。"
+                      f"（目标页面={list_name or '无'} 等待耗时={elapsed:.2f}s 重试次数={int(poc_info.get('retries') or 0)}）")
+            try:
+                messagebox.showwarning(
+                    "列表页未就绪，已中止本次方向任务",
+                    f"{poc_error}\n\n当前方向『{title}』已标记为未就绪，禁止开始录入；"
+                    "请确认 POC 已打开并登录后，重新点选该方向重试。")
+            except Exception:
+                pass
 
     # ---------- 清单读取 ----------
     def _log_source(self):
@@ -2350,7 +2643,11 @@ class AssistantApp:
             pass
 
     def _auto_tick(self):
-        """定时跨目录取最新可读副本；路径或修改时间变了就自动重读刷新，无需手动点刷新。"""
+        """定时跨目录取最新可读副本；路径或修改时间变了就自动重读刷新，无需手动点刷新。
+        方向切换（防抖等待/后台加载）期间暂停自动刷新，加载完成后自动恢复。"""
+        if getattr(self, "_dir_switching", False) or getattr(self, "_dir_switch_after_id", None) is not None:
+            self.root.after(1000, self._auto_tick)
+            return
         if self.auto_var.get():
             try:
                 p = core.resolve_source_path(self.cfg)
@@ -4434,6 +4731,18 @@ class AssistantApp:
             return
         title = self.record_dir.get()
         key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
+        # 方向切换加载中 / 该方向列表页未就绪：禁止开始录入，绝不带未打开页面继续跑
+        if getattr(self, "_dir_switching", False):
+            messagebox.showinfo("正在切换并加载列表页", "方向切换/列表页加载尚未完成，请稍候再开始录入。")
+            return
+        _nr = (getattr(self, "_page_not_ready_dirs", {}) or {}).get(key)
+        if _nr:
+            why = _nr.get("reason") or "列表页未就绪"
+            self._log(f"[开始录入已中止] 方向『{title}』列表页未就绪：{why}")
+            messagebox.showwarning("列表页未就绪，已中止本次方向任务",
+                                   f"方向『{title}』的 POC 列表页未就绪：\n{why}\n\n"
+                                   "已中止本次方向任务。请确认 POC 已打开并登录后，重新点选该方向加载成功再录入。")
+            return
         limit = 0
         try:
             limit = int(self.limit_var.get() or 0)
@@ -4806,7 +5115,7 @@ class AssistantApp:
         if not getattr(self, "_in_mixed_sub", False):
             self._begin_run_tracking("采购入库")
         try:
-            from poc_outbound import PocInboundClient, ANCHORS
+            from poc_outbound import PocInboundClient, ANCHORS, ListPageNotReadyError
             from poc_inbound_v2 import InboundV2
             date = date or self._target_date()
             rt = dict(self.cfg["runtime"])
@@ -4815,8 +5124,16 @@ class AssistantApp:
             rt["approve_document"] = self.approve_var.get()
             client = PocInboundClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
+            client.page_log = self._log
             _wd = self._start_client_watchdog(client)
             self._log("已连接 POC：采购入库 v2（按字段名录入 → 逐格回读 → 保存前强校验）")
+            try:
+                client.ensure_list_page("原料采购入库列表", timeout=15.0, retries=3,
+                                        allow_reuse=True, log=self._log, raise_on_fail=True)
+            except ListPageNotReadyError as e:
+                self._log(f"[入库列表页未就绪] {e}；已中止本次方向任务，不录入任何单据")
+                self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
+                return
             if not self._preflight(client, ["原料采购入库列表"], date):
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
@@ -4855,6 +5172,9 @@ class AssistantApp:
             self._log(f"采购入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
                       f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
             self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
+        except ListPageNotReadyError as e:
+            self._log(f"[采购入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")
+            self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
         except Exception as e:
             import traceback
             _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
@@ -4915,7 +5235,7 @@ class AssistantApp:
             self._begin_run_tracking("调拨入库")
         _wd = None
         try:
-            from poc_outbound import PocTransferClient, ANCHORS
+            from poc_outbound import PocTransferClient, ANCHORS, ListPageNotReadyError
             from poc_transfer_v2 import TransferV2
             date = date or self._target_date()
             rt = dict(self.cfg["runtime"])
@@ -4924,8 +5244,16 @@ class AssistantApp:
             rt["approve_document"] = self.approve_var.get()
             client = PocTransferClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
+            client.page_log = self._log
             _wd = self._start_client_watchdog(client)
             self._log("已连接 POC：调拨入库 v2（按控件名/列名录入 → 逐格回读 → 保存前强校验）")
+            try:
+                client.ensure_list_page("原料其它入库列表", timeout=15.0, retries=3,
+                                        allow_reuse=True, log=self._log, raise_on_fail=True)
+            except ListPageNotReadyError as e:
+                self._log(f"[入库列表页未就绪] {e}；已中止本次方向任务，不录入任何单据")
+                self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
+                return
             if not self._preflight(client, ["原料其它入库列表"], date):
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
@@ -4962,6 +5290,9 @@ class AssistantApp:
             self._log(f"调拨入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
                       f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
             self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
+        except ListPageNotReadyError as e:
+            self._log(f"[调拨入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")
+            self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
         except Exception as e:
             import traceback
             _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
@@ -4995,6 +5326,7 @@ class AssistantApp:
         通过才保存/审核 → 记录单号/行数/合计/校验结果 + 每条任务状态原子落盘。
         返回 {"success": [items], "failed": [(item, reason)], "docs": [...], "existing": [...], "aborted": bool}。"""
         import traceback
+        from poc_outbound import ListPageNotReadyError
         tp = getattr(self, "_run_progress", None)
         rows = list(rows)
         # 开单前查重：POC 同方向（领用出库列表）已有同批号单据 → 记为『已完成（已存在单号）』并跳过
@@ -5028,6 +5360,10 @@ class AssistantApp:
                 rows = keep
                 if existing_items:
                     self._log(f"  [防重] 领用出库已有单据跳过 {len(existing_items)} 条，剩余 {len(rows)} 条待开单")
+        except ListPageNotReadyError as e:
+            self._log(f"  [出库列表页未就绪] {e}；已中止本次方向任务，不继续查重/开单")
+            return {"success": [], "failed": [(it, str(e)) for it in rows], "docs": [],
+                    "existing": existing_items, "aborted": True, "error": str(e)}
         except Exception as e:
             self._log(f"  [防重] 查询领用出库已有单据失败（继续，但不能保证无重复）: {type(e).__name__}: {e}")
         if not rows:
@@ -5070,6 +5406,22 @@ class AssistantApp:
                             pass
                     client.enter_one(item, i)
                     ok_items.append(item)
+            except ListPageNotReadyError as e:
+                # 列表页掉线/未就绪：立即中止本次方向全部剩余任务，不带未打开页面继续跑
+                self._log(f"[{part} 已中止] {e}；后续单据不再执行")
+                _last_reason = str(e)
+                for it in chunk:
+                    if it not in success and all(it is not x[0] for x in failed):
+                        failed.append((it, _last_reason))
+                        if tp is not None:
+                            try:
+                                tid = it.get("_task_id")
+                                if tid is not None:
+                                    tp.mark_failed(tid, _last_reason)
+                            except Exception:
+                                pass
+                return {"success": success, "failed": failed, "docs": docs,
+                        "existing": existing_items, "aborted": True, "error": _last_reason}
             except Exception as e:
                 tb = traceback.format_exc()
                 _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
@@ -5239,13 +5591,14 @@ class AssistantApp:
         client = None
         _wd = None
         try:
-            from poc_outbound import PocClient, ANCHORS
+            from poc_outbound import PocClient, ANCHORS, ListPageNotReadyError
             rt = dict(self.cfg["runtime"])
             rt["dry_run"] = False
             rt["save_document"] = self.save_var.get()
             rt["approve_document"] = self.approve_var.get() and self.save_var.get()
             client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
+            client.page_log = self._log
             try:
                 client.doc_date = self._target_date()
             except Exception:
@@ -5263,6 +5616,18 @@ class AssistantApp:
                     self._run_watchdog = _wd
                 except Exception as _e:
                     self._log(f"[看门狗] 启动失败（继续执行）: {_e}")
+            # 开单前强制页面就绪：出库列表页标题含目标名 + 行数稳定 + 查询结束；
+            # 超时自动重开重试 3 次，仍失败明确提示“出库列表页未就绪”并中止本次方向全部任务
+            _list_name = str(self.cfg.get("list_window_name") or "原料领用出库列表")
+            try:
+                _pinfo = client.ensure_list_page(_list_name, timeout=15.0, retries=3,
+                                                 allow_reuse=True, log=self._log, raise_on_fail=True)
+                if _pinfo.get("ok"):
+                    self._page_not_ready_dirs.pop("outbound", None)
+            except ListPageNotReadyError as e:
+                self._log(f"[出库列表页未就绪] {e}；已中止本次方向任务，不保存任何单据")
+                self._ui(lambda m=str(e): messagebox.showwarning("出库列表页未就绪，已中止本次方向任务", m))
+                return
             res = self._process_outbound_docs(client, rows, tag="领用出库")
             ok_n = len(res["success"])
             fail_n = len(res["failed"])
@@ -5277,6 +5642,9 @@ class AssistantApp:
                 self._ui(lambda: messagebox.showwarning(
                     "领用出库部分失败",
                     f"成功 {ok_n} 条，失败 {fail_n} 条。\n失败明细：\n{msg}"))
+        except ListPageNotReadyError as e:
+            self._log(f"[出库已中止] {e}；本次方向任务不再继续，不保存任何单据")
+            self._ui(lambda m=str(e): messagebox.showwarning("出库列表页未就绪，已中止本次方向任务", m))
         except Exception as e:
             _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
             if _pc is not None and isinstance(e, _pc):
