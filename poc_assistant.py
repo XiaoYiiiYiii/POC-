@@ -137,6 +137,18 @@ class AssistantApp:
         self.out_receiver_var = tk.StringVar(value=str(_fo.get("receiver") or "华恒生产部"))
         self.max_rows_var = tk.StringVar(value=str(_fo.get("max_rows_per_doc") or 30))
         self.rows = []
+        # 全方向内存缓存：一次读盘解析全部方向到 _all_rows，切方向只按 kind 过滤
+        self._all_rows = []
+        self._data_loaded = False
+        self._src_sig = None             # {"source_path","source_mtime_ns","source_size"}
+        self._src_size = None
+        self._load_count = 0
+        self._last_load_elapsed = 0.0
+        self._source_check_busy = False
+        self._pending_source_check = None
+        self._last_source_check_err = ""
+        self._dismissed_sig = None
+        self._auto_sheet_check_busy = False
         self.direction = tk.StringVar(value="inbound_mixed")
         # 开始录入的“录入类型”下拉（采购+调拨入库 / 采购入库 / 领用出库 / 调拨入库），与单据方向单选联动
         self.record_dir = tk.StringVar(value="采购+调拨入库")
@@ -158,6 +170,7 @@ class AssistantApp:
         self.auto_interval = int(self.cfg.get("auto_refresh_sec", 30))
         self._src_path = None
         self._last_mtime = None
+        self._src_size = None
         # 页签跟随：False=自动跟随报表最新日期；True=用户手动选了历史页签，本次会话保持
         self.sheet_manual = False
         self._sheet_seen = []          # 上次读到的页签列表，用于判断是否新增最新日期
@@ -2632,15 +2645,18 @@ class AssistantApp:
             self._log(f"读取页签失败: {e}")
 
     def _on_sheet_manual(self, *_a):
-        """用户手动选日期页签：本次会话锁定所选，不被自动刷新拉回最新。"""
+        """用户手动选日期页签：锁定所选；只有切换业务日期页签时才重新读盘解析。"""
         self.sheet_manual = True
         self._sync_cfg(save_path=False)
+        self._log("[业务日期页签] 已切换业务日期页签，重新读取本地副本并解析该页（不连接 POC）")
+        self.read_list(check_cloud=False, trigger="sheet", force=True)
 
     def _follow_latest_sheet(self) -> bool:
         """重算页签并让下拉跟随最新日期（用户手动选过历史页签时不动）。返回是否切到了新日期。
         页签直接取本地报表文件（与读表口径一致），避免 WPS 里开着的旧簿把页签带偏。"""
         try:
-            names = core.list_sheets(core.resolve_source_path(self.cfg))
+            # 页签同样从 E 盘本地副本枚举，避免直接打开 WPS 云盘目录里的文件
+            names = core.list_sheets(core.prepare_local_copy(self.cfg))
         except Exception as e:
             self._log(f"页签重算失败: {e}")
             return False
@@ -2727,7 +2743,7 @@ class AssistantApp:
         except Exception as e:
             self._log(f"页签刷新提示: {e}")
         self._sync_cfg(save_path=False)
-        self.read_list()
+        self.read_list(check_cloud=False, trigger="manual", force=True)
         self._update_cloud_badges()
         try:
             mt_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(f)))
@@ -2786,7 +2802,7 @@ class AssistantApp:
             pass
 
     # ---------- 单据方向切换：防抖 + 后台线程加载 + POC 页面就绪 ----------
-    _DIR_SWITCH_DEBOUNCE_MS = 280
+    _DIR_SWITCH_DEBOUNCE_MS = 350
 
     def _dir_title(self, key):
         return core.DIRECTIONS.get(key, key)
@@ -2893,8 +2909,9 @@ class AssistantApp:
 
     def _on_dir_change(self, _event=None):
         """方向单选变化：防抖（只执行最后一次选择），切到具体方向时把录入类型一起带过去；
-        立即标记切换中（暂停自动刷新、不阻塞界面），防抖结束后后台线程只读本地 Excel 清单。
-        默认绝不连接/导航/查询 POC；仅当『切换方向时自动打开 POC 列表』显式勾选时才保留旧联动。"""
+        立即标记切换中（暂停自动刷新、不阻塞界面），防抖结束后只从内存全量缓存按方向过滤，
+        绝不重新打开/解析 Excel、不复制文件、不连接/导航/查询 POC；仅当
+        『切换方向时自动打开 POC 列表』显式勾选时才在内存渲染后异步做旧 POC 联动。"""
         d = self.direction.get()
         for title, (key, _kinds) in RECORD_TYPES.items():
             if key == d:
@@ -2916,11 +2933,11 @@ class AssistantApp:
         self._set_dir_switch_ui(True, list_name, lock_options=False)
         self._update_status_bar()
         if auto_open:
-            self._log(f"[方向切换] 选中『{title}』，目标 POC 页面={list_name or '全部出入库（无单一列表页）'}；"
-                      f"防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms，只执行最后一次选择")
+            self._log(f"[方向切换] 选中『{title}』→ 目标页面={list_name or '全部出入库（无单一列表页）'}"
+                      f"；防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms（数据仅内存过滤）")
         else:
-            self._log(f"[方向切换] 选中『{title}』；仅重新读取本地 Excel 清单（不连接/不导航/不查询 POC，"
-                      f"不改 POC 查询条件），防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms，只执行最后一次选择")
+            self._log(f"[方向切换] 选中『{title}』：仅内存过滤，不读盘/不碰 POC；"
+                      f"防抖 {self._DIR_SWITCH_DEBOUNCE_MS}ms")
         self._dir_switch_after_id = self.root.after(
             self._DIR_SWITCH_DEBOUNCE_MS, lambda g=gen, dd=d: self._start_dir_switch(g, dd))
 
@@ -2931,66 +2948,275 @@ class AssistantApp:
             self.direction.set(key)
             self._on_dir_change()
 
+    def _tag_row_directions(self, rows):
+        """给全量内存记录打方向标记（只加字段，不改变原有业务字段）。"""
+        for r in rows or []:
+            k = r.get("kind")
+            if k in ("领用", "转出"):
+                r["direction"] = "outbound"
+            elif k == "purchase":
+                r["direction"] = "inbound_purchase"
+            elif k == "transfer":
+                r["direction"] = "inbound_transfer"
+        return rows
+
+    def _filter_rows_by_direction(self, direction):
+        """只对内存全量缓存按方向过滤，不读盘、不打开/解析 Excel。"""
+        all_rows = getattr(self, "_all_rows", None) or []
+        if direction == "all":
+            return list(all_rows)
+        kinds = {
+            "inbound_mixed": ("purchase", "transfer"),
+            "inbound_purchase": ("purchase",),
+            "inbound_transfer": ("transfer",),
+            "outbound": ("领用", "转出"),
+        }.get(direction)
+        if not kinds:
+            return []
+        return [r for r in all_rows if r.get("kind") in kinds]
+
+    @staticmethod
+    def _rows_kind_brief(rows):
+        c = {"purchase": 0, "transfer": 0, "领用": 0, "转出": 0}
+        for r in rows or []:
+            k = r.get("kind")
+            if k in c:
+                c[k] += 1
+        return f"采购 {c['purchase']} / 调拨转入 {c['transfer']} / 领用 {c['领用']} / 转出 {c['转出']}"
+
+    @staticmethod
+    def _norm_sig(sig):
+        if not sig:
+            return None
+        try:
+            return (os.path.abspath(str(sig.get("source_path") or "")),
+                    int(sig.get("source_mtime_ns") or 0), int(sig.get("source_size") or 0))
+        except Exception:
+            return None
+
+    def _cfg_snapshot_for_switch(self, auto_open):
+        """主线程读取 Tk 变量快照，供可选的后台 POC 页面检测线程使用。"""
+        path = self.path_var.get().strip()
+        sheet = self.sheet_var.get().strip()
+        ep = self.poc_export_var.get().strip()
+        rp = self.req_var.get().strip()
+        try:
+            import copy as _copy
+            snap_cfg = _copy.deepcopy(dict(self.cfg))
+        except Exception:
+            snap_cfg = dict(self.cfg)
+        if path and os.path.exists(path):
+            snap_cfg["excel_path"] = path
+        snap_cfg["sheet_name"] = sheet
+        snap_cfg["auto_open_poc_list_on_dir"] = auto_open
+        if ep and os.path.exists(ep):
+            snap_cfg["poc_export_path"] = ep
+        if rp and self._valid_req_path(rp):
+            snap_cfg["req_path"] = rp
+        return snap_cfg
+
+    def _load_all_rows_from_disk(self, trigger="manual"):
+        """从 E 盘本地副本重新解析整份报表（全部方向一次性加载到内存）。
+        仅启动/切换业务日期页签/手动刷新最新表/检测到源文件修改时间+大小变化时调用。"""
+        t0 = time.perf_counter()
+        self._log_source()          # 准备/复用 E 盘本地副本，并记录源与副本信息
+        all_rows = core.read_all_rows(self.cfg)
+        self._tag_row_directions(all_rows)
+        self._all_rows = list(all_rows or [])
+        self._data_loaded = True
+        meta = core.local_copy_status(self.cfg)
+        if meta.get("source_path"):
+            self._src_path = os.path.abspath(meta.get("source_path"))
+            self._last_mtime = meta.get("source_mtime")
+            self._src_size = meta.get("source_size")
+            self._src_sig = {
+                "source_path": self._src_path,
+                "source_mtime_ns": meta.get("source_mtime_ns"),
+                "source_size": meta.get("source_size"),
+            }
+        else:
+            try:
+                sig = core.source_signature(self.cfg)
+                self._src_path = sig.get("source_path")
+                self._last_mtime = sig.get("source_mtime")
+                self._src_size = sig.get("source_size")
+                self._src_sig = sig
+            except Exception:
+                pass
+        self._load_count += 1
+        self._last_load_elapsed = time.perf_counter() - t0
+        self._log(f"[读盘解析] 已一次性加载全部方向 {len(self._all_rows)} 条到内存（{self._rows_kind_brief(self._all_rows)}）；"
+                  f"解析对象=E 盘本地副本；耗时 {self._last_load_elapsed:.2f}s")
+        return self._all_rows, self._last_load_elapsed
+
+    def _apply_memory_filter_and_render(self, direction=None, log_label=None, log=True):
+        """只从内存缓存过滤并刷新表格/指标卡；不读盘、不解析文件、不碰 POC。"""
+        t0 = time.perf_counter()
+        d = direction or self.direction.get()
+        if not getattr(self, "_data_loaded", False):
+            return [], 0.0
+        rows = self._filter_rows_by_direction(d)
+        self.rows = rows
+        try:
+            self._backfill_supplier()
+        except Exception:
+            pass
+        self._render()
+        elapsed = time.perf_counter() - t0
+        self._last_read_source = "cache"
+        if log:
+            self._log(f"[{log_label or '本地过滤'}] 来自缓存（内存过滤，未读盘/未解析 Excel）："
+                      f"『{self._dir_title(d)}』{len(rows)} 条，耗时 {elapsed * 1000:.0f} ms")
+        return rows, elapsed
+
+    def _start_source_check_async(self, mode="auto", d=None, gen=None):
+        """后台线程检查真实源文件的 修改时间+大小 签名，不阻塞界面/方向切换。
+        mode='switch' 发现变化后提示『数据已变更，是否重新加载』；mode='auto' 静默重读或内存重过滤。"""
+        if getattr(self, "_source_check_busy", False):
+            return
+        try:
+            snap_cfg = dict(self.cfg)
+            p = self.path_var.get().strip()
+            if p and os.path.exists(p):
+                snap_cfg["excel_path"] = p
+            snap_cfg["sheet_name"] = self.sheet_var.get().strip()
+        except Exception:
+            snap_cfg = dict(self.cfg)
+        self._source_check_busy = True
+        self._pending_source_check = None
+        load_gen = getattr(self, "_load_count", 0)
+
+        def _run():
+            sig, err = None, ""
+            try:
+                sig = core.source_signature(snap_cfg, fast=True)
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+            # 后台线程只写结果；Tk 回调由主线程轮询，避免跨线程操作 Tk
+            self._pending_source_check = (mode, d, gen, sig, err, load_gen)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+        def _poll():
+            if getattr(self, "_pending_source_check", None) is None:
+                try:
+                    if self.root.winfo_exists():
+                        self.root.after(50, _poll)
+                except Exception:
+                    self._source_check_busy = False
+                return
+            res = self._pending_source_check
+            self._pending_source_check = None
+            m, dd, g, sg, er, lg = res
+            self._on_source_check_done(m, dd, g, sg, er, lg)
+
+        self.root.after(50, _poll)
+
+    def _on_source_check_done(self, mode, d, gen, sig, err, load_gen=None):
+        """主线程：处理后台文件变更检测结果。文件未变化时绝不读盘解析。"""
+        self._source_check_busy = False
+        if load_gen is not None and load_gen != getattr(self, "_load_count", 0):
+            # 检测期间已经重新读盘过：该结果已过时，丢弃避免重复加载
+            return
+        if err:
+            if err != getattr(self, "_last_source_check_err", ""):
+                self._last_source_check_err = err
+                if mode == "switch":
+                    self._log(f"[方向切换] 后台文件变更检测暂不可用（不影响当前内存展示）: {err}")
+            return
+        self._last_source_check_err = ""
+        loaded = self._norm_sig(self._src_sig)
+        if not loaded:
+            return
+        if self._norm_sig(sig) == loaded:
+            if mode == "auto":
+                self._apply_memory_filter_and_render(
+                    self.direction.get(), log_label="自动刷新文件未变化", log=True)
+            return
+        if mode == "switch":
+            if gen is not None and gen != self._dir_switch_gen:
+                return
+            if self._poc_automation_busy() or getattr(self, "_dir_switching", False):
+                # POC 任务/切换进行中先不打断，保留旧签名，下次自动刷新或切换会再次检测
+                return
+            if self._norm_sig(sig) == self._norm_sig(self._dismissed_sig):
+                return
+            try:
+                yes = messagebox.askyesno(
+                    "数据已变更",
+                    "数据已变更，是否重新加载？\n\n检测到源文件的修改时间或大小与当前内存缓存不一致。\n"
+                    "选择『否』将继续使用当前内存数据（之后不会再重复提示同一版本）。",
+                    parent=self.root)
+            except Exception:
+                yes = False
+            if yes:
+                self._log("[方向切换] 检测到源文件修改时间/大小变化 → 重新读盘加载（仅此情况重新解析 Excel）")
+                self._follow_latest_sheet()
+                self.read_list(check_cloud=False, trigger="manual", force=True)
+            else:
+                self._dismissed_sig = dict(sig or {})
+                self._log("[方向切换] 检测到源文件更新，已选择暂不重新加载；继续使用当前内存缓存")
+        elif mode == "auto":
+            self._log("[自动刷新] 检测到源文件修改时间/大小变化 → 重新读盘加载")
+            self._follow_latest_sheet()
+            self.read_list(check_cloud=False, trigger="auto", force=True)
+
     def _start_dir_switch(self, gen, d):
-        """防抖结束：代数仍是最新才真正启动后台加载；旧选择直接丢弃不查询。"""
+        """防抖结束：代数仍是最新才真正切换。
+        方向切换只做内存过滤 + 刷新界面（目标 <0.2s），绝不重新打开/解析 Excel、不复制文件、
+        不连接/导航/查询 POC；文件变更检测另起后台线程，不阻塞切换。"""
         if gen != self._dir_switch_gen:
             return
         self._dir_switch_after_id = None
         auto_open = self._auto_open_poc_on_dir()
         list_name = self._poc_list_for_direction(d) if auto_open else ""
         title = self._dir_title(d)
-        # 切换开始：方向选项/执行按钮置灰 + 加载提示；窗口保持可拖动、日志继续滚动
-        self._set_dir_switch_ui(True, list_name)
-        try:
-            # 取 Tk 变量快照（Tk 只能在主线程读）；后台线程只读快照，绝不碰 Tk
-            path = self.path_var.get().strip()
-            sheet = self.sheet_var.get().strip()
-            ep = self.poc_export_var.get().strip()
-            rp = self.req_var.get().strip()
-            try:
-                import copy as _copy
-                snap_cfg = _copy.deepcopy(dict(self.cfg))
-            except Exception:
-                snap_cfg = dict(self.cfg)
-            if path and os.path.exists(path):
-                snap_cfg["excel_path"] = path
-            snap_cfg["sheet_name"] = sheet
-            snap_cfg["auto_open_poc_list_on_dir"] = auto_open
-            if ep and os.path.exists(ep):
-                snap_cfg["poc_export_path"] = ep
-            if rp and self._valid_req_path(rp):
-                snap_cfg["req_path"] = rp
-            cache = (self._dir_load_cache or {}).get(d) or {}
-            cached_rows = None
-            if (cache and (time.time() - float(cache.get("ts") or 0)) <= self._dir_load_reuse_ttl
-                    and cache.get("rows") is not None
-                    and (not auto_open or not self._page_not_ready_dirs.get(d))):
-                cached_rows = cache.get("rows")
-        except Exception as e:
-            self._log(f"[方向切换] 准备后台加载失败: {type(e).__name__}: {e}")
+        if not self._data_loaded:
             self._dir_switching = False
             self._set_dir_switch_ui(False)
+            self._log(f"[方向切换] 内存中暂无报表数据，未切换『{title}』；请先启动读取或手动点『刷新最新表』")
+            self._update_status_bar()
             return
-        if auto_open:
-            self._log(f"[方向切换] 后台线程开始：『{title}』→ 目标页面={list_name or '全部出入库（无单一列表页）'}；"
-                      + ("本地清单命中短期缓存，直接复用不重复读表" if cached_rows is not None else "读取本地 Excel 清单")
-                      + "；界面不阻塞")
+        self._set_dir_switch_ui(True, list_name)
+        # 只取内存全量缓存，按方向过滤；不调用 core.read_rows/read_all_rows，不碰文件
+        try:
+            rows = self._filter_rows_by_direction(d)
+            res = {
+                "gen": gen, "d": d, "title": title, "list_name": list_name,
+                "auto_open": auto_open, "poc_skipped": not (auto_open and bool(list_name)),
+                "poc_ok": True, "poc_info": {}, "poc_error": "",
+                "rows": rows, "rows_err": "", "rows_reused": True, "from_cache": True,
+                "check_source": True, "t0": time.perf_counter(), "elapsed": 0.0,
+                "entry_warnings": [],
+            }
+        except Exception as e:
+            res = {
+                "gen": gen, "d": d, "title": title, "list_name": list_name,
+                "auto_open": auto_open, "poc_skipped": True,
+                "poc_ok": True, "poc_info": {}, "poc_error": "",
+                "rows": None, "rows_err": f"{type(e).__name__}: {e}", "rows_reused": True,
+                "from_cache": True, "check_source": False, "elapsed": 0.0,
+                "entry_warnings": [],
+            }
+            self._on_dir_switch_done(res)
+            return
+        if auto_open and list_name:
+            # 仅当用户显式勾选旧的『切换方向时自动打开 POC 列表』时才异步检测 POC 页面；
+            # 数据仍用传入的内存过滤结果，worker 不再读取 Excel。
+            snap_cfg = self._cfg_snapshot_for_switch(auto_open)
+            t = threading.Thread(
+                target=self._com_thread(self._dir_switch_worker, "方向切换"),
+                args=(gen, d, title, list_name, snap_cfg, rows), daemon=True)
+            t.start()
         else:
-            self._log(f"[方向切换] 后台线程开始：『{title}』读取本地 Excel 清单"
-                      + ("（复用短期缓存）" if cached_rows is not None else "")
-                      + "；仅本地读表，不连接/不导航/不查询 POC；界面不阻塞")
-        t = threading.Thread(
-            target=self._com_thread(self._dir_switch_worker, "方向切换"),
-            args=(gen, d, title, list_name, snap_cfg, cached_rows), daemon=True)
-        t.start()
+            self._on_dir_switch_done(res)
 
-    def _dir_switch_worker(self, gen, d, title, list_name, snap_cfg, cached_rows=None):
-        """后台线程：读取本地 Excel 清单。
-        默认只读本地表，不碰 POC；仅当 POC 选项『切换方向时自动打开 POC 列表』已勾选时，
-        才额外把 POC 目标列表页切到前台并做就绪检测（旧联动）。不碰任何 Tk 控件/变量。"""
-        t0 = time.time()
+    def _dir_switch_worker(self, gen, d, title, list_name, snap_cfg, preloaded_rows=None):
+        """可选后台线程（仅在勾选『切换方向时自动打开 POC 列表』时启动）：
+        只做 POC 页面就绪检测；数据永远使用主线程传入的内存过滤结果，不读取/解析 Excel。"""
+        t0 = time.perf_counter()
         auto_open = bool(snap_cfg.get("auto_open_poc_list_on_dir", False))
-        poc_skipped = not auto_open
+        poc_skipped = not (auto_open and bool(list_name))
         poc_ok, poc_info, poc_error = True, {}, ""
         entry_warnings = []
         if auto_open and list_name:
@@ -3016,33 +3242,20 @@ class AssistantApp:
                 poc_error = f"连接/切换 POC 页面失败：{type(e).__name__}: {e}"
                 poc_info = {"ok": False, "list_name": list_name, "reason": poc_error}
                 self._log(f"[方向切换] 目标页面={list_name} 就绪结果=失败（{poc_error}）")
-        rows, rows_err, rows_reused = None, "", False
-        if cached_rows is not None:
-            rows = cached_rows
-            rows_reused = True
-            self._log(f"[方向切换] 本地清单复用缓存（{len(rows)} 条，{self._dir_load_reuse_ttl:.0f}s 内不重复读表）")
-        else:
-            try:
-                try:
-                    self._log_source()
-                except Exception:
-                    pass
-                rows = core.read_all_rows(snap_cfg) if d == "all" else core.read_rows(snap_cfg, d)
-            except Exception as e:
-                rows_err = f"{type(e).__name__}: {e}"
-                self._log(f"[方向切换] 读取本地清单失败：{rows_err}")
+        rows = preloaded_rows if preloaded_rows is not None else self._filter_rows_by_direction(d)
         res = {"gen": gen, "d": d, "title": title, "list_name": list_name,
                "auto_open": auto_open, "poc_skipped": poc_skipped,
                "poc_ok": poc_ok, "poc_info": poc_info, "poc_error": poc_error,
-               "rows": rows, "rows_err": rows_err, "rows_reused": rows_reused,
+               "rows": rows, "rows_err": "", "rows_reused": True, "from_cache": True,
+               "check_source": True, "t0": t0,
                "entry_warnings": entry_warnings,
-               "elapsed": round(time.time() - t0, 3)}
+               "elapsed": round(time.perf_counter() - t0, 3)}
         self._ui(lambda r=res: self._on_dir_switch_done(r))
         return res
 
     def _on_dir_switch_done(self, res):
         """主线程：切换完成收尾（过时的旧选择结果直接丢弃，不覆盖当前方向）。
-        默认仅本地读表：不标记/不拦截 POC 页面未就绪，也不触发任何 POC 比对/连接。"""
+        默认仅内存过滤：不读盘、不复制文件、不标记/不拦截 POC 页面未就绪，也不触发任何 POC 操作。"""
         gen = res.get("gen")
         if gen != self._dir_switch_gen:
             self._log(f"[方向切换] 丢弃过时结果：『{res.get('title')}』（代数 {gen} ≠ 最新 {self._dir_switch_gen}）")
@@ -3058,34 +3271,41 @@ class AssistantApp:
         poc_error = res.get("poc_error") or ""
         rows = res.get("rows")
         rows_err = res.get("rows_err") or ""
+        from_cache = bool(res.get("rows_reused") or res.get("from_cache"))
         elapsed = float(res.get("elapsed") or 0.0)
-        self._dir_switch_log.append({
+        rec = {
             "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "direction": d, "title": title,
             "target_page": list_name if auto_open else "",
             "elapsed": elapsed,
+            "elapsed_ms": round(elapsed * 1000, 1),
+            "source": "cache" if from_cache else "disk",
+            "from_cache": from_cache,
             "retries": int(poc_info.get("retries") or 0) if auto_open else 0,
             "ready": bool(poc_ok), "reused": bool(poc_info.get("reused")),
             "poc_skipped": bool(poc_skipped),
             "reason": rows_err if poc_skipped else (poc_error or poc_info.get("reason") or rows_err),
-        })
+        }
+        self._dir_switch_log.append(rec)
         if len(self._dir_switch_log) > 100:
             self._dir_switch_log = self._dir_switch_log[-100:]
         if poc_skipped:
             # 方向切换不碰 POC：清掉历史遗留的“方向未就绪”标记，避免误拦开始录入
             self._page_not_ready_dirs.pop(d, None)
             if rows is not None:
-                self._dir_load_cache[d] = {"ts": time.time(), "rows": rows, "list_name": ""}
+                self._dir_load_cache[d] = {"ts": time.time(), "rows": rows, "list_name": "",
+                                            "source": "cache" if from_cache else "disk"}
         elif poc_ok:
             self._page_not_ready_dirs.pop(d, None)
             if rows is not None:
-                self._dir_load_cache[d] = {"ts": time.time(), "rows": rows, "list_name": list_name}
+                self._dir_load_cache[d] = {"ts": time.time(), "rows": rows, "list_name": list_name,
+                                            "source": "cache" if from_cache else "disk"}
         else:
             self._page_not_ready_dirs[d] = {"reason": poc_error, "ts": time.time()}
         # 无论 POC 页面是否就绪都恢复界面控件（不允许卡在置灰状态）
         self._set_dir_switch_ui(False)
         self._update_status_bar()
         if rows_err:
-            self._log(f"[方向切换] 『{title}』本地清单读取失败：{rows_err}")
+            self._log(f"[方向切换] 『{title}』本地清单过滤失败：{rows_err}")
             try:
                 self.stat_var.set(f"读表失败：{rows_err}")
             except Exception:
@@ -3093,16 +3313,22 @@ class AssistantApp:
         elif rows is not None:
             self.rows = rows
             try:
-                self._ensure_poc_stock()
+                # 切换不读 POC 导出、不碰 POC；poc_stock 等沿用启动/读盘时缓存
                 self._backfill_supplier()
                 self._render()
-                self._cache_src_mtime()
             except Exception as e:
                 self._log(f"[方向切换] 刷新清单界面出错: {type(e).__name__}: {e}")
-            self._log(f"[方向切换] 完成：『{title}』本地清单 {len(rows)} 条"
-                      + ("（复用缓存）" if res.get("rows_reused") else "")
-                      + ("（仅本地读表，未操作 POC）" if poc_skipped else "")
-                      + f"；耗时 {elapsed:.2f}s")
+            t0 = res.get("t0")
+            if t0 is not None:
+                elapsed = max(time.perf_counter() - float(t0), 0.0)
+            rec["elapsed"] = round(elapsed, 4)
+            rec["elapsed_ms"] = round(elapsed * 1000, 1)
+            src_txt = (f"来自缓存（仅内存过滤，未读盘/未解析 Excel，耗时 {elapsed * 1000:.0f} ms）"
+                       if from_cache else f"重新读盘（耗时 {elapsed * 1000:.0f} ms）")
+            self._log(f"[方向切换] 完成：『{title}』{len(rows)} 条；{src_txt}"
+                      + ("；未操作 POC" if poc_skipped else ""))
+        if res.get("check_source"):
+            self._start_source_check_async("switch", d=d, gen=gen)
         if poc_skipped:
             return
         if poc_ok:
@@ -3133,44 +3359,66 @@ class AssistantApp:
 
     # ---------- 清单读取 ----------
     def _log_source(self):
-        com = core._com_match_workbook(self.cfg)
-        if com is not None:
-            self._log(f"数据源：WPS 客户端已打开的表「{com[1].Name}」（直读，无需下载）")
-            return
+        """准备/复用 E 盘本地临时副本并记录数据源信息（仅读盘触发时调用）。"""
         try:
-            p = core.resolve_source_path(self.cfg)
-            if core.is_cloud_cache_path(p):
-                meta = core.cloud_cache_meta()
-                self._log(f"数据源：云端最新副本「{p}」（自动下载 fver {meta.get('fver', '?')} / "
-                          f"{meta.get('fsize', '?')} 字节，下载于 {meta.get('saved_at', '?')}）")
+            # 先按源文件修改时间+大小准备/复用 E 盘本地副本，再一次解析本地副本
+            copy_path = core.prepare_local_copy(self.cfg)
+            meta = core.local_copy_status(self.cfg)
+            src = meta.get("source_path") or ""
+            reused = bool(meta.get("reused"))
+            copy_txt = ("复用 E 盘本地副本（源文件修改时间+大小未变化，未重复复制）"
+                        if reused else "已按源文件修改时间+大小复制到 E 盘本地副本")
+            if core.is_cloud_cache_path(src):
+                cm = core.cloud_cache_meta()
+                self._log(f"数据源：云端最新副本「{src}」（fver {cm.get('fver', '?')} / {cm.get('fsize', '?')} 字节）；"
+                          f"解析对象：{copy_path}（{copy_txt}）")
             else:
-                self._log(f"数据源：本地副本「{p}」（WPS 表格客户端未打开该表；"
-                          "在 WPS 表格客户端打开库存表后可直读、免下载）")
-        except Exception:
-            self._log("数据源：WPS 客户端未找到库存表，本地副本也未定位到")
+                self._log(f"数据源：{src}；解析对象：{copy_path}（{copy_txt}；mtime="
+                          f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(meta.get('source_mtime') or 0)))} / "
+                          f"{meta.get('source_size', '?')} 字节）")
+        except Exception as e:
+            self._log(f"数据源定位/准备本地副本失败: {type(e).__name__}: {e}")
+            raise
 
-    def read_list(self, check_cloud: bool = True, trigger: str = "manual"):
-        """读取本地 Excel 报表清单。
+    def read_list(self, check_cloud: bool = True, trigger: str = "manual", force: bool = None):
+        """读取本地 Excel 报表清单（全方向一次性加载到内存）。
 
-        trigger 区分读取来源（POC 自动连接只允许在用户显式打开对应开关时发生）：
-          startup —— 启动时自动读取：只读本地 Excel，绝不连接/切换/读取 POC；
-          auto    —— 「自动刷新」定时重读：只刷新本地 Excel 数据，绝不触发任何 POC 回读/比对；
-          manual  —— 用户手动点「读取清单/刷新/切换方向」：勾选「自动比对 POC」才自动比对。
+        触发口径：
+          startup —— 启动：读 E 盘本地副本并解析全部方向到内存；绝不连接/切换/查询 POC；
+          sheet   —— 切换业务日期页签：重新解析 E 盘本地副本的所选页（源未变化不重复复制）；
+          manual  —— 用户手动点「刷新最新表/读取清单」：重新读盘解析；
+          auto    —— 自动刷新：只有源文件修改时间/大小变化才重新读盘，否则仅内存过滤刷新。
         """
+        if trigger == "auto" and force is None:
+            force = False
+        elif force is None:
+            force = trigger in ("startup", "manual", "sheet")
+        if trigger == "auto" and not force:
+            try:
+                sig = core.source_signature(self.cfg, fast=True)
+            except Exception as e:
+                self._log(f"[自动刷新] 源文件变更检测失败（保留当前内存数据）: {type(e).__name__}: {e}")
+                return
+            if self._data_loaded and self._norm_sig(sig) == self._norm_sig(self._src_sig):
+                self._apply_memory_filter_and_render(
+                    self.direction.get(), log_label="自动刷新文件未变化", log=True)
+                return
+            force = True
         # 读表前校准日期页签：没手动选历史页签时跟到最新（60 秒节流，避免频繁开簿）
-        try:
-            import time as _t
-            now = _t.time()
-            if now - getattr(self, "_sheet_check_ts", 0) > 60:
-                self._sheet_check_ts = now
-                self._follow_latest_sheet()
-        except Exception:
-            pass
+        if trigger != "auto":
+            try:
+                import time as _t
+                now = _t.time()
+                if now - getattr(self, "_sheet_check_ts", 0) > 60:
+                    self._sheet_check_ts = now
+                    self._follow_latest_sheet()
+            except Exception:
+                pass
         self._sync_cfg(save_path=False)
         try:
-            self._log_source()
+            all_rows, load_elapsed = self._load_all_rows_from_disk(trigger)
             d = self.direction.get()
-            self.rows = core.read_all_rows(self.cfg) if d == "all" else core.read_rows(self.cfg, d)
+            self.rows = self._filter_rows_by_direction(d)
         except Exception as e:
             self._log(f"读表失败: {e}")
             messagebox.showerror("错误", f"读表失败:\n{e}")
@@ -3181,14 +3429,18 @@ class AssistantApp:
         self._cache_src_mtime()
         if trigger == "auto":
             # 自动刷新：只刷新本地 Excel 清单数据，不连接 POC、不回读、不比对
-            self._log("自动刷新完成：已重读本地 Excel 清单（未连接 POC、未触发比对）")
+            self._log(f"[自动刷新] 检测到源文件修改时间/大小变化 → 重新读盘解析全部 {len(all_rows)} 条"
+                      f"（耗时 {load_elapsed:.2f}s；未连接 POC、未触发比对）；当前方向 {len(self.rows)} 条")
         elif trigger == "startup":
             if bool(self.cfg.get("auto_connect_poc", False)) and self.auto_connect_var.get():
                 self._log("[启动] 已勾选『启动后自动连接 POC』，开始连接 POC 比对已录明细…")
                 self.annotate_poc_records()
             else:
-                self._log("[启动] 仅读取本地 Excel 报表；未勾选『启动后自动连接 POC』，不连接 POC。"
+                self._log("[启动] 仅读取 E 盘本地副本的 Excel 报表；未勾选『启动后自动连接 POC』，不连接 POC。"
                           "需要核对请手动点『比对 POC 已录』或『开始录入』")
+        elif trigger == "sheet":
+            self._log(f"[业务日期页签] 已重新读盘解析全部 {len(all_rows)} 条（源未变化不重复复制）；"
+                      f"当前页签 {self.cfg.get('_resolved_sheet', '')} / 当前方向 {len(self.rows)} 条；未连接 POC")
         else:
             # manual：只有勾选「自动比对 POC」时才自动比对，未勾选则完全不碰 POC
             if self.auto_mark_var.get():
@@ -3604,13 +3856,31 @@ class AssistantApp:
             self._log(f"按 POC 历史批号回填厂家 {len(filled)} 条：{'; '.join(filled)}")
 
     def _cache_src_mtime(self):
-        """记录当前源文件路径与修改时间，供自动轮询判断本地是否被更新。"""
+        """记录当前源文件路径、修改时间与大小（取 E 盘本地副本元数据，不额外读盘）。"""
         try:
+            meta = core.local_copy_status(self.cfg)
+            if meta.get("source_path"):
+                self._src_path = os.path.abspath(meta.get("source_path"))
+                self._last_mtime = meta.get("source_mtime")
+                self._src_size = meta.get("source_size")
+                self._src_sig = {
+                    "source_path": self._src_path,
+                    "source_mtime_ns": meta.get("source_mtime_ns"),
+                    "source_size": meta.get("source_size"),
+                }
+                return
             p = self._src_path
             if not p or not os.path.exists(p):
                 p = core.resolve_source_path(self.cfg)
             self._src_path = p
-            self._last_mtime = os.path.getmtime(p)
+            st = os.stat(p)
+            self._last_mtime = st.st_mtime
+            self._src_size = st.st_size
+            self._src_sig = {
+                "source_path": os.path.abspath(p),
+                "source_mtime_ns": st.st_mtime_ns,
+                "source_size": st.st_size,
+            }
         except Exception:
             pass
 
@@ -3622,9 +3892,8 @@ class AssistantApp:
                     or getattr(self, "_stock_busy", False))
 
     def _auto_tick(self):
-        """定时跨目录取最新可读副本；路径或修改时间变了就自动重读刷新，无需手动点刷新。
-        同时按自动刷新间隔检查云端版本，发现云端比本地新就自动下载最新副本并重读。
-        方向切换（防抖等待/后台加载）或 POC 任务执行期间暂停自动刷新，结束后自动恢复。"""
+        """定时自动刷新：后台线程只比对源文件修改时间+大小；未变化只从内存缓存过滤刷新
+        （不读盘、不解析 Excel）；检测到变化才重新读盘。方向切换或 POC 任务期间暂停。"""
         if getattr(self, "_dir_switching", False) or getattr(self, "_dir_switch_after_id", None) is not None:
             self.root.after(1000, self._auto_tick)
             return
@@ -3632,19 +3901,8 @@ class AssistantApp:
             self.root.after(max(10, self.auto_interval) * 1000, self._auto_tick)
             return
         if self.auto_var.get():
-            try:
-                p = core.resolve_source_path(self.cfg)
-                mt = os.path.getmtime(p)
-                if p != self._src_path or mt != self._last_mtime:
-                    self._src_path = p
-                    self._last_mtime = mt
-                    self._log("检测到本地报表更新，已自动刷新")
-                    # 表更新后重算日期页签：没手动选历史页签时自动跟到最大业务日期
-                    self._follow_latest_sheet()
-                    # 自动刷新只重读本地 Excel，不触发任何 POC 回读/比对/连接
-                    self.read_list(check_cloud=False, trigger="auto")
-            except Exception:
-                pass
+            # 后台检测源文件变化（快速签名，不打开/解析工作簿）；完成后回主线程处理
+            self._start_source_check_async("auto")
             self._maybe_start_cloud_sync()
         self.root.after(max(10, self.auto_interval) * 1000, self._auto_tick)
 
@@ -3670,22 +3928,33 @@ class AssistantApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def _on_cloud_pulled(self, cv, path):
-        """后台下载完云端最新副本后，回主线程切到新副本并重读本地清单。"""
+        """后台下载完云端最新副本后，回主线程切到新副本并重读本地清单。
+        若正在方向切换（防抖/内存渲染中），延后到切换完成后再应用，避免阻塞切换。"""
         try:
+            if getattr(self, "_dir_switching", False) or getattr(self, "_dir_switch_after_id", None) is not None:
+                self._log("[自动刷新] 云端最新副本已下载，等当前方向切换完成后再应用")
+                self.root.after(300, lambda c=cv, p=path: self._apply_cloud_pull_when_idle(c, p))
+                return
             if self._poc_automation_busy():
                 return
-            self._log(f"[自动刷新] 云端最新报表已下载（fver {cv.get('fver')} / {cv.get('fsize')} 字节），正在重读…")
-            self._src_path = path
-            try:
-                self._last_mtime = os.path.getmtime(path)
-            except Exception:
-                self._last_mtime = 0.0
+            self._log(f"[自动刷新] 云端最新报表已下载（fver {cv.get('fver')} / {cv.get('fsize')} 字节），"
+                      f"源文件已变化，重新读盘解析…")
+            # 云端副本更新属于“检测到源文件变化”触发；强制重读并让 read_list 重新捕获签名
             self._follow_latest_sheet()
-            self.read_list(check_cloud=False, trigger="auto")
-            self._cache_src_mtime()
+            self.read_list(check_cloud=False, trigger="auto", force=True)
             self._update_cloud_badges()
         except Exception as e:
             self._log(f"[自动刷新] 应用云端最新副本失败：{e}")
+
+    def _apply_cloud_pull_when_idle(self, cv, path):
+        """方向切换完成后应用后台下载的云端最新副本。"""
+        if getattr(self, "_dir_switching", False) or getattr(self, "_dir_switch_after_id", None) is not None:
+            try:
+                self.root.after(200, lambda: self._apply_cloud_pull_when_idle(cv, path))
+            except Exception:
+                pass
+            return
+        self._on_cloud_pulled(cv, path)
 
     def _on_interval_change(self, *a):
         try:
@@ -7078,7 +7347,13 @@ class AssistantApp:
             except Exception:
                 pass
         try:
-            self.root.after(0, _append)
+            if threading.current_thread() is threading.main_thread():
+                try:
+                    _append()
+                except Exception:
+                    self.root.after(0, _append)
+            else:
+                self.root.after(0, _append)
         except Exception:
             try:
                 _append()

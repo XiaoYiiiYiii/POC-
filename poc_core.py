@@ -10,6 +10,8 @@ import csv
 import json
 import os
 import re
+import shutil
+import time
 import datetime
 
 import openpyxl
@@ -351,6 +353,169 @@ def cloud_cache_dir(create: bool = True) -> str:
     return d
 
 
+# ---------- 本地临时副本（E 盘，按源文件修改时间+大小决定是否重新复制） ----------
+DEFAULT_LOCAL_COPY_DIR = r"E:\poc_cache"
+
+
+def local_copy_dir(cfg: dict = None, create: bool = True) -> str:
+    """报表解析用本地临时副本目录：默认 E:\\poc_cache。
+    cfg["local_copy_dir"] 可覆盖；E 盘不可写时退回程序目录 _poc_data/cache。"""
+    cfg = cfg or {}
+    d = (cfg.get("local_copy_dir") or DEFAULT_LOCAL_COPY_DIR).strip()
+    if create:
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            d = os.path.join(HERE, "_poc_data", "cache")
+            try:
+                os.makedirs(d, exist_ok=True)
+            except Exception:
+                pass
+    return d
+
+
+def _copy_meta_path(cache_dir: str) -> str:
+    return os.path.join(cache_dir, "_src_copy_meta.json")
+
+
+def local_copy_status(cfg: dict = None) -> dict:
+    """返回最近一次本地副本信息（源路径/修改时间/大小/副本路径/是否复用）。"""
+    cfg = cfg or {}
+    try:
+        with open(_copy_meta_path(local_copy_dir(cfg, create=False)), "r", encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def source_signature(cfg: dict, fast: bool = False) -> dict:
+    """获取当前真实源文件（WPS 云盘/下载目录/云端缓存）的 修改时间+大小 签名。
+    fast=True：只扫目录/大小/修改时间/文件头，不用 openpyxl 试开工作簿，
+    供自动刷新与切换方向的“后台文件变更检测”使用（不解析 Excel 内容）。"""
+    if fast:
+        pat = (cfg.get("excel_name_pattern") or "库存报表").strip()
+        exts = (".xlsx", ".xlsm")
+        main = (cfg.get("excel_path") or "").strip()
+        cands = []
+        if os.path.isfile(main) and os.path.splitext(main)[1].lower() in exts:
+            cands.append(main)
+        dirs = []
+        if os.path.isdir(main):
+            dirs.append(main)
+        elif os.path.isdir(os.path.dirname(main)):
+            dirs.append(os.path.dirname(main))
+        dirs.extend(_candidate_dirs(cfg))
+        seen_d = set()
+        for d in dirs:
+            if not d or d in seen_d or not os.path.isdir(d):
+                continue
+            seen_d.add(d)
+            for root, _ds, files in os.walk(d):
+                for fn in files:
+                    if fn.startswith("~$"):
+                        continue
+                    if os.path.splitext(fn)[1].lower() not in exts:
+                        continue
+                    if pat and pat not in fn:
+                        continue
+                    cands.append(os.path.join(root, fn))
+        best = None
+        best_mt = -1.0
+        for f in set(cands):
+            try:
+                if os.path.getsize(f) <= 0 or not _pk_head(f):
+                    continue
+                mt = os.path.getmtime(f)
+            except Exception:
+                continue
+            if mt > best_mt:
+                best, best_mt = f, mt
+        if not best:
+            raise FileNotFoundError("未找到可读的报表文件（快速签名）")
+        src = best
+    else:
+        src = resolve_source_path(cfg)
+    st = os.stat(src)
+    return {
+        "source_path": os.path.abspath(src),
+        "source_mtime": st.st_mtime,
+        "source_mtime_ns": st.st_mtime_ns,
+        "source_size": st.st_size,
+    }
+
+
+def _pk_head(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"PK"
+    except Exception:
+        return False
+
+
+def prepare_local_copy(cfg: dict) -> str:
+    """读取前把真实源文件复制到本地临时目录（默认 E:\\poc_cache），返回本地副本路径。
+
+    是否重新复制只看源文件「修改时间 + 大小」（并校验源路径）：
+      - 副本存在且签名一致、文件头正常 → 直接复用副本，不重复复制；
+      - 签名变化 → 复制到 .part 临时文件 → 校验大小/文件头 → os.replace 原子替换。
+    绝不修改源文件；WPS 云盘目录只读不写。"""
+    cfg = cfg or {}
+    sig = source_signature(cfg)
+    src = sig["source_path"]
+    cache_dir = local_copy_dir(cfg, create=True)
+    dst = os.path.join(cache_dir, os.path.basename(src))
+    meta = local_copy_status(cfg)
+    same = (
+        os.path.exists(dst)
+        and os.path.abspath(meta.get("source_path") or "") == src
+        and meta.get("source_mtime_ns") == sig["source_mtime_ns"]
+        and meta.get("source_size") == sig["source_size"]
+        and os.path.getsize(dst) == sig["source_size"]
+        and _pk_head(dst)
+    )
+    if same:
+        try:
+            meta["reused"] = True
+            meta["last_checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            meta["copy_path"] = dst
+            with open(_copy_meta_path(cache_dir), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return dst
+
+    part = os.path.join(cache_dir, os.path.basename(src) + ".part.xlsx")
+    try:
+        shutil.copyfile(src, part)
+        if os.path.getsize(part) != sig["source_size"] or not _pk_head(part):
+            raise IOError(f"本地副本校验失败（大小或文件头不符）: {part}")
+        os.replace(part, dst)
+    finally:
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except Exception:
+            pass
+    meta_out = {
+        "source_path": src,
+        "source_mtime": sig["source_mtime"],
+        "source_mtime_ns": sig["source_mtime_ns"],
+        "source_size": sig["source_size"],
+        "copy_path": dst,
+        "copied_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "reused": False,
+    }
+    try:
+        tmp_meta = _copy_meta_path(cache_dir) + ".tmp"
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            json.dump(meta_out, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_meta, _copy_meta_path(cache_dir))
+    except Exception:
+        pass
+    return dst
+
+
 def is_cloud_cache_path(path: str) -> bool:
     """判断路径是不是助手自己下载的云端最新缓存副本。"""
     try:
@@ -510,12 +675,15 @@ def list_sheets(xlsx_path: str):
 
 
 def list_sheets_for(cfg: dict):
-    """页签枚举：客户端已打开簿优先走 COM，匹配不到再回退本地文件。"""
-    com = _com_match_workbook(cfg)
-    if com is not None:
-        _app, wb = com
-        return [wb.Sheets(i).Name for i in range(1, wb.Sheets.Count + 1)]
-    return list_sheets(resolve_source_path(cfg))
+    """页签枚举：先用 E 盘本地副本解析；副本准备/解析失败才回退 COM 或已打开的簿。"""
+    try:
+        return list_sheets(prepare_local_copy(cfg))
+    except Exception:
+        com = _com_match_workbook(cfg)
+        if com is not None:
+            _app, wb = com
+            return [wb.Sheets(i).Name for i in range(1, wb.Sheets.Count + 1)]
+        raise
 
 
 def _match_map(brand: str, mp: dict):
@@ -719,12 +887,16 @@ def _load_ws(cfg: dict, sheet_name: str = None):
     """
     want = sheet_name or cfg.get("sheet_name", "")
     local_path = None
+    prep_err = None
     try:
-        local_path = resolve_source_path(cfg)
-    except Exception:
+        # E 盘本地副本优先：WPS 云盘/云端缓存先按 mtime+size 决定是否复制，再只解析本地副本
+        local_path = prepare_local_copy(cfg)
+    except Exception as e:
         local_path = None
+        prep_err = e
 
-    use_com = (not cfg.get("prefer_local", True)) or local_path is None
+    # 严格本地副本解析；只有本地副本无法准备时才回退 COM 直读客户端已打开簿
+    use_com = local_path is None
     com = _com_match_workbook(cfg) if use_com else None
     if com is not None:
         _app, wb = com
@@ -736,7 +908,7 @@ def _load_ws(cfg: dict, sheet_name: str = None):
         return ws, None
 
     if local_path is None:
-        raise FileNotFoundError("本地副本不可读，且 COM 未匹配到客户端已打开的工作簿")
+        raise FileNotFoundError(f"本地副本不可读，且 COM 未匹配到客户端已打开的工作簿（{prep_err}）")
     wb = openpyxl.load_workbook(local_path, data_only=True)
     actual, hit = _match_sheet(wb.sheetnames, want)
     ws = _pick_ws(wb, actual)
