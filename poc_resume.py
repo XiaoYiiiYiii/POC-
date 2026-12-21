@@ -274,9 +274,21 @@ class TaskProgress:
             self.save()
             return [t["id"] for t in tasks]
         if mode == "failed":
-            return [t["id"] for t in tasks if t.get("status") == ST_FAILED]
-        # 断点继续：待执行 + 失败（已完成跳过）
-        return [t["id"] for t in tasks if t.get("status") != ST_DONE]
+            selected = [t["id"] for t in tasks if t.get("status") == ST_FAILED]
+        else:
+            # 断点继续：待执行 + 失败（已完成跳过）
+            selected = [t["id"] for t in tasks if t.get("status") != ST_DONE]
+        # 被重新纳入本次执行的历史失败项先复位为『待执行』，避免重跑过程中“失败数+已录入数”重复计数
+        changed = False
+        for t in tasks:
+            if t.get("id") in selected and t.get("status") == ST_FAILED:
+                t.update({"status": ST_PENDING, "reason": "", "entered": False,
+                          "entered_time": "", "stage": "待执行", "time": ""})
+                changed = True
+        if changed:
+            self.data = data
+            self.save()
+        return selected
 
     # ---------- 状态更新（每次立即落盘） ----------
     def _task(self, task_id):
