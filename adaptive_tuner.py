@@ -34,6 +34,11 @@ DEFAULT_SETTINGS = {
     "up_step": 0.20,   # 失败后立即加大的一档（秒）
 }
 
+# 预演模式（只填不保存）：使用独立档位，最低 0.10s、最高 0.30s；
+# 预演统计单独存放在 _preview 段，不污染正式模式的自适应结果。
+PREVIEW_FLOOR = 0.10
+PREVIEW_CAP = 0.30
+
 # 各步骤默认等待（秒），冷启动取保守值
 _DEFAULTS = {
     "in_dlg_open":   {"default": 0.70, "floor": 0.30, "cap": 2.50},  # 明细新增→存货查询窗弹出
@@ -62,6 +67,7 @@ class AdaptiveTuner:
         self.path = path
         self.data = {}
         self.settings = dict(DEFAULT_SETTINGS)
+        self.mode = "normal"
         self._load()
         if settings:
             self.set_settings(**settings)
@@ -87,6 +93,20 @@ class AdaptiveTuner:
         self._sanitize_settings()
         if not isinstance(self.data.get("_locators"), dict):
             self.data["_locators"] = {}
+        if not isinstance(self.data.get("_preview"), dict):
+            self.data["_preview"] = {}
+
+    # ---------- 运行模式 ----------
+    def set_mode(self, mode: str):
+        """preview=预演模式（0.10~0.30s 独立档位）；normal=正式模式（沿用原自适应参数）。"""
+        m = str(mode or "normal").strip().lower()
+        self.mode = "preview" if m in ("preview", "dry_run", "预演") else "normal"
+        if self.mode == "preview":
+            self.data.setdefault("_preview", {})
+        return self.mode
+
+    def get_mode(self) -> str:
+        return self.mode
 
     def _sanitize_settings(self):
         s = self.settings
@@ -147,6 +167,8 @@ class AdaptiveTuner:
         return dict(self.settings)
 
     def _bounds(self, key: str):
+        if self.mode == "preview":
+            return PREVIEW_FLOOR, PREVIEW_CAP
         d = _DEFAULTS.get(key) or {}
         lo = max(float(d.get("floor", 0.30)), float(self.settings["floor"]))
         hi = min(float(d.get("cap", 3.0)), float(self.settings["cap"]))
@@ -154,11 +176,21 @@ class AdaptiveTuner:
             hi = lo + max(0.10, float(self.settings["up_step"]))
         return lo, hi
 
+    def _store(self) -> dict:
+        if self.mode == "preview":
+            st = self.data.get("_preview")
+            if not isinstance(st, dict):
+                st = {}
+                self.data["_preview"] = st
+            return st
+        return self.data
+
     def _entry(self, key: str) -> dict:
         d = _DEFAULTS.get(key)
         default = d["default"] if d else 0.5
         lo, hi = self._bounds(key)
-        e = self.data.get(key)
+        store = self._store()
+        e = store.get(key)
         if not isinstance(e, dict):
             e = {}
         e.setdefault("delay", min(hi, max(lo, default)))
@@ -179,7 +211,7 @@ class AdaptiveTuner:
             e["delay"] = min(hi, max(lo, float(e.get("delay", default))))
         except Exception:
             e["delay"] = min(hi, max(lo, default))
-        self.data[key] = e
+        store[key] = e
         return e
 
     def get(self, key: str) -> float:
@@ -205,13 +237,13 @@ class AdaptiveTuner:
             e["hits"] += 1
             e["consecutive_success"] = int(e.get("consecutive_success", 0)) + 1
             # 连续成功：按设定步长逐步缩小，最低到下限 floor
-            step = float(self.settings["step"])
+            step = float(self.settings["step"]) if self.mode != "preview" else 0.05
             e["delay"] = max(float(e["floor"]), float(e["delay"]) - step)
         else:
             e["miss"] += 1
             e["consecutive_success"] = 0
             # 失败/超时：立即把间隔加大一档（重试由调用方执行），最高到上限 cap
-            up = float(self.settings["up_step"])
+            up = float(self.settings["up_step"]) if self.mode != "preview" else 0.20
             e["delay"] = min(float(e["cap"]), float(e["delay"]) + up)
 
     def record(self, key: str, elapsed_sec: float, ok: bool):
@@ -266,9 +298,10 @@ class AdaptiveTuner:
         return None
 
     def snapshot(self) -> dict:
-        """导出各步骤统计（供设置页/日志查看）。"""
+        """导出各步骤统计（供设置页/日志查看）；预演模式导出预演独立档位。"""
         out = {}
-        for k in list(_DEFAULTS.keys()) + [x for x in self.data if not str(x).startswith("_")]:
+        store = self._store()
+        for k in list(_DEFAULTS.keys()) + [x for x in store if not str(x).startswith("_")]:
             if k in out:
                 continue
             e = self._entry(k)
@@ -361,6 +394,6 @@ class AdaptiveTuner:
     def sleep(self, key: str):
         """纯盲等点：按当前档位 sleep（校验类不压缩，走下限固定等待）。"""
         if self._is_verify_key(key):
-            time.sleep(float(self.settings["floor"]))
+            time.sleep(0.10 if self.mode == "preview" else float(self.settings["floor"]))
             return
         time.sleep(self.get(key))

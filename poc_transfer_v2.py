@@ -18,7 +18,7 @@ import pyautogui
 import uiautomation as ua
 
 import poc_ui as u
-from poc_inbound_v2 import InboundV2, RowOutcome
+from poc_inbound_v2 import InboundV2, RowOutcome, AbortTaskError
 
 # 头部控件 AutomationId（1268×733 未最大化窗口实测）
 HEAD_IDS = {
@@ -39,12 +39,19 @@ class TransferV2(InboundV2):
     def __init__(self, client, cfg, log):
         super().__init__(client, cfg, log)
         self.head = {}
+        self.control_page = "inbound_transfer_doc"
 
     # ==================== 单据窗 / 控件定位 ====================
     def _by_id(self, aid, timeout=0.4):
         doc = self._doc()
-        ctl = doc.Control(searchDepth=14, AutomationId=aid)
-        if ctl.Exists(timeout):
+        def _locate():
+            ctl = doc.Control(searchDepth=14, AutomationId=aid)
+            if ctl.Exists(timeout):
+                return ctl
+            return None
+        key = f"aid:{aid}"
+        ctl = self.c.memory_control(self.control_page, key, doc, _locate)
+        if ctl is not None:
             return ctl
         return None
 
@@ -56,8 +63,14 @@ class TransferV2(InboundV2):
         ctl = self._by_id(aid)
         if ctl is None:
             raise RuntimeError(f"单据窗里找不到控件 {aid}")
-        r = ctl.BoundingRectangle
-        pyautogui.click(r.xcenter(), r.ycenter())
+        try:
+            try:
+                ctl.GetInvokePattern().Invoke()
+            except Exception:
+                ctl.Click()
+        except Exception:
+            ctl.SetFocus()
+            pyautogui.press("space")
         self._sleep(0.4)
         return ctl
 
@@ -72,11 +85,16 @@ class TransferV2(InboundV2):
                 btn = ch
                 break
         if btn is not None:
-            r = btn.BoundingRectangle
-            pyautogui.click(r.xcenter(), r.ycenter())
+            try:
+                btn.GetInvokePattern().Invoke()
+            except Exception:
+                btn.Click()
         else:
-            r = ctl.BoundingRectangle
-            pyautogui.click(r.right - 8, r.ycenter())
+            try:
+                ctl.Click()
+            except Exception:
+                ctl.SetFocus()
+                pyautogui.press("f4")
         for _ in range(8):
             pops = u._popup_windows(self.c.main)
             if pops:
@@ -93,8 +111,10 @@ class TransferV2(InboundV2):
             for nm in ("取消", "关闭"):
                 b = pop.ButtonControl(searchDepth=8, Name=nm)
                 if b.Exists(0.3):
-                    r = b.BoundingRectangle
-                    pyautogui.click(r.xcenter(), r.ycenter())
+                    try:
+                        b.GetInvokePattern().Invoke()
+                    except Exception:
+                        b.Click()
                     self._sleep(0.4)
                     return
             pyautogui.press("escape")
@@ -111,6 +131,7 @@ class TransferV2(InboundV2):
             return ""
         rows = self.c._popup_rows(pop)
         names = [str((r.get("名称") or {}).get("value") or "").strip() for r in rows]
+        self.c.remember_dropdown_options(self.control_page, label, names)
         self.log(f"    [{label}] 参照 {len(names)} 项：{'、'.join(names[:20])}")
         picked = None
         for r0 in rows:
@@ -119,8 +140,17 @@ class TransferV2(InboundV2):
                 continue
             if matcher(nm):
                 picked = nm
-                rr = r0["名称"]["rect"]
-                pyautogui.doubleClick((rr[0] + rr[2]) // 2, (rr[1] + rr[3]) // 2)
+                cell = r0["名称"]
+                ctrl = cell.get("control")
+                try:
+                    if ctrl is not None:
+                        ctrl.SetFocus()
+                        pyautogui.press("enter")
+                    else:
+                        raise RuntimeError("no ctrl")
+                except Exception:
+                    rr = cell["rect"]
+                    pyautogui.doubleClick((rr[0] + rr[2]) // 2, (rr[1] + rr[3]) // 2)
                 self._sleep(1.0)
                 break
         if picked is None:
@@ -175,6 +205,7 @@ class TransferV2(InboundV2):
             raise RuntimeError("「目的仓」参照弹窗没打开")
         names = self._names_of(pop)
         rows = self.c._popup_rows(pop)
+        self.c.remember_dropdown_options(self.control_page, "目的仓", names)
         self.log(f"    [目的仓] 备注解析「{want}」，参照可见：{'、'.join(names[:20])}")
         hit = None
         for r0 in rows:
@@ -234,21 +265,22 @@ class TransferV2(InboundV2):
         fe = q.Control(searchDepth=12, AutomationId="teFind")
         if not fe.Exists(1.0):
             raise RuntimeError("查询窗里找不到搜索框 teFind")
-        r = fe.BoundingRectangle
-        pyautogui.click(r.xcenter(), r.ycenter())
-        self._sleep(0.25)
+        fe.SetFocus()
+        self._sleep(0.15)
         pyautogui.hotkey("ctrl", "a")
-        self._sleep(0.1)
+        pyautogui.press("delete")
         c._set_clipboard(str(keyword))
         pyautogui.hotkey("ctrl", "v")
-        self._sleep(0.25)
+        self._sleep(0.15)
         bt = q.Control(searchDepth=12, AutomationId="btFind")
         if bt.Exists(0.5):
-            rr = bt.BoundingRectangle
-            pyautogui.click(rr.xcenter(), rr.ycenter())
+            try:
+                bt.GetInvokePattern().Invoke()
+            except Exception:
+                bt.Click()
         else:
             pyautogui.press("enter")
-        self._sleep(1.5)
+        self._sleep(1.2)
 
     def enter_row(self, item, idx):
         with self._quiet_watchdog(f"写调拨明细 {item.get('batch_no', '')}"):
@@ -258,6 +290,7 @@ class TransferV2(InboundV2):
         c = self.c
         batch = (item.get("batch_no") or "").strip()
         grade = (item.get("grade") or "").strip()
+        self._current_batch = batch
         c._force_front(c.doc_hwnd, maximize=True)
         self._sleep(0.4)
 
@@ -275,7 +308,7 @@ class TransferV2(InboundV2):
 
         c._force_front(dlg.NativeWindowHandle, maximize=False)
         self._sleep(0.4)
-        self._filter_query(dlg, batch)
+        self.run_step("筛选调拨查询", lambda: self._filter_query(dlg, batch), attempts=3)
         rows = c._popup_rows(dlg)
         self.log(f"    查询「{batch}」命中 {len(rows)} 行")
         hit = None
@@ -299,21 +332,21 @@ class TransferV2(InboundV2):
             if "选择" in (col or ""):
                 sel = cell
                 break
-        if sel and sel.get("rect"):
-            l, t, r, b = u.as_box(sel["rect"])
-            pyautogui.click((l + r) // 2, (t + b) // 2)
+        if sel:
+            self._click_cell_control(sel, action="toggle")
         else:
             first = next(iter(hit.values()))
-            l, t, r, b = u.as_box(first["rect"])
-            pyautogui.click((l + r) // 2 - 250, (t + b) // 2)
-        self._sleep(0.5)
+            self._click_cell_control(first, action="click")
+        self._sleep(0.4)
 
         ok_btn = dlg.Control(searchDepth=6, AutomationId="tAdd")
         if not ok_btn.Exists(0.5):
             raise RuntimeError("查询窗里找不到『确认』按钮 tAdd")
-        rr = ok_btn.BoundingRectangle
-        pyautogui.click(rr.xcenter(), rr.ycenter())
-        self._sleep(2.2)
+        try:
+            ok_btn.GetInvokePattern().Invoke()
+        except Exception:
+            ok_btn.Click()
+        self._sleep(2.0)
 
         # 建档/切窗返回后：重新激活单据窗，按列名重新定位（不吃旧焦点）
         c._force_front(c.doc_hwnd, maximize=False)
@@ -337,7 +370,7 @@ class TransferV2(InboundV2):
         self._fill_cell(row_no, "重量", item.get("weight"), numeric=True)
         # 备注：调拨明细没有备注列，按口径一律不填；单据头备注也不写
         self.ensure_location(row_no)
-        self.commit_grid_edit()
+        self.run_step("提交调拨明细编辑", self.commit_grid_edit, attempts=3)
         self.recheck_numbers(row_no, item)
         return True
 
@@ -473,12 +506,20 @@ class TransferV2(InboundV2):
         return self.row_checks, ""
 
     # ==================== 主流程 ====================
-    def run(self, rows, save=True, approve=True, doc_date=""):
+    def run(self, rows, save=True, approve=False, doc_date=""):
         if doc_date:
             self.doc_date = doc_date
+        try:
+            self.c.tuner.set_mode("preview" if self.preview_mode else "normal")
+        except Exception:
+            pass
         rows_all = list(rows or [])
         self.outcomes = [RowOutcome(r) for r in rows_all]
         by_row = {id(o.row): o for o in self.outcomes}
+        if self.preview_mode:
+            self.log("=== 预演模式（只填不保存）：调拨入库完整开单/写表头/写明细/逐行回读，停在保存前；不保存、不审核、不生成单号 ===")
+            save = False
+            approve = False
 
         def mark(row, state, reason="", doc_no=""):
             o = by_row.get(id(row))
@@ -486,6 +527,23 @@ class TransferV2(InboundV2):
                 o.mark(state, reason, doc_no)
             self.log(f"  → 行 {row.get('row')} {row.get('batch_no')}：{state}"
                      + (f"（{reason}）" if reason else "") + (f" 单号 {doc_no}" if doc_no else ""))
+
+        stop_all = False
+
+        def _check_stop(label, err):
+            nonlocal stop_all
+            if isinstance(err, AbortTaskError):
+                stop_all = True
+                return True
+            try:
+                hit = self._note_group_failure(label, err)
+            except AbortTaskError as ae:
+                self.log(f"  [止损] {ae}")
+                stop_all = True
+                return True
+            if hit:
+                stop_all = True
+            return hit
 
         # 按调拨出库仓库分组：一张单只能一个出库仓
         groups = {}
@@ -497,12 +555,23 @@ class TransferV2(InboundV2):
             groups.setdefault(wh, []).append(r)
 
         for wh, grp in groups.items():
+            if stop_all:
+                break
             self.log(f"=== 调拨入库单：调出仓「{wh}」，{len(grp)} 条 ===")
             try:
                 self._call_quiet("开调拨单", self.open_doc)
+                if not getattr(self, "memory_scanned", False):
+                    try:
+                        self.c.ensure_control_memory(self.control_page, self.c.ua.ControlFromHandle(self.c.doc_hwnd))
+                    except Exception as me:
+                        self.log(f"  [控件记忆] 单据页扫描跳过：{me}")
+                    self.memory_scanned = True
             except Exception as e:
                 for r in grp:
                     mark(r, RowOutcome.FAILED, f"开单失败：{e}")
+                self._check_stop("开调拨单", e)
+                if stop_all:
+                    break
                 continue
 
             # 新增空白单后第一件事：日期强制写成选定业务日期
@@ -516,6 +585,8 @@ class TransferV2(InboundV2):
                     self._close_discard()
                     for r in grp:
                         mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
+                    if self._check_stop("单据日期", e):
+                        break
                     continue
             try:
                 self._call_quiet("写表头", self.set_operator)
@@ -548,6 +619,9 @@ class TransferV2(InboundV2):
                 for r in entered:
                     mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
+                self._check_stop("录入调拨明细", err)
+                if stop_all:
+                    break
                 continue
 
             audit = self._call_quiet("保存前校验", self.audit_doc)
@@ -558,6 +632,8 @@ class TransferV2(InboundV2):
                 for r in grp:
                     mark(r, RowOutcome.FAILED, "保存前校验不通过：" + "；".join(audit["problems"]))
                 self._close_discard()
+                if self._check_stop("保存前校验", RuntimeError("；".join(audit["problems"]))):
+                    break
                 continue
 
             saved, doc_no = False, ""
@@ -568,6 +644,13 @@ class TransferV2(InboundV2):
                     from poc_preflight import ensure_doc_date
                     self._call_quiet("写单据日期", ensure_doc_date,
                                      self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                if self.preview_mode:
+                    audit2 = self._call_quiet("预演回读比对", self.audit_doc)
+                    rep = self._finish_preview(grp, audit2, f"调拨入库/调出仓{wh}", mark)
+                    if not rep["ok"]:
+                        if self._check_stop("预演比对", RuntimeError("预演逐行/总计比对不一致")):
+                            break
+                    continue
                 if save:
                     self._call_quiet("保存单据", self.c.save)
                     for _ in range(12):
@@ -591,6 +674,11 @@ class TransferV2(InboundV2):
                              f"日期 {self.read_id('tDate')}）")
             except Exception as e:
                 self.log(f"  [保存/审核失败] {type(e).__name__}: {e}")
+                if self._check_stop("保存/审核", e):
+                    for r in grp:
+                        mark(r, RowOutcome.FAILED, f"保存/审核失败：{type(e).__name__}: {e}")
+                    self._close_discard()
+                    break
 
             if saved:
                 state = RowOutcome.SUCCESS if approve else RowOutcome.DRAFT
@@ -600,8 +688,16 @@ class TransferV2(InboundV2):
             else:
                 for r in grp:
                     mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
+                if self._check_stop("保存单据", RuntimeError("保存未成功：POC 没生成单号")):
+                    self._close_discard()
+                    break
             self._call_quiet("关闭单据", self.c.close_doc)
             self._sleep(0.8)
             self.c.doc_hwnd = None
 
+        if stop_all:
+            for o in self.outcomes:
+                if o.state is None:
+                    o.mark(RowOutcome.FAILED, "连续同因失败已止损，剩余任务未执行")
+            self.log("  [止损] 本次任务已中止，剩余未执行行已标记失败，请查看截图与日志后重试")
         return self._summary()

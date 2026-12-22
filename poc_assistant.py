@@ -806,7 +806,8 @@ class AssistantApp:
             uik.var_field_block(body3, lab, var, unit="s", row=row, col=col, step=step,
                                 decimals=2, width=8, padx=padx)
         tk.Label(c3.inner,
-                 text="默认 最小0.30 / 最大3.00 / 步长0.05 / 失败+0.20；冷启动用保守默认值，跑顺后自动收窄并记住每步成功率与稳定控件定位方式。",
+                 text="默认 最小0.30 / 最大3.00 / 步长0.05 / 失败+0.20；冷启动用保守默认值，跑顺后自动收窄并记住每步成功率与稳定控件定位方式。\n"
+                      "预演模式（只填不保存）自动切到独立档位 0.10~0.30 秒，不污染正式模式的自适应结果；明细按控件接口行索引写入，成功只在关键节点和失败时截图。",
                  bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
                  justify="left").pack(anchor="w")
 
@@ -832,7 +833,8 @@ class AssistantApp:
         uik.Toggle(r_auto, self.wd_auto_dismiss_var).pack(side="right")
         tk.Label(c4.inner,
                  text="默认 消息超时5000ms / 忙碌上限45秒 / 每2秒探测一次 / 连续3次才进入忙碌等待 / 恢复重试2次；"
-                      "进程消失或窗口句柄失效才立即暂停，持续超上限仍无响应才判定真异常（暂停前先重新激活窗口并重连接口）。",
+                      "进程消失或窗口句柄失效才立即暂停，持续超上限仍无响应才判定真异常（暂停前先重新激活窗口并重连接口）。\n"
+                      "预演模式会自动放宽看门狗阈值（消息超时×1.5、忙碌等待×2.5、总超时×2）；正式模式仍按上面严格阈值判定。",
                  bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
                  justify="left").pack(anchor="w")
 
@@ -1006,6 +1008,7 @@ class AssistantApp:
             "rules_text": rules_text,
         }
         self.cfg["error_export_dir"] = self.error_export_dir_var.get().strip()
+        self.cfg["preview_mode"] = bool(self.preview_var.get()) if hasattr(self, "preview_var") else bool(self.cfg.get("preview_mode", False))
         self.cfg["watchdog"] = {
             "msg_timeout_ms": wd_msg, "busy_wait_sec": wd_busy, "probe_interval_sec": wd_intv,
             "confirm_count": wd_cnt, "recover_retries": wd_retry,
@@ -1312,8 +1315,9 @@ class AssistantApp:
 
         # POC 选项（默认：启动不连 POC · 切换方向不碰 POC · 读取前自动同步日期）
         self.apply_var = tk.BooleanVar(value=True)
+        self.preview_var = tk.BooleanVar(value=bool(self.cfg.get("preview_mode", False)))
         self.save_var = tk.BooleanVar(value=True)
-        self.approve_var = tk.BooleanVar(value=True)
+        self.approve_var = tk.BooleanVar(value=False)
         self.match_var = tk.BooleanVar(value=True)
         opt_row("POC 选项", [
             ("启动后自动连接 POC", self.auto_connect_var, self._on_poc_opt_change),
@@ -1324,10 +1328,16 @@ class AssistantApp:
         ])
         r_opt = opt_row("录入选项", [
             ("连接 POC 录入", self.apply_var),
+            ("预演模式（只填不保存）", self.preview_var, self._on_preview_toggle, "#B45309"),
             ("保存草稿（待审核）", self.save_var),
             ("审核（高风险）", self.approve_var, self._confirm_entry_approve, uik.WARNING),
             ("比对已有单(不新建)", self.match_var),
         ])
+        tk.Label(self.opt_body,
+                 text="预演模式：完整开单/写表头/写明细/逐行回读比对后停在保存前，不点保存/审核、不生成单号，结束关闭未保存窗体并输出逐行与总计比对报告；"
+                      "正式模式默认只保存草稿、不自动审核，审核/清理/删除仍需二次确认。",
+                 bg=uik.CARD, fg="#B45309", font=uik.F(8), wraplength=1100,
+                 justify="left").pack(anchor="w", pady=(0, 2))
         tk.Label(r_opt, text="只录前 N 条(0=全部):", bg=uik.CARD, fg=uik.MUTED,
                  font=uik.F(9)).pack(side="left", padx=(8, 4))
         self.limit_var = tk.StringVar(value="0")
@@ -1342,6 +1352,18 @@ class AssistantApp:
                       "只有手动点『比对 POC 已录』或『开始录入』才连接 POC 并按助手业务日期同步查询（绝不用系统当天日期覆盖）。",
                  bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=1100,
                  justify="left").pack(anchor="w", pady=(0, 2))
+
+    def _on_preview_toggle(self):
+        on = bool(self.preview_var.get())
+        if on:
+            self.approve_var.set(False)
+        self.cfg["preview_mode"] = on
+        try:
+            self._save_cfg()
+        except Exception:
+            pass
+        self._log("[预演模式] " + ("开启：只填不保存，不点保存/审核/不生成单号，结束后关闭未保存窗体并输出比对报告"
+                                   if on else "关闭：恢复正式录入（默认保存草稿、不自动审核）"))
 
     def _toggle_options(self, _e=None):
         if not self.opt_open:
@@ -1548,8 +1570,15 @@ class AssistantApp:
         from poc_outbound import PocInboundClient, PocTransferClient, PocClient, ANCHORS
         rt = enh.speed_runtime(self.speed_var.get(), self.cfg.get("runtime", {}))
         rt["dry_run"] = False
-        rt["save_document"] = self.save_var.get()
-        rt["approve_document"] = self.approve_var.get()
+        _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+        rt["preview_mode"] = _pv
+        rt["shot_key_only"] = True
+        rt["save_document"] = False if _pv else self.save_var.get()
+        rt["approve_document"] = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+        if _pv:
+            rt["step_delay_ms"] = min(int(rt.get("step_delay_ms", 180) or 180), 40)
+            rt["action_delay_ms"] = min(int(rt.get("action_delay_ms", 300) or 300), 60)
+            self._log("[预演模式] 一键流程启用只填不保存：不保存、不审核、不生成单号")
 
         def step(item, idx, total, client, fn):
             nonlocal success, failed
@@ -1701,7 +1730,10 @@ class AssistantApp:
             return
         if not messagebox.askyesno("一键执行确认",
                                    f"即将一键执行：{title} {len(use_rows)} 条明细。\n"
-                                   f"速度={self.speed_var.get()}，保存={self.save_var.get()}，审核={self.approve_var.get()}。\n"
+                                   f"速度={self.speed_var.get()}，"
+                                   f"模式={'预演（只填不保存）' if bool(getattr(self,'preview_var',None) and self.preview_var.get()) else '正式'}，"
+                                   f"保存={bool(self.save_var.get()) and not bool(getattr(self,'preview_var',None) and self.preview_var.get())}，"
+                                   f"审核={bool(self.approve_var.get() and self.save_var.get()) and not bool(getattr(self,'preview_var',None) and self.preview_var.get())}。\n"
                                    f"中途可点「紧急停止」，进度自动保存为断点。\n是否开始？"):
             return
         self.enh_busy = True
@@ -5479,11 +5511,19 @@ class AssistantApp:
         except Exception:
             pass
 
-    def _attach_watchdog(self, client, timeout_sec: float = 180.0):
-        """按助手设置创建并挂上看门狗：分级探测 + 忙碌自动恢复 + 弹窗自动处理。"""
+    def _attach_watchdog(self, client, timeout_sec: float = 180.0, preview: bool = False):
+        """按助手设置创建并挂上看门狗：分级探测 + 忙碌自动恢复 + 弹窗自动处理。
+        预演模式放宽阈值（超时×2、忙碌等待×2.5、消息超时×1.5），正式模式保持原严格配置。"""
         if self._resume_mod is None:
             return None
-        wc = self._watchdog_settings()
+        wc = dict(self._watchdog_settings())
+        if preview:
+            wc["msg_timeout_ms"] = int(round(wc["msg_timeout_ms"] * 1.5))
+            wc["busy_wait_sec"] = round(float(wc["busy_wait_sec"]) * 2.5, 1)
+            wc["probe_interval_sec"] = round(max(0.2, float(wc["probe_interval_sec"]) * 1.5), 1)
+            timeout_sec = float(timeout_sec) * 2.0
+            self._log(f"[POC看门狗·预演放宽] 消息超时={wc['msg_timeout_ms']}ms 忙碌等待上限={wc['busy_wait_sec']:g}s "
+                      f"探测间隔={wc['probe_interval_sec']:g}s 总超时={timeout_sec:g}s（正式模式仍用原严格阈值）")
         wd = self._resume_mod.RunWatchdog(
             lambda: getattr(getattr(client, "main", None), "NativeWindowHandle", 0) or 0,
             timeout_sec=timeout_sec, log=self._log,
@@ -5503,9 +5543,10 @@ class AssistantApp:
         return wd
 
     def _start_client_watchdog(self, client, timeout_sec: float = 180.0):
-        """给 PocClient 挂 POC 看门狗（分级探测 + 忙碌自动恢复）。"""
+        """给 PocClient 挂 POC 看门狗（分级探测 + 忙碌自动恢复）；预演模式自动放宽阈值。"""
         try:
-            return self._attach_watchdog(client, timeout_sec)
+            pv = bool(getattr(client, "preview_mode", False) or self.cfg.get("preview_mode", False))
+            return self._attach_watchdog(client, timeout_sec, preview=pv)
         except Exception as e:
             self._log(f"[看门狗] 启动失败（继续执行）: {e}")
             return None
@@ -6472,6 +6513,11 @@ class AssistantApp:
             messagebox.showinfo("空跑", "当前未勾选「连接 POC 录入」，只读取/导出清单，不操作 POC。")
             return
 
+        # 录入模式：预演只填不保存（不保存/不审核/不生成单号）；正式模式默认只保存草稿、不自动审核
+        _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+        _save_rt = False if _pv else bool(self.save_var.get())
+        _approve_rt = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+
         # 采购入库：POC 一张单只能挂一个供应商，按供应商分组，每组开一张单
         groups = None
         no_sup = []
@@ -6498,23 +6544,26 @@ class AssistantApp:
             if guessed:
                 tip += (f"其中 {len(guessed)} 条的品牌在映射表里没配供应商，会用品牌名去 POC 里试搜，"
                         f"搜不到就跳过留给人工。\n")
-            tip += f"保存草稿={self.save_var.get()}，审核={self.approve_var.get()}。\n是否继续？"
+            tip += (f"录入模式={'预演模式（只填不保存，不点保存/审核/不生成单号）' if _pv else '正式模式'}，"
+                    f"保存草稿={_save_rt}，审核={_approve_rt}。\n是否继续？")
             if not groups and not transfer_rows:
                 messagebox.showinfo("提示", "这些行都取不到供应商，没法定供应商开单。\n"
                                             "请先在映射表里配上品牌→供应商再试。")
                 return
         else:
             tip = (f"即将连接 POC 录入「{title}」{len(use_rows)} 条明细。\n"
-                   f"保存草稿={self.save_var.get()}，审核={self.approve_var.get()}。\n是否继续？")
+                   f"录入模式={'预演模式（只填不保存，不点保存/审核/不生成单号）' if _pv else '正式模式'}，"
+                   f"保存草稿={_save_rt}，审核={_approve_rt}。\n是否继续？")
         if not messagebox.askyesno("确认", tip):
             return
 
         self.run_btn.configure(state="disabled")
         target_date = self._target_date()
         self._log(f"本次业务日期（按界面所选页签）：{target_date}")
+        self._log(f"[录入模式] {'预演模式（只填不保存）' if _pv else '正式模式（默认保存草稿、不自动审核）'}")
         # 断点续跑：点「开始录入」先把每条拆成独立任务（批号/动作/件数/重量/仓库/日期）原子写入进度文件
         try:
-            if self._resume_mod is not None:
+            if self._resume_mod is not None and not _pv:
                 _pa = self._resume_mod.TaskProgress().active()
                 if _pa:
                     _sm = self._resume_mod.TaskProgress().summary(_pa)
@@ -6554,8 +6603,9 @@ class AssistantApp:
                 tp.create_run(flow, title2, all_task_rows, action=action,
                               warehouse=wh, date=target_date,
                               extra={"record_title": title,
-                                     "save": bool(self.save_var.get()),
-                                     "approve": bool(self.approve_var.get() and self.save_var.get())},
+                                     "preview_mode": _pv,
+                                     "save": bool(self.save_var.get()) and not _pv,
+                                     "approve": bool(self.approve_var.get() and self.save_var.get() and not _pv)},
                               action_fn=action_fn)
                 for task, orig in zip(tp.data["tasks"], all_task_rows):
                     orig["_task_id"] = task["id"]
@@ -6771,6 +6821,100 @@ class AssistantApp:
             self._in_mixed_sub = False
             self.root.after(0, lambda: self.run_btn.configure(state="normal"))
 
+    def _save_preview_text(self, label, text):
+        try:
+            day = datetime.now().strftime("%Y-%m-%d")
+            folder = os.path.join(HERE, "_poc_data", "preview_reports", day)
+            os.makedirs(folder, exist_ok=True)
+            safe = re.sub(r'[\\/:*?"<>|\s]+', "_", str(label or "预演"))[:40]
+            path = os.path.join(folder, f"预演比对报告_{datetime.now().strftime('%H%M%S_%f')}_{safe}.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            return path
+        except Exception as e:
+            self._log(f"  [提示] 预演报告写文件失败：{e}")
+            return ""
+
+    @staticmethod
+    def _rev_cell(row, col):
+        v = (row or {}).get(col)
+        if isinstance(v, dict):
+            v = v.get("value")
+        return "" if v is None else str(v).strip()
+
+    def _build_outbound_preview_report(self, items, rev, part):
+        rows = rev.get("rows") or {}
+        lines = [
+            f"【预演模式比对报告】方向：{part}  时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            "说明：已完整执行开单/表头/逐行录入/整单复核回读，停在保存前；未点保存、未点审核、未生成单号，结束后关闭未保存窗体。",
+            "",
+            "逐行比对：",
+        ]
+        all_ok = True
+        rep_p = rep_w = act_p = act_w = 0.0
+        matched = 0
+        for i, it in enumerate(items, 1):
+            batch = str(it.get("batch_no") or "").strip()
+            wp = float(it.get("pieces") or 0)
+            ww = float(it.get("weight") or 0)
+            rep_p += wp; rep_w += ww
+            row = rows.get(i) or rows.get(str(i)) or {}
+            if not row:
+                all_ok = False
+                lines.append(f"第{i}行 批号 {batch}｜报表值：{wp:g} 件 / {ww:.2f} kg → 实填值：未读到对应行 → 是否一致：否")
+                continue
+            matched += 1
+            gb = self._rev_cell(row, "批号")
+            try:
+                gp = float(self._rev_cell(row, "件数").replace(",", "") or 0)
+            except Exception:
+                gp = 0.0
+            try:
+                gw = float(self._rev_cell(row, "重量").replace(",", "") or 0)
+            except Exception:
+                gw = 0.0
+            act_p += gp; act_w += gw
+            ok = (not gb or gb.strip() == batch) and abs(gp - wp) <= 0.011 \
+                 and abs(gw - ww) <= max(0.011, abs(ww) * 0.001)
+            if not ok:
+                all_ok = False
+            lines.append(f"第{i}行 批号 {batch}｜报表值：{wp:g} 件 / {ww:.2f} kg → "
+                         f"实填值：{gp:g} 件 / {gw:.2f} kg → 是否一致：{'是' if ok else '否'}")
+        count_ok = len(rows) == len(items) and matched == len(items)
+        pcs_ok = abs(act_p - rep_p) <= 0.011
+        wt_ok = abs(act_w - rep_w) <= max(0.011, abs(rep_w) * 0.001)
+        if not (count_ok and pcs_ok and wt_ok):
+            all_ok = False
+        if not rev.get("ok", False):
+            all_ok = False
+            for p in rev.get("problems") or []:
+                lines.append(f"整单复核问题：{p}")
+        lines.extend([
+            "",
+            "总计比对：",
+            f"条数：报表值 {len(items)} 条 → 实填值 {len(rows)} 条（匹配 {matched} 条）→ 是否一致：{'是' if count_ok else '否'}",
+            f"件数合计：报表值 {rep_p:g} → 实填值 {act_p:g} → 是否一致：{'是' if pcs_ok else '否'}",
+            f"重量合计：报表值 {rep_w:.2f} kg → 实填值 {act_w:.2f} kg → 是否一致：{'是' if wt_ok else '否'}",
+            f"结论：{'通过（逐行与总计全部一致，未保存）' if all_ok else '不通过（存在不一致，未保存）'}",
+        ])
+        return {"ok": bool(all_ok), "text": "\n".join(lines)}
+
+    def _preview_popup(self, ok, report_text, path="", title="预演比对报告"):
+        """预演结束提示：明确通过/不通过与报告路径；完整报告已写日志和 txt 文件。"""
+        text = str(report_text or "")
+        tail = text[-2500:] if len(text) > 2500 else text
+        body = (f"{'✔ 预演通过（逐行与总计全部一致，未保存、未审核、未生成单号）' if ok else '✘ 预演未通过（存在不一致，未保存、未审核、未生成单号）'}\n\n"
+                + tail + (f"\n\n报告文件：{path}" if path else ""))
+        def _show():
+            if ok:
+                messagebox.showinfo(title, body)
+            else:
+                messagebox.showwarning(title, body)
+        try:
+            self._ui(_show)
+        except Exception:
+            pass
+
     # ---------- 采购入库 ----------
     def _run_inbound(self, groups, no_sup, date=""):
         runner = None
@@ -6782,9 +6926,15 @@ class AssistantApp:
             from poc_inbound_v2 import InboundV2
             date = date or self._target_date()
             rt = dict(self.cfg["runtime"])
+            _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
             rt["dry_run"] = False
-            rt["save_document"] = self.save_var.get()
-            rt["approve_document"] = self.approve_var.get()
+            rt["preview_mode"] = _pv
+            rt["shot_key_only"] = True
+            rt["save_document"] = False if _pv else self.save_var.get()
+            rt["approve_document"] = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+            if _pv:
+                rt["step_delay_ms"] = min(int(rt.get("step_delay_ms", 180) or 180), 40)
+                rt["action_delay_ms"] = min(int(rt.get("action_delay_ms", 300) or 300), 60)
             client = PocInboundClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
             client.page_log = self._log
@@ -6804,6 +6954,11 @@ class AssistantApp:
                                    skip_date=bool(self.match_var.get())):
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
+            try:
+                _ls = client._find_mdi_child("原料采购入库列表") or client.main
+                client.ensure_control_memory("inbound_purchase_list", _ls)
+            except Exception as e:
+                self._log(f"[控件记忆] 采购入库列表页扫描跳过：{e}")
             if self.match_var.get():
                 self._refresh_poc_details_for(date, keep_list="原料采购入库列表")
             if not getattr(self, "poc_read_ok", False):
@@ -6824,9 +6979,17 @@ class AssistantApp:
             runner = InboundV2(client, self.cfg, self._log)
             runner.fail_shot_hook = self._failure_shot
             counts, total = runner.run(groups, no_sup,
-                                       save=self.save_var.get(),
-                                       approve=self.approve_var.get(),
+                                       save=(False if _pv else self.save_var.get()),
+                                       approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
                                        doc_date=date)
+            if _pv:
+                self._log(runner.preview_report or "（预演无报告）")
+                self._log(f"采购入库预演结束：预演通过 {counts.get('预演通过', 0)}、预演不通过 {counts.get('预演不通过', 0)}、"
+                          f"跳过 {counts.get('跳过', 0)}、失败 {counts.get('失败', 0)}，共 {total} 行（未保存、未审核、未生成单号）")
+                self._preview_popup(runner.preview_ok, runner.preview_report,
+                                    getattr(runner, "preview_report_path", ""),
+                                    "采购入库 · 预演比对报告")
+                return
             self._mark_rows_from_outcomes(runner)
             ok_rows = [o.row for o in runner.outcomes
                        if o.state in ("成功", "已存草稿")]
@@ -6907,9 +7070,15 @@ class AssistantApp:
             from poc_transfer_v2 import TransferV2
             date = date or self._target_date()
             rt = dict(self.cfg["runtime"])
+            _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
             rt["dry_run"] = False
-            rt["save_document"] = self.save_var.get()
-            rt["approve_document"] = self.approve_var.get()
+            rt["preview_mode"] = _pv
+            rt["shot_key_only"] = True
+            rt["save_document"] = False if _pv else self.save_var.get()
+            rt["approve_document"] = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+            if _pv:
+                rt["step_delay_ms"] = min(int(rt.get("step_delay_ms", 180) or 180), 40)
+                rt["action_delay_ms"] = min(int(rt.get("action_delay_ms", 300) or 300), 60)
             client = PocTransferClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
             client.page_log = self._log
@@ -6927,6 +7096,11 @@ class AssistantApp:
                                    skip_date=bool(self.match_var.get())):
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
+            try:
+                _ls = client._find_mdi_child("原料其它入库列表") or client.main
+                client.ensure_control_memory("inbound_transfer_list", _ls)
+            except Exception as e:
+                self._log(f"[控件记忆] 调拨入库列表页扫描跳过：{e}")
             if self.match_var.get():
                 self._refresh_poc_details_for(date, keep_list="原料其它入库列表")
             if not getattr(self, "poc_read_ok", False):
@@ -6944,9 +7118,17 @@ class AssistantApp:
             runner = TransferV2(client, self.cfg, self._log)
             runner.fail_shot_hook = self._failure_shot
             counts, total = runner.run(rows,
-                                       save=self.save_var.get(),
-                                       approve=self.approve_var.get(),
+                                       save=(False if _pv else self.save_var.get()),
+                                       approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
                                        doc_date=date)
+            if _pv:
+                self._log(runner.preview_report or "（预演无报告）")
+                self._log(f"调拨入库预演结束：预演通过 {counts.get('预演通过', 0)}、预演不通过 {counts.get('预演不通过', 0)}、"
+                          f"跳过 {counts.get('跳过', 0)}、失败 {counts.get('失败', 0)}，共 {total} 行（未保存、未审核、未生成单号）")
+                self._preview_popup(runner.preview_ok, runner.preview_report,
+                                    getattr(runner, "preview_report_path", ""),
+                                    "调拨入库 · 预演比对报告")
+                return
             self._mark_rows_from_outcomes(runner)
             ok_rows = [o.row for o in runner.outcomes
                        if o.state in ("成功", "已存草稿")]
@@ -7067,6 +7249,11 @@ class AssistantApp:
         else:
             self._log(f"[{tag}] 共 {len(rows)} 条，单张上限 {max_rows} 条，开 1 张单。")
         success, failed, docs = [], [], []
+        preview_items, preview_failed, preview_reports = [], [], []
+        _is_preview = bool(client.cfg.get("preview_mode") or getattr(client, "preview_mode", False))
+        preview_bad_streak = 0
+        _last_chunk_fail_sig = ""
+        _chunk_fail_streak = 0
         idx_all = 0
         for ci, chunk in enumerate(chunks, 1):
             part = f"{tag}单第{ci}/{len(chunks)}张" if len(chunks) > 1 else f"{tag}单"
@@ -7080,6 +7267,12 @@ class AssistantApp:
             try:
                 self._log("已连接 POC，导航到出库列表并开单…")
                 client.open_new_outbound()
+                if not getattr(client, "_outbound_doc_mem_scanned", False):
+                    try:
+                        client.ensure_control_memory("outbound_doc", client.ua.ControlFromHandle(client.doc_hwnd))
+                    except Exception as me:
+                        self._log(f"[控件记忆] 出库单据页扫描跳过：{me}")
+                    client._outbound_doc_mem_scanned = True
                 for w in getattr(client, "warnings", []):
                     self._log("  [需人工补] " + w)
                 missing, values = client.validate_outbound_header()
@@ -7165,6 +7358,29 @@ class AssistantApp:
                     client.close_doc()
                 except Exception:
                     pass
+                _sig = re.sub(r"\b[A-Za-z]*\d[\w.\-]*\b", "<ID>", reason)
+                _sig = re.sub(r"\b\d+(?:\.\d+)?\b", "#", _sig).strip()[:180]
+                if _sig == _last_chunk_fail_sig:
+                    _chunk_fail_streak += 1
+                else:
+                    _last_chunk_fail_sig = _sig
+                    _chunk_fail_streak = 1
+                if _chunk_fail_streak >= 2:
+                    _stop_reason = f"同一原因连续失败2次，已止损中止本次出库任务：{reason}"
+                    self._log(f"[{part} 止损] {_stop_reason}")
+                    for rem in chunks[ci:]:
+                        for it in rem:
+                            if it not in success and all(it is not x[0] for x in failed):
+                                failed.append((it, _stop_reason))
+                                if tp is not None:
+                                    try:
+                                        tid = it.get("_task_id")
+                                        if tid is not None:
+                                            tp.mark_failed(tid, _stop_reason)
+                                    except Exception:
+                                        pass
+                    return {"success": success, "failed": failed, "docs": docs,
+                            "existing": existing_items, "aborted": True, "error": _stop_reason}
                 continue
 
             # 保存前整单复核：滚回顶部逐屏回读全部行 + 底部合计
@@ -7205,8 +7421,48 @@ class AssistantApp:
 
             dpcs, dwt = rev.get("doc_sum", (0.0, 0.0))
             ftr = rev.get("footer", (None, None))
+            _chunk_fail_streak = 0
+            _last_chunk_fail_sig = ""
             self._log(f"[整单复核通过] {part} 行数={len(ok_items)} 合计={dpcs}件/{dwt}kg "
                       f"底部合计OCR={ftr[0]}件/{ftr[1]}kg 逐行回读全部一致 ✔")
+            if _is_preview:
+                # 预演模式：停在保存前，不点保存/审核、不生成单号；输出逐行+总计报告后放弃关闭
+                rep = self._build_outbound_preview_report(ok_items, rev, part)
+                path = self._save_preview_text(part, rep["text"])
+                self._log(rep["text"])
+                if path:
+                    self._log(f"  预演比对报告已保存：{path}")
+                preview_reports.append({"ok": rep["ok"], "text": rep["text"], "path": path})
+                if rep["ok"]:
+                    preview_items.extend(ok_items)
+                    preview_bad_streak = 0
+                else:
+                    preview_bad_streak += 1
+                    _shot_p = self._failure_shot(
+                        ok_items[0].get("batch_no", "") if ok_items else "", f"{part}预演比对不一致")
+                    for it in ok_items:
+                        preview_failed.append((it, "预演比对存在不一致（未保存）"
+                                               + (f"｜截图={os.path.basename(_shot_p)}" if _shot_p else "")))
+                try:
+                    if hasattr(client, "discard_doc"):
+                        client.discard_doc()
+                    else:
+                        client.close_doc()
+                except Exception as e:
+                    self._log(f"  [预演] 放弃关闭未保存单据失败：{e}")
+                if preview_bad_streak >= 2:
+                    _reason = "预演比对连续2张单不一致，已止损中止"
+                    for rem in chunks[ci:]:
+                        for it in rem:
+                            if it not in preview_items and all(it is not x[0] for x in preview_failed):
+                                preview_failed.append((it, _reason))
+                    self._log(f"[{part} 预演止损] {_reason}")
+                    return {"success": success, "failed": failed, "docs": docs,
+                            "existing": existing_items, "aborted": True, "error": _reason,
+                            "preview": True, "preview_items": preview_items,
+                            "preview_failed": preview_failed, "preview_reports": preview_reports,
+                            "preview_ok": False}
+                continue
             if tp is not None:
                 try:
                     tp.set_step(f"{part} 整单复核通过（{len(ok_items)} 行/{dpcs}件/{dwt}kg），准备保存",
@@ -7310,11 +7566,20 @@ class AssistantApp:
                 client.close_doc()
             except Exception:
                 pass
+        if _is_preview:
+            return {"success": success, "failed": failed, "docs": docs,
+                    "existing": existing_items, "aborted": False, "preview": True,
+                    "preview_items": preview_items, "preview_failed": preview_failed,
+                    "preview_reports": preview_reports,
+                    "preview_ok": bool(preview_items) and not preview_failed}
         return {"success": success, "failed": failed, "docs": docs,
                 "existing": existing_items, "aborted": False}
 
     def _run_outbound(self, rows):
         self._begin_run_tracking("领用出库")
+        _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+        if _pv:
+            self._run_progress = None
         # 续跑沿用断点任务里的业务日期（重启后助手页签可能已变，不能跟着变）
         _resume_date = str(getattr(self, "_resume_task_date", "") or "").strip()
         _cur_sheet_date = ""
@@ -7329,7 +7594,7 @@ class AssistantApp:
         # 断点续跑：若调用方未预设进度（例如直接调用），先按条拆任务落盘
         if getattr(self, "_run_progress", None) is None or not getattr(self._run_progress, "data", None):
             try:
-                if self._resume_mod is not None:
+                if self._resume_mod is not None and not bool(getattr(self, "preview_var", None) and self.preview_var.get()):
                     tp = self._resume_mod.TaskProgress()
                     date = _biz_date
                     wh = self._task_warehouse()
@@ -7344,15 +7609,20 @@ class AssistantApp:
             except Exception as e:
                 self._log(f"[断点续跑] 写入进度文件失败（不影响本次执行）: {type(e).__name__}: {e}")
                 self._run_progress = None
-        tp = getattr(self, "_run_progress", None)
+        tp = None if _pv else getattr(self, "_run_progress", None)
         client = None
         _wd = None
         try:
             from poc_outbound import PocClient, ANCHORS, ListPageNotReadyError
             rt = dict(self.cfg["runtime"])
             rt["dry_run"] = False
-            rt["save_document"] = self.save_var.get()
-            rt["approve_document"] = self.approve_var.get() and self.save_var.get()
+            rt["preview_mode"] = _pv
+            rt["shot_key_only"] = True
+            rt["save_document"] = False if _pv else self.save_var.get()
+            rt["approve_document"] = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+            if _pv:
+                rt["step_delay_ms"] = min(int(rt.get("step_delay_ms", 180) or 180), 40)
+                rt["action_delay_ms"] = min(int(rt.get("action_delay_ms", 300) or 300), 60)
             client = PocClient(rt, ANCHORS, full_cfg=self.cfg)
             client.attach()
             client.page_log = self._log
@@ -7384,6 +7654,11 @@ class AssistantApp:
                                                  sync_date=(_biz_date if _want_sync_date else ""))
                 if _pinfo.get("ok"):
                     self._page_not_ready_dirs.pop("outbound", None)
+                try:
+                    _ls = client._find_mdi_child(_list_name) or client.main
+                    client.ensure_control_memory("outbound_list", _ls)
+                except Exception as e:
+                    self._log(f"[控件记忆] 出库列表页扫描跳过：{e}")
             except ListPageNotReadyError as e:
                 if (getattr(e, "info", None) or {}).get("date_sync_failed"):
                     self._log(f"[出库已中止] {e}；未修改/录入任何单据")
@@ -7393,6 +7668,17 @@ class AssistantApp:
                     self._ui(lambda m=str(e): messagebox.showwarning("出库列表页未就绪，已中止本次方向任务", m))
                 return
             res = self._process_outbound_docs(client, rows, tag="领用出库")
+            if res.get("preview"):
+                _txt = "\n\n".join(str(x.get("text") or "") for x in res.get("preview_reports") or [])
+                _path = self._save_preview_text("出库预演汇总", _txt) if _txt else ""
+                self._log(f"领用出库预演结束：预演通过 {len(res.get('preview_items') or [])} 条，"
+                          f"预演不通过 {len(res.get('preview_failed') or [])} 条"
+                          f"（未保存、未审核、未生成单号）")
+                if _path:
+                    self._log(f"  出库预演汇总比对报告：{_path}")
+                self._preview_popup(bool(res.get("preview_ok")), _txt, _path,
+                                    "领用出库 · 预演比对报告")
+                return
             ok_n = len(res["success"])
             fail_n = len(res["failed"])
             ex_n = len(res.get("existing") or [])

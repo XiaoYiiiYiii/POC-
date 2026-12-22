@@ -20,7 +20,8 @@ poc_paths.py                配置路径统一入口（data/ ↔ config.example/
 poc_ui.py                   界面组件
 poc_com.py                  COM 通道（部分表格取值）
 poc_enhance.py              页面增强与核对
-adaptive_tuner.py           自适应等待参数
+adaptive_tuner.py           自适应等待参数（正式/预演独立档位）
+poc_control_memory.py       页面控件位置/类型/下拉值记忆库（data/poc_control_memory.json）
 
 config.example/             配置模板（仓库里只有模板，可安全入库）
 data/                       本机真实配置（.gitignore 已排除，不随 git 走）

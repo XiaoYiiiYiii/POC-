@@ -77,11 +77,17 @@ def now_tag():
     return datetime.datetime.now().strftime("%Y%m%d")
 
 
+class AbortTaskError(RuntimeError):
+    """同一原因连续失败 2 次：止损中止本次任务，不再盲试。"""
+
+
 class RowOutcome:
     SUCCESS = "成功"
     DRAFT = "已存草稿"
     SKIPPED = "跳过"
     FAILED = "失败"
+    PREVIEW_PASS = "预演通过"
+    PREVIEW_FAIL = "预演不通过"
 
     def __init__(self, row):
         self.row = row
@@ -116,10 +122,23 @@ class InboundV2:
         self.fill_remark = bool((cfg or {}).get("fill_detail_remark", False))
         # 单据业务日期（YYY-MM-DD）：由助手按选定业务日期传入，新增单据后强制写入并回读
         self.doc_date = ""
+        # ---- 预演模式（只填不保存）与提速/止损状态 ----
+        self.preview_mode = bool((cfg or {}).get("preview_mode", False)
+                                 or getattr(client, "preview_mode", False))
+        self.control_page = "inbound_purchase_doc"
+        self.memory_scanned = False
+        self.preview_reports = []
+        self.preview_ok = True
+        self.preview_report = ""
+        self.preview_report_path = ""
+        self.fail_streak = 0
+        self.last_fail_reason = ""
+        self.group_fail_streak = 0
+        self.group_fail_reason = ""
+        self._current_batch = ""
 
     def _sleep(self, seconds):
-        """等待期间刷新看门狗心跳：V2 流程大量盲等不走 client._wait，
-        不刷新会让看门狗把“正在正常录入”误判成“POC 无进展”而暂停保存。"""
+        """等待期间刷新看门狗心跳；预演模式使用 0.10~0.30s 自适应最小档。"""
         c = self.c
         touch = getattr(c, "_touch_progress", None)
         if callable(touch):
@@ -127,7 +146,14 @@ class InboundV2:
                 touch()
             except Exception:
                 pass
-        time.sleep(seconds)
+        d = seconds
+        if self.preview_mode:
+            try:
+                d = float(c.tuner.get("preview_tick"))
+            except Exception:
+                d = 0.15
+            d = max(0.10, min(0.30, d))
+        time.sleep(d)
         hb = getattr(c, "_heartbeat", None)
         if callable(hb):
             try:
@@ -135,6 +161,86 @@ class InboundV2:
             except Exception as e:
                 if type(e).__name__ == "PocPauseError":
                     raise
+
+    @staticmethod
+    def _fail_signature(text):
+        s = str(text or "")
+        s = re.sub(r"\b[A-Za-z]*\d[\w.\-]*\b", "<ID>", s)
+        s = re.sub(r"\b\d+(?:\.\d+)?\b", "#", s)
+        return re.sub(r"\s+", " ", s).strip()[:180]
+
+    def _take_fail_shot(self, batch, reason):
+        hook = getattr(self, "fail_shot_hook", None)
+        if callable(hook):
+            try:
+                return hook(batch, reason) or ""
+            except Exception:
+                pass
+        try:
+            return self._archive_fail_shot(reason) or ""
+        except Exception:
+            return ""
+
+    def _abort_failure(self, label, err):
+        reason = f"{label}失败：{type(err).__name__}: {err}"
+        shot = self._take_fail_shot(self._current_batch, "连续同因失败止损：" + reason)
+        msg = f"同一原因连续失败2次，已止损中止本次任务：{reason}"
+        if shot:
+            msg += f"｜截图={os.path.basename(str(shot))}"
+        self.log("  [止损] " + msg)
+        raise AbortTaskError(msg)
+
+    def _note_group_failure(self, label, err):
+        """整单/任务级连续同因失败检查：同一原因第 2 次出现即截图并中止全部剩余任务。"""
+        if isinstance(err, AbortTaskError):
+            return True
+        sig = self._fail_signature(f"{label}:{type(err).__name__}:{err}")
+        if sig == self.group_fail_reason:
+            self.group_fail_streak += 1
+        else:
+            self.group_fail_reason = sig
+            self.group_fail_streak = 1
+        if self.group_fail_streak >= 2:
+            self._abort_failure(label, err)
+            return True
+        return False
+
+    def run_step(self, label, fn, attempts=3):
+        """单步失败自动重试（默认最多 3 次=重试2次）；同一原因连续失败 2 次立即止损。
+        仅用于可安全重试的幂等步骤（选行/写格/选货位/提交），保存与审核不要走这里。"""
+        last = None
+        attempts = max(1, int(attempts or 1))
+        for i in range(attempts):
+            t0 = time.time()
+            try:
+                r = fn()
+                self.fail_streak = 0
+                self.last_fail_reason = ""
+                try:
+                    self.c.tuner.record("preview_tick", time.time() - t0, True)
+                except Exception:
+                    pass
+                return r
+            except AbortTaskError:
+                raise
+            except Exception as e:
+                last = e
+                sig = self._fail_signature(f"{label}:{type(e).__name__}:{e}")
+                if sig == self.last_fail_reason:
+                    self.fail_streak += 1
+                else:
+                    self.last_fail_reason = sig
+                    self.fail_streak = 1
+                try:
+                    self.c.tuner.record("preview_tick", time.time() - t0, False)
+                except Exception:
+                    pass
+                if self.fail_streak >= 2:
+                    self._abort_failure(label, e)
+                self.log(f"  [重试] {label} 第{i + 1}/{attempts}次失败：{type(e).__name__}: {e}")
+                if i < attempts - 1:
+                    self._sleep(0.2)
+        raise last
 
     @contextmanager
     def _quiet_watchdog(self, label=""):
@@ -207,8 +313,18 @@ class InboundV2:
             return True, pref[0], f"同厂家 {len(hits)} 档，按「稳」优先选中", hits
         return False, None, f"匹配到 {len(hits)} 个候选，需人工指定：{'、'.join(hits)}", hits
 
+    def _field(self, label, doc=None):
+        """表头字段控件：优先控件记忆库，位置/类型对不上自动回退 u.field_control 并更新记忆。"""
+        doc = doc or self._doc()
+        key = "field:" + u.norm_name(label)
+        ctrl = self.c.memory_control(self.control_page, key, doc,
+                                     lambda: u.field_control(doc, label))
+        if ctrl is None:
+            raise u.FieldError(f"单据表头找不到「{label}」字段")
+        return ctrl
+
     def _open_vendor_popup(self):
-        w = u.field_control(self._doc(), "供应商")
+        w = self._field("供应商")
         if w is None:
             raise u.FieldError("单据表头找不到「供应商」字段")
         r = w.BoundingRectangle
@@ -257,6 +373,7 @@ class InboundV2:
                         cands.append(str(info.get("value")).strip())
                         break
         ok, poc_name, why, _ = self.match_supplier(table_name, [c for c in cands if c])
+        self.c.remember_dropdown_options(self.control_page, "供应商", cands)
         if not ok:
             pyautogui.press("esc")
             self._sleep(0.4)
@@ -277,7 +394,7 @@ class InboundV2:
         l, t, r, b = u.as_box(cell["rect"])
         pyautogui.doubleClick((l + r) // 2, (t + b) // 2)
         self._sleep(0.9)
-        got = u.read_value(u.field_control(self._doc(), "供应商"))
+        got = u.read_value(self._field("供应商"))
         if u.norm_name(got) != u.norm_name(poc_name):
             return "missing", None, f"供应商回读不一致：期望「{poc_name}」，实际「{got}」"
         return "ok", poc_name, why
@@ -285,7 +402,7 @@ class InboundV2:
     def set_operator(self):
         op = (self.cfg.get("fixed_inbound", {}) or {}).get("operator") or "玻璃厂生产公用"
         doc = self._doc()
-        if u.norm_name(u.read_value(u.field_control(doc, "操作人"))) == u.norm_name(op):
+        if u.norm_name(u.read_value(self._field("操作人", doc))) == u.norm_name(op):
             return True
         try:
             u.lookup_pick(doc, "操作人", op, rows_reader=self.c._popup_rows, keyword=op[:2])
@@ -315,6 +432,13 @@ class InboundV2:
         fields = amap.get("fields", {})
         defaults = amap.get("defaults", {})
         subclass = self._archive_subclass(item)
+
+        if self.preview_mode:
+            msg = (f"预演模式不自动建档（批号 {batch} 在 POC 存货档案里查不到）；"
+                   f"预演不产生任何保存动作，请先用正式模式完成建档")
+            self._archive_cache[cache_key] = ("failed", msg, None)
+            self.log(f"  [预演] {msg}")
+            return self._archive_cache[cache_key]
 
         self.log(f"  批号 {batch} 未在档案里，开始自动建档（存货档案 {luster} {spec}，分类 原料→{subclass}）…")
         self._archive_batch = batch
@@ -1638,6 +1762,16 @@ class InboundV2:
         c = self.c
         batch = (item.get("batch_no") or "").strip()
         grade = (item.get("grade") or "").strip()
+        self._current_batch = batch
+        self.c._touch_progress()
+        pop = None
+        try:
+            return self._enter_row_loop(item, batch, grade)
+        finally:
+            pass
+
+    def _enter_row_loop(self, item, batch, grade):
+        c = self.c
         pop = None
         for attempt in (1, 2):
             c._force_front(self.c.doc_hwnd, maximize=True)
@@ -1656,7 +1790,8 @@ class InboundV2:
             pop = c.ua.ControlFromHandle(dlg_hwnd)
             c._force_front(dlg_hwnd, maximize=False)
             self._sleep(0.3)
-            c._popup_filter_text(pop, batch, None)
+            self.run_step("筛选存货查询",
+                          lambda: c._popup_filter_text(pop, batch, None), attempts=3)
             self._sleep(1.0)
             rows = c._popup_rows(pop)
             hit = None
@@ -1719,7 +1854,7 @@ class InboundV2:
         # 货位必须选上（采购/调拨都一样），否则保存会被 POC 拒绝、单据算白录
         self.ensure_location(row_no)
         # 收尾：把还开着的单元格编辑器提交掉，否则点「保存」只会吞掉这次点击
-        self.commit_grid_edit()
+        self.run_step("提交明细编辑", self.commit_grid_edit, attempts=3)
         return True
 
     def _remark_is_luster(self, remark, item_name=""):
@@ -1734,21 +1869,26 @@ class InboundV2:
         return any(u.norm_name(x) == rn for x in lusters)
 
     def commit_grid_edit(self):
-        """明细网格里若有打开的编辑器，先提交（回车 + 点空白区），再读一次确认。"""
+        """明细网格里若有打开的编辑器，先提交（回车），再读一次确认；优先控件接口聚焦。"""
         c = self.c
         pyautogui.press("enter")
-        self._sleep(0.3)
+        self._sleep(0.15)
         try:
             cells = c._detail_cells()
             no = max(cells.keys())
             cols = cells[no]
             ref = cols.get("件数") or next(iter(cols.values()))
-            l, t, r, b = u.as_box(ref["rect"])
-            pyautogui.click((l + r) // 2, b + 40)   # 行下方空白区
-            self._sleep(0.4)
+            ctrl = ref.get("control")
+            if ctrl is not None:
+                ctrl.SetFocus()
+            else:
+                self._click_cell_control(ref, action="click")
+            self._sleep(0.15)
+            pyautogui.press("enter")
+            self._sleep(0.15)
         except Exception:
             pyautogui.press("esc")
-            self._sleep(0.3)
+            self._sleep(0.15)
 
     def _location_name(self):
         fixed = (self.cfg.get("fixed_inbound", {}) or {})
@@ -1770,7 +1910,7 @@ class InboundV2:
         return None
 
     def _find_slot_tree_item(self):
-        """货位下拉是单据窗内自绘的 Treelist：单击单元格后遍历单据窗找 TreeItem 节点。"""
+        """货位下拉是单据窗内自绘的 Treelist：返回 TreeItem 控件（优先控件接口选择）。"""
         try:
             win = ua.ControlFromHandle(self.c.doc_hwnd)
             found = []
@@ -1781,7 +1921,7 @@ class InboundV2:
                 try:
                     if x.ControlTypeName == "TreeItemControl":
                         if x.BoundingRectangle.height() > 8:
-                            found.append(x.BoundingRectangle)
+                            found.append(x)
                         return
                     for ch in x.GetChildren():
                         walk(ch, d + 1)
@@ -1794,11 +1934,11 @@ class InboundV2:
             return None
 
     def ensure_location(self, row_no, attempts=3):
-        """货位必须选上：单击单元格展开内联下拉 → 点选项 → 回车 → 点件数格提交 → 回读。
-        采购入库和调拨入库都必须走这一步；选不上就绝不保存/审核。"""
+        """货位必须选上：用 UIA 控件接口展开内联下拉 → 选 TreeItem → 提交 → 回读，不用屏幕坐标。"""
         c = self.c
         want = self._location_name()
-        for _ in range(attempts):
+
+        def _once():
             cells = c._detail_cells()
             cols = cells.get(row_no) or cells.get(max(cells.keys())) or {}
             cur = (cols.get("货位", {}) or {}).get("value")
@@ -1807,112 +1947,319 @@ class InboundV2:
             cell = cols.get("货位")
             if not cell:
                 raise RuntimeError("明细里找不到「货位」列")
-            l, t, r, b = u.as_box(cell["rect"])
-            cx, cy = (l + r) // 2, (t + b) // 2
-            pyautogui.click(cx, cy)          # 单击即展开内联下拉（Alt+↓ 会收起，勿用）
-            self._sleep(0.6)
+            ctrl = cell.get("control")
+            opened = False
+            if ctrl is not None:
+                try:
+                    ctrl.SetFocus()
+                    self._sleep(0.15)
+                    # DevExpress 内联下拉：F4/Alt+Down 展开；若控件支持 ExpandCollapse 先尝试
+                    try:
+                        ctrl.GetExpandCollapsePattern().Expand()
+                        opened = True
+                    except Exception:
+                        pass
+                    if not opened:
+                        pyautogui.press("f4")
+                        self._sleep(0.25)
+                        opened = self._find_slot_tree_item() is not None
+                    if not opened:
+                        pyautogui.hotkey("alt", "down")
+                        self._sleep(0.25)
+                        opened = self._find_slot_tree_item() is not None
+                except Exception:
+                    opened = False
+            if not opened:
+                self._click_cell_control(cell, action="click")
+                self._sleep(0.3)
+                opened = self._find_slot_tree_item() is not None
             opt = self._find_slot_tree_item()
             if opt is not None:
-                pyautogui.click(opt.xcenter(), opt.ycenter())
+                try:
+                    opt.Click()
+                except Exception:
+                    try:
+                        opt.GetSelectionItemPattern().Select()
+                    except Exception:
+                        self._click_cell_control(cell, action="click")
             else:
-                pyautogui.click(cx, b + 30)
-            self._sleep(0.5)
-            pyautogui.press("enter")         # 确认选中
-            self._sleep(0.3)
+                pyautogui.press("down")
+            self._sleep(0.25)
+            pyautogui.press("enter")
+            self._sleep(0.20)
             fz = cols.get("件数")
-            if fz:                           # 点同行件数格失焦，把货位提交进数据源
-                fl, ft, fr, fb = u.as_box(fz["rect"])
-                pyautogui.click((fl + fr) // 2, (ft + fb) // 2)
-            self._sleep(0.6)
+            if fz and fz.get("control") is not None:
+                try:
+                    fz["control"].SetFocus()
+                except Exception:
+                    self._click_cell_control(fz, action="click")
+            self._sleep(0.30)
             fresh = c._detail_cells()
             cols2 = fresh.get(row_no) or fresh.get(max(fresh.keys())) or {}
             got = (cols2.get("货位", {}) or {}).get("value")
             if got and (want in str(got) or u.norm_name(got) == u.norm_name(want)):
                 return True
-        raise RuntimeError(f"货位没选上（期望「{want}」，当前「{got or '空'}」），已中止本单，不允许保存/审核")
+            raise RuntimeError(f"货位没选上（期望「{want}」，当前「{got or '空'}」）")
+
+        try:
+            return self.run_step(f"第{row_no+1}行选货位", _once, attempts=attempts)
+        except AbortTaskError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"{e}，已中止本单，不允许保存/审核")
+
+    def _click_cell_control(self, cell, action="click"):
+        """优先用控件接口操作单元格（不手写屏幕坐标）：Toggle/Invoke/SetFocus+按键，最后才控件.Click()。"""
+        ctrl = (cell or {}).get("control")
+        if ctrl is not None:
+            try:
+                if action == "toggle":
+                    try:
+                        ctrl.GetTogglePattern().Toggle()
+                        return True
+                    except Exception:
+                        pass
+                if action == "invoke":
+                    try:
+                        ctrl.GetInvokePattern().Invoke()
+                        return True
+                    except Exception:
+                        pass
+                ctrl.SetFocus()
+                if action == "toggle":
+                    pyautogui.press("space")
+                    return True
+            except Exception:
+                pass
+            try:
+                ctrl.Click()
+                return True
+            except Exception:
+                pass
+        return False
+
+    def _write_cell_control(self, cell, text):
+        """用 UIA 控件接口写入单元格（按行索引，不用坐标点击）：
+        1) Value/Legacy SetValue 并回读生效；2) SetFocus + 键盘提交；3) 控件.Click + 键盘；每步均回读。"""
+        ctrl = (cell or {}).get("control")
+        if ctrl is None:
+            raise RuntimeError("单元格没有可用的 UIA 控件句柄")
+
+        def _cur():
+            try:
+                return str(u.read_value(ctrl) or "").strip()
+            except Exception:
+                return ""
+
+        want = str(text).strip()
+        for pat in ("GetValuePattern", "GetLegacyIAccessiblePattern"):
+            try:
+                p = getattr(ctrl, pat)()
+                p.SetValue(str(text))
+                self._sleep(0.05)
+                if _cur() == want:
+                    return "uia_setvalue"
+            except Exception:
+                pass
+        for mode in ("focus", "click"):
+            try:
+                if mode == "focus":
+                    ctrl.SetFocus()
+                else:
+                    ctrl.Click()
+                self._sleep(0.10)
+                pyautogui.hotkey("ctrl", "a")
+                pyautogui.press("delete")
+                self.c._set_clipboard(str(text))
+                pyautogui.hotkey("ctrl", "v")
+                self._sleep(0.08)
+                pyautogui.press("enter")
+                self._sleep(0.15)
+                if _cur() == want:
+                    return f"uia_{mode}_keyboard"
+            except Exception:
+                pass
+        raise RuntimeError(f"控件接口写入未生效：期望 {text!r}，实际 {_cur()!r}")
 
     def _pick_row_in_query(self, pop, row):
-        """勾『选择』格并点『确认』带回。"""
+        """勾『选择』格并点『确认』带回（优先控件接口）。"""
         c = self.c
         sel = None
         for col, cell in row.items():
             if "选择" in (col or ""):
                 sel = cell
                 break
-        if sel and sel.get("rect"):
-            l, t, r, b = u.as_box(sel["rect"])
-            pyautogui.click((l + r) // 2, (t + b) // 2)
+        if sel:
+            self._click_cell_control(sel, action="toggle")
         else:
             first = next(iter(row.values()))
-            l, t, r, b = u.as_box(first["rect"])
-            pyautogui.click((l + r) // 2 - 250, (t + b) // 2)
-        self._sleep(0.4)
-        btn = c._popup_btn(pop, "确认") or c._popup_btn(pop, "确定")
-        if btn:
-            pyautogui.click(*btn)
+            self._click_cell_control(first, action="click")
+        self._sleep(0.3)
+        try:
+            btn_ctrl = pop.ButtonControl(searchDepth=10, Name="确认") or pop.ButtonControl(searchDepth=10, Name="确定")
+            if btn_ctrl.Exists(0.3):
+                try:
+                    btn_ctrl.GetInvokePattern().Invoke()
+                except Exception:
+                    btn_ctrl.Click()
+            else:
+                pyautogui.press("enter")
+        except Exception:
+            pyautogui.press("enter")
         self._sleep(1.6)
 
-    def _fill_cell(self, row_no, column, value, numeric=False, attempts=2):
+    def _fill_cell(self, row_no, column, value, numeric=False, attempts=3):
+        """按控件行索引写入并回读：每行单元格用 UIA 控件名『列 row N』定位，不手写屏幕坐标。"""
         c = self.c
-        last = None
-        for _ in range(attempts):
+        text = f"{float(value):.2f}" if numeric else str(value)
+
+        def _once():
             cells = c._detail_cells()
-            cols = None
-            for k in sorted(cells.keys()):
-                if k == row_no:
-                    cols = cells[k]
+            cols = cells.get(row_no)
             if cols is None:
-                cols = cells[max(cells.keys())]
+                raise RuntimeError(f"明细里找不到第 {row_no+1} 行")
             cell = cols.get(column)
             if not cell:
                 raise RuntimeError(f"明细里找不到列「{column}」")
-            l, t, r, b = u.as_box(cell["rect"])
-            pyautogui.click((l + r) // 2, (t + b) // 2)
-            self._sleep(0.35)
-            pyautogui.hotkey("ctrl", "a")
-            self._sleep(0.1)
-            pyautogui.press("delete")
-            self._sleep(0.05)
-            text = f"{float(value):.2f}" if numeric else str(value)
-            c._set_clipboard(text)
-            pyautogui.hotkey("ctrl", "v")
-            self._sleep(0.2)
-            pyautogui.press("enter")
-            self._sleep(0.5)
+            before = {k: (v or {}).get("value") for k, v in cols.items()}
+            src = self._write_cell_control(cell, text)
+            self._sleep(0.20)
             fresh = c._detail_cells()
-            cols2 = fresh.get(row_no) or fresh.get(max(fresh.keys())) or {}
+            cols2 = fresh.get(row_no) or {}
             last = (cols2.get(column, {}) or {}).get("value")
             hit = u.values_equal(last, value, numeric=numeric, tol=0.001 if numeric else 0.02)
-            self.log(f"    第{row_no+1}行 列「{column}」格({(l+r)//2},{(t+b)//2}) 写 {text!r} → 回读 {last!r} → {'一致' if hit else '不一致'}")
+            self.log(f"    第{row_no+1}行 列「{column}」控件接口({src}) 写 {text!r} → 回读 {last!r} → {'一致' if hit else '不一致'}")
             if hit:
                 if numeric:
-                    # 串列防护：同一个数字不允许出现在文本列（备注/金额/含税价）
                     for other in ("备注", "明细备注", "金额", "含税价", "特征值"):
                         v = (cols2.get(other, {}) or {}).get("value")
                         if v and u.values_equal(v, float(value), numeric=True, tol=0.001):
                             raise RuntimeError(
                                 f"串列：数值 {value} 写进了文本列「{other}」，判定定位失败（已中止该行）")
                 return True
-            # 串列防护：若这一格之外别的列变了，直接报错
             changed = []
             for k, cc in (cols2 or {}).items():
                 if k == column:
                     continue
-                old = (cols.get(k, {}) or {}).get("value")
+                old = before.get(k)
                 new = (cc.get("value") if isinstance(cc, dict) else None)
                 if u.norm(old) != u.norm(new):
                     changed.append(f"{k}: {old!r}→{new!r}")
             if changed:
                 raise RuntimeError(f"写入「{column}」时把别的列改动了（串列）：{'; '.join(changed)}")
-            self._sleep(0.3)
-        raise RuntimeError(f"第 {row_no+1} 行「{column}」写入后回读不符：期望 {value!r}，实际 {last!r}")
+            raise RuntimeError(f"第 {row_no+1} 行「{column}」写入后回读不符：期望 {value!r}，实际 {last!r}")
+
+        return self.run_step(f"写第{row_no+1}行「{column}」", _once, attempts=attempts)
+
+    def _build_preview_report(self, rows, audit, label=""):
+        """生成预演比对报告：逐行【报表值 → 实填值 → 是否一致】+ 条数/件数/重量总计。"""
+        report_rows = list(rows or [])
+        actual = list((audit or {}).get("rows") or [])
+        used = set()
+        lines = [
+            f"【预演模式比对报告】方向：{label or '入库'}  时间：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            "说明：已完整执行开单/表头/写明细/逐行回读比对，停在保存前；未点保存、未点审核、未生成单号，结束后关闭未保存窗体。",
+            "",
+            "逐行比对：",
+        ]
+        all_ok = True
+        rep_p = rep_w = act_p = act_w = 0.0
+        matched_n = 0
+        for i, item in enumerate(report_rows, 1):
+            batch = str(item.get("batch_no") or "").strip()
+            grade = str(item.get("grade") or "").strip()
+            wp = float(item.get("pieces") or 0)
+            ww = float(item.get("weight") or 0)
+            rep_p += wp
+            rep_w += ww
+            got = None
+            for j, a in enumerate(actual):
+                if j in used:
+                    continue
+                if u.norm_name(a.get("batch")) == u.norm_name(batch):
+                    got = a
+                    used.add(j)
+                    break
+            if got is None:
+                all_ok = False
+                lines.append(
+                    f"第{i}行 批号 {batch}（等级 {grade}）｜报表值：{wp:g} 件 / {ww:.2f} kg → "
+                    f"实填值：未读到对应行 → 是否一致：否")
+                continue
+            matched_n += 1
+            gp = float(got.get("pieces") or 0)
+            gw = float(got.get("weight") or 0)
+            act_p += gp
+            act_w += gw
+            ok = abs(gp - wp) <= 0.011 and abs(gw - ww) <= max(0.011, abs(ww) * 0.001)
+            if not ok:
+                all_ok = False
+            lines.append(
+                f"第{i}行 批号 {batch}（等级 {grade}）｜报表值：{wp:g} 件 / {ww:.2f} kg → "
+                f"实填值：{gp:g} 件 / {gw:.2f} kg → 是否一致：{'是' if ok else '否'}")
+        if len(actual) != len(report_rows):
+            all_ok = False
+        count_ok = (len(actual) == len(report_rows) and matched_n == len(report_rows))
+        pcs_ok = abs(act_p - rep_p) <= 0.011
+        wt_ok = abs(act_w - rep_w) <= max(0.011, abs(rep_w) * 0.001)
+        if not (count_ok and pcs_ok and wt_ok):
+            all_ok = False
+        lines.extend([
+            "",
+            "总计比对：",
+            f"条数：报表值 {len(report_rows)} 条 → 实填值 {len(actual)} 条（匹配 {matched_n} 条）→ 是否一致：{'是' if count_ok else '否'}",
+            f"件数合计：报表值 {rep_p:g} → 实填值 {act_p:g} → 是否一致：{'是' if pcs_ok else '否'}",
+            f"重量合计：报表值 {rep_w:.2f} kg → 实填值 {act_w:.2f} kg → 是否一致：{'是' if wt_ok else '否'}",
+            f"结论：{'通过（逐行与总计全部一致，未保存）' if all_ok else '不通过（存在不一致，未保存）'}",
+        ])
+        return {"ok": bool(all_ok), "lines": lines, "text": "\n".join(lines),
+                "rows": len(report_rows), "actual_rows": len(actual),
+                "report_pieces": rep_p, "actual_pieces": act_p,
+                "report_weight": rep_w, "actual_weight": act_w}
+
+    def _write_preview_report_file(self, label, text):
+        try:
+            day = datetime.date.today().isoformat()
+            folder = os.path.join(HERE, "_poc_data", "preview_reports", day)
+            os.makedirs(folder, exist_ok=True)
+            safe = re.sub(r'[\\/:*?"<>|\s]+', "_", str(label or "预演"))[:40]
+            path = os.path.join(folder, f"预演比对报告_{datetime.datetime.now().strftime('%H%M%S_%f')}_{safe}.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            return path
+        except Exception as e:
+            self.log(f"  [提示] 预演报告写文件失败：{e}")
+            return ""
+
+    def _finish_preview(self, rows, audit, label, mark):
+        rep = self._build_preview_report(rows, audit, label)
+        path = self._write_preview_report_file(label, rep["text"])
+        rep["path"] = path
+        self.preview_reports.append(rep)
+        self.preview_report = "\n\n".join(x["text"] for x in self.preview_reports)
+        self.log(rep["text"])
+        if path:
+            self.log(f"  预演比对报告已保存：{path}")
+        if rep["ok"]:
+            for r in rows:
+                mark(r, RowOutcome.PREVIEW_PASS, "预演逐行与总计全部一致（停在保存前，未保存）")
+        else:
+            self.preview_ok = False
+            reason = "预演比对不一致：" + "；".join(
+                x for x in rep["lines"] if "是否一致：否" in x)[:400]
+            self._take_fail_shot(self._current_batch or "预演", reason)
+            for r in rows:
+                mark(r, RowOutcome.PREVIEW_FAIL, "预演比对存在不一致（未保存）")
+        self._close_discard()
+        self.c.doc_hwnd = None
+        return rep
 
     def audit_doc(self):
         """保存前强校验：件数/重量/存货名称/供应商/操作人。"""
         c = self.c
         doc = self._doc()
-        vendor = u.read_value(u.field_control(doc, "供应商"))
-        operator = u.read_value(u.field_control(doc, "操作人"))
+        vendor = u.read_value(self._field("供应商", doc))
+        operator = u.read_value(self._field("操作人", doc))
         problems = []
         if not (vendor or "").strip():
             problems.append("供应商为空")
@@ -1960,12 +2307,17 @@ class InboundV2:
         return ua.ControlFromHandle(self.c.doc_hwnd)
 
     def _close_discard(self):
-        """关闭当前单据并放弃保存（点『否/不保存』）。"""
+        """关闭当前单据并放弃保存（点『否/不保存』）；预演模式统一走客户端 discard_doc。"""
         c = self.c
         try:
-            h = c.doc_hwnd
-            if not h:
+            if not getattr(c, "doc_hwnd", None):
                 return
+            if hasattr(c, "discard_doc"):
+                c.discard_doc()
+                self._sleep(0.4)
+                c.doc_hwnd = None
+                return
+            h = c.doc_hwnd
             c._close_win(h)
             self._sleep(1.0)
             for label in ("否", "不保存", "放弃"):
@@ -1980,14 +2332,18 @@ class InboundV2:
 
     def _read_doc_no(self):
         try:
-            return (u.read_value(u.field_control(self._doc(), "单号")) or "").strip()
+            return (u.read_value(self._field("单号")) or "").strip()
         except Exception:
             return ""
 
     # ---------- 主流程 ----------
-    def run(self, groups, no_sup, save=True, approve=True, doc_date=""):
+    def run(self, groups, no_sup, save=True, approve=False, doc_date=""):
         if doc_date:
             self.doc_date = doc_date
+        try:
+            self.c.tuner.set_mode("preview" if self.preview_mode else "normal")
+        except Exception:
+            pass
         rows_all = []
         for _, rs in groups.items():
             rows_all.extend(rs)
@@ -1995,6 +2351,10 @@ class InboundV2:
         self.outcomes = [RowOutcome(r) for r in rows_all]
         # 用 id(源行 dict) 做键，便于回填终态
         self._outcome_by_row = {id(o.row): o for o in self.outcomes}
+        if self.preview_mode:
+            self.log("=== 预演模式（只填不保存）：完整开单/写表头/写明细/逐行回读，停在保存前；不保存、不审核、不生成单号 ===")
+            save = False
+            approve = False
 
         def mark(row, state, reason="", doc_no=""):
             o = self._outcome_by_row.get(id(row))
@@ -2007,8 +2367,27 @@ class InboundV2:
         for row in (no_sup or []):
             mark(row, RowOutcome.SKIPPED, "供应商待核实，未录入")
 
+        stop_all = False
+
+        def _check_stop(label, err):
+            nonlocal stop_all
+            if isinstance(err, AbortTaskError):
+                stop_all = True
+                return True
+            try:
+                hit = self._note_group_failure(label, err)
+            except AbortTaskError as ae:
+                self.log(f"  [止损] {ae}")
+                stop_all = True
+                return True
+            if hit:
+                stop_all = True
+            return hit
+
         group_idx = 0
         for sup, rows in groups.items():
+            if stop_all:
+                break
             group_idx += 1
             if not rows:
                 continue
@@ -2035,9 +2414,19 @@ class InboundV2:
                 self.c._force_front(self.c.doc_hwnd, maximize=True)
                 self._sleep(0.6)
                 doc_opened = True
+                # 控件记忆：首次进入该方向单据页扫描一次，之后复用；结构变化自动更新
+                if not getattr(self, "memory_scanned", False):
+                    try:
+                        self.c.ensure_control_memory(self.control_page, self.c.ua.ControlFromHandle(self.c.doc_hwnd))
+                    except Exception as me:
+                        self.log(f"  [控件记忆] 单据页扫描跳过：{me}")
+                    self.memory_scanned = True
             except Exception as e:
                 for r in rows:
                     mark(r, RowOutcome.FAILED, f"开单失败：{e}")
+                self._check_stop("开单", e)
+                if stop_all:
+                    break
                 continue
 
             # 新增空白单后第一件事：把日期强制写成选定业务日期（不依赖系统默认）
@@ -2051,6 +2440,9 @@ class InboundV2:
                     self._close_discard()
                     for r in rows:
                         mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
+                    self._check_stop("单据日期", e)
+                    if stop_all:
+                        break
                     continue
 
             status, poc_name, why = self._call_quiet("写表头", self.set_supplier, sup)
@@ -2083,6 +2475,9 @@ class InboundV2:
                 for r in entered:
                     mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
+                self._check_stop("录入明细", err)
+                if stop_all:
+                    break
                 continue
 
             audit = self._call_quiet("保存前校验", self.audit_doc)
@@ -2093,6 +2488,8 @@ class InboundV2:
                 for r in rows:
                     mark(r, RowOutcome.FAILED, "保存前校验不通过：" + "；".join(audit["problems"]))
                 self._close_discard()
+                if self._check_stop("保存前校验", RuntimeError("；".join(audit["problems"]))):
+                    break
                 continue
 
             saved, doc_no = False, ""
@@ -2103,6 +2500,14 @@ class InboundV2:
                     from poc_preflight import ensure_doc_date
                     self._call_quiet("写单据日期", ensure_doc_date,
                                      self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                if self.preview_mode:
+                    # 预演：停在保存前，最后再做一次逐行回读并生成比对报告，然后放弃关闭
+                    audit2 = self._call_quiet("预演回读比对", self.audit_doc)
+                    rep = self._finish_preview(rows, audit2, f"采购入库/{sup}（{poc_name}）", mark)
+                    if not rep["ok"]:
+                        if self._check_stop("预演比对", RuntimeError("预演逐行/总计比对不一致")):
+                            break
+                    continue
                 if save:
                     self._call_quiet("保存单据", self.c.save)
                     for _ in range(12):
@@ -2124,6 +2529,11 @@ class InboundV2:
                     self._sleep(0.8)
             except Exception as e:
                 self.log(f"  [保存/审核失败] {type(e).__name__}: {e}")
+                if self._check_stop("保存/审核", e):
+                    for r in rows:
+                        mark(r, RowOutcome.FAILED, f"保存/审核失败：{type(e).__name__}: {e}")
+                    self._close_discard()
+                    break
             if saved:
                 state = RowOutcome.SUCCESS if approve else RowOutcome.DRAFT
                 for r in rows:
@@ -2132,10 +2542,18 @@ class InboundV2:
             else:
                 for r in rows:
                     mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
+                if self._check_stop("保存单据", RuntimeError("保存未成功：POC 没生成单号")):
+                    self._close_discard()
+                    break
             self._call_quiet("关闭单据", self.c.close_doc)
             self._sleep(0.8)
             self.c.doc_hwnd = None
 
+        if stop_all:
+            for o in self.outcomes:
+                if o.state is None:
+                    o.mark(RowOutcome.FAILED, "连续同因失败已止损，剩余任务未执行")
+            self.log("  [止损] 本次任务已中止，剩余未执行行已标记失败，请查看截图与日志后重试")
         return self._summary()
 
     def _data_ok(self, row):
@@ -2158,19 +2576,43 @@ class InboundV2:
         return None
 
     def _summary(self):
-        counts = {RowOutcome.SUCCESS: 0, RowOutcome.DRAFT: 0, RowOutcome.SKIPPED: 0, RowOutcome.FAILED: 0}
+        counts = {RowOutcome.SUCCESS: 0, RowOutcome.DRAFT: 0, RowOutcome.SKIPPED: 0,
+                  RowOutcome.FAILED: 0, RowOutcome.PREVIEW_PASS: 0, RowOutcome.PREVIEW_FAIL: 0}
         for o in self.outcomes:
             if o.state in counts:
                 counts[o.state] += 1
         total = sum(counts.values())
         self.log("—— 行级终态汇总 ——")
-        self.log(f"  成功 {counts[RowOutcome.SUCCESS]} / 已存草稿 {counts[RowOutcome.DRAFT]} / "
-                 f"跳过 {counts[RowOutcome.SKIPPED]} / 失败 {counts[RowOutcome.FAILED]}，合计 {total} 行")
+        if self.preview_mode:
+            self.log(f"  预演通过 {counts[RowOutcome.PREVIEW_PASS]} / 预演不通过 {counts[RowOutcome.PREVIEW_FAIL]} / "
+                     f"跳过 {counts[RowOutcome.SKIPPED]} / 失败 {counts[RowOutcome.FAILED]}，合计 {total} 行（未保存、未审核）")
+        else:
+            self.log(f"  成功 {counts[RowOutcome.SUCCESS]} / 已存草稿 {counts[RowOutcome.DRAFT]} / "
+                     f"跳过 {counts[RowOutcome.SKIPPED]} / 失败 {counts[RowOutcome.FAILED]}，合计 {total} 行")
         self.log(f"  自动建档成功 {self.created_count} 条、失败 {self.create_failed} 条")
         for o in self.outcomes:
             self.log(f"    · 行 {o.row.get('row')} {o.batch}：{o.state}"
                      + (f"（{o.reason}）" if o.reason else "")
                      + (f" 单号 {o.doc_no}" if o.doc_no else ""))
+        if self.preview_mode:
+            if not self.preview_reports:
+                self.preview_ok = False
+                self.preview_report = "【预演模式比对报告】\n没有任何单据完成预演比对，未通过。"
+            text = self.preview_report
+            try:
+                day = datetime.date.today().isoformat()
+                folder = os.path.join(HERE, "_poc_data", "preview_reports", day)
+                os.makedirs(folder, exist_ok=True)
+                path = os.path.join(folder, f"预演比对报告_{datetime.datetime.now().strftime('%H%M%S')}_汇总.txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.preview_report_path = path
+                self.log(f"  预演汇总比对报告：{path}")
+            except Exception as e:
+                self.preview_report_path = ""
+                self.log(f"  [提示] 预演汇总报告保存失败：{e}")
+            self.log("  [预演模式] 以上均为只填不保存结果，未生成正式单号，不写入正式终态清单")
+            return counts, total
         self._write_ledger(counts)
         return counts, total
 

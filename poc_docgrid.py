@@ -478,7 +478,8 @@ class DocGrid:
 
     # ---------- 单元格写入 ----------
     def write_cell(self, vis_idx: int, col: str, text: str) -> bool:
-        """点 UIA 定位到的单元格 → 全选 → 粘贴文本 → 回车。"""
+        """按控件行索引写入：先直接调用 UIA 控件值接口，再 SetFocus+键盘提交；
+        仅当控件接口不可用时才退回 UIA 矩形中心点击。全程不写死屏幕坐标。"""
         rows = self.visible_rows()
         if vis_idx < 0 or vis_idx >= len(rows):
             return False
@@ -489,22 +490,59 @@ class DocGrid:
                 break
         if target is None:
             return False
+        ctrl = target.get("ctrl")
+        if ctrl is not None:
+            # 1) 直接控件值接口（若 POC 支持可写则最快，无需键盘）
+            for pat in ("GetValuePattern", "GetLegacyIAccessiblePattern"):
+                try:
+                    p = getattr(ctrl, pat)()
+                    p.SetValue(str(text))
+                    time.sleep(0.12)
+                    now = self._cell_val(ctrl)
+                    if str(now).strip() == str(text).strip():
+                        time.sleep(0.1)
+                        return True
+                except Exception:
+                    pass
+            # 2) 控件接口聚焦 + 键盘提交（不用屏幕坐标点击）
+            try:
+                ctrl.SetFocus()
+                time.sleep(0.12)
+                import pyautogui
+                pyautogui.hotkey("ctrl", "a")
+                time.sleep(0.06)
+                if self._set_clipboard is not None:
+                    self._set_clipboard(str(text))
+                else:
+                    import pyperclip
+                    pyperclip.copy(str(text))
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.12)
+                pyautogui.press("enter")
+                time.sleep(0.25)
+                now = self._cell_val(ctrl)
+                if str(now).strip() == str(text).strip():
+                    return True
+            except Exception:
+                pass
+        # 3) 兜底：仍通过 UIA 控件接口聚焦+点击中心（不手写屏幕坐标）
+        if ctrl is None:
+            return False
         try:
             import pyautogui
-            l, t, r, b = target["rect"]
-            pyautogui.click((l + r) // 2, (t + b) // 2)
-            time.sleep(0.3)
+            ctrl.Click()
+            time.sleep(0.25)
             pyautogui.hotkey("ctrl", "a")
-            time.sleep(0.08)
+            time.sleep(0.06)
             if self._set_clipboard is not None:
                 self._set_clipboard(str(text))
             else:
                 import pyperclip
                 pyperclip.copy(str(text))
             pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.16)
+            time.sleep(0.12)
             pyautogui.press("enter")
-            time.sleep(0.5)
+            time.sleep(0.4)
             return True
         except Exception:
             return False

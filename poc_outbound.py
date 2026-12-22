@@ -33,6 +33,7 @@ import time
 import threading
 
 from adaptive_tuner import AdaptiveTuner
+from poc_control_memory import ControlMemory
 
 try:
     import openpyxl
@@ -290,6 +291,11 @@ class PocClient:
         self.warnings = []      # 录入过程中需要人工复核的提示（回传给界面日志）
         self.doc_anc = anchors.get("out_doc", {})   # 单据基础信息锚点（入库子类会换成 in_doc）
         self.tuner = AdaptiveTuner()
+        self.control_memory = ControlMemory()
+        self.current_control_page = ""
+        self.preview_mode = bool((cfg or {}).get("preview_mode", False))
+        self.shot_key_only = bool((cfg or {}).get("shot_key_only", True))
+        self.tuner.set_mode("preview" if self.preview_mode else "normal")
         self.pause_check = None   # 可调用：POC 看门狗检查（异常/返回字符串即暂停）；由助手注入
         self.health_check = None  # 兼容别名
         self.on_heartbeat = None  # 可调用：每次心跳通知看门狗（防止“长时间无进展”误判）
@@ -302,6 +308,89 @@ class PocClient:
         self._last_entry_hit = {}          # 入口名 -> 最近一次成功定位 {via,score,x,y,rect,scale}
         self.entry_template_warnings = []  # 连续靠图标命中达到阈值 → 建议补模板图的入口
         self._last_entry_error = ""
+
+    # ---- 页面控件记忆库 ----
+    def set_preview_mode(self, flag: bool):
+        self.preview_mode = bool(flag)
+        try:
+            self.tuner.set_mode("preview" if self.preview_mode else "normal")
+        except Exception:
+            pass
+
+    def _mem_log(self, msg: str):
+        try:
+            log = self._ensure_log()
+            if callable(log):
+                log(msg)
+                return
+        except Exception:
+            pass
+        print(msg)
+
+    def ensure_control_memory(self, page: str, scope=None, force: bool = False):
+        """首次进入页面：扫描控件位置/类型/下拉可选值写入本地记忆库；
+        之后若页面尺寸与多数控件仍匹配则直接复用，不重复扫描。"""
+        scope = scope or self.main
+        self.current_control_page = str(page or "")
+        if scope is None:
+            return {}
+        try:
+            rec = {} if force else self.control_memory.page_matches(page, scope)
+            if rec:
+                self._mem_log(f"[控件记忆] 页面「{page}」命中记忆库：控件 {len(rec.get('controls') or [])} 个、"
+                              f"下拉 {len(rec.get('dropdowns') or {})} 组，优先复用（累计复用 {rec.get('reuse_count', 0)} 次）")
+                return rec
+            rec = self.control_memory.remember_page(page, scope)
+            self._mem_log(f"[控件记忆] 首次/页面变化，已扫描「{page}」：控件 {len(rec.get('controls') or [])} 个、"
+                          f"下拉 {len(rec.get('dropdowns') or {})} 组，已写入 {os.path.basename(self.control_memory.path)}")
+            return rec
+        except Exception as e:
+            self._mem_log(f"[控件记忆] 页面「{page}」扫描失败（回退常规定位）：{type(e).__name__}: {e}")
+            return {}
+
+    def memory_control(self, page: str, key: str, scope, locator_fn=None, options=None):
+        """优先从控件记忆库取；位置/类型对不上自动回退 locator_fn 并回写记忆。"""
+        try:
+            ctrl, src = self.control_memory.locate(page, key, scope, locator_fn=locator_fn)
+            if ctrl is not None and options:
+                self.control_memory.remember_dropdown(page, key, options)
+            return ctrl
+        except Exception:
+            try:
+                return locator_fn() if locator_fn is not None else None
+            except Exception:
+                return None
+
+    def remember_dropdown_options(self, page: str, label: str, rows):
+        """把本次参照弹窗实际读到的可选值并入记忆库（下拉可选值越用越全）。"""
+        vals = []
+        for r in rows or []:
+            try:
+                if isinstance(r, dict):
+                    for k in ("名称", "值", "供应商", "供应商名称"):
+                        v = (r.get(k) or {}).get("value") if isinstance(r.get(k), dict) else None
+                        if v:
+                            vals.append(str(v).strip())
+                            break
+                    else:
+                        for v in r.values():
+                            if isinstance(v, dict) and v.get("value"):
+                                vals.append(str(v["value"]).strip())
+                                break
+                else:
+                    vals.append(str(r).strip())
+            except Exception:
+                pass
+        try:
+            self.control_memory.remember_dropdown(page, label, vals)
+        except Exception:
+            pass
+
+    def _is_key_shot(self, tag: str) -> bool:
+        t = str(tag or "").lower()
+        keys = ("doc_open", "in_doc_open", "transfer_doc_open", "base_info",
+                "saved", "approved", "doc_date", "关键", "保存", "审核")
+        return any(k in t for k in keys)
 
     # ---- 基础 ----
     def attach(self):
@@ -546,8 +635,9 @@ class PocClient:
         print("  已提交登陆")
 
     def _shot(self, tag: str = "", batch: str = ""):
-        """成功截屏：存 screenshots/success/YYYY-MM-DD/<run_id>/成功截图_时间_批号_tag.png
-        （保存期比失败截屏短，与失败截屏分开；保存失败才退回 debug_shots）。"""
+        """成功截屏：默认只在关键节点留证，不再逐条明细截图；失败截图不受此限制。"""
+        if self.shot_key_only and not self._is_key_shot(tag):
+            return ""
         try:
             from PIL import ImageGrab
             import log_manager
@@ -1581,13 +1671,23 @@ class PocClient:
         return ""
 
     def _doc_ctrl(self, win, aid: str):
+        def _locate():
+            try:
+                c = win.Control(searchDepth=12, AutomationId=aid)
+                if c is not None and c.Exists(0.4):
+                    return c
+            except Exception:
+                pass
+            return None
+        page = self.current_control_page
         try:
-            c = win.Control(searchDepth=12, AutomationId=aid)
-            if c is not None and c.Exists(0.4):
-                return c
+            if page and self.doc_hwnd and win is not None and win.NativeWindowHandle == self.doc_hwnd:
+                c = self.memory_control(page, f"aid:{aid}", win, _locate)
+                if c is not None:
+                    return c
         except Exception:
             pass
-        return None
+        return _locate()
 
     def _click_ctrl_center(self, ctrl, pause: float = 0.25):
         import pyautogui
@@ -3959,6 +4059,7 @@ class PocClient:
                         cells.setdefault(idx, {})[col] = {
                             "value": val,
                             "rect": (rr.left, rr.top, rr.right, rr.bottom),
+                            "control": ctrl,
                         }
                 for ch in ctrl.GetChildren():
                     collect(ch, depth + 1)
@@ -4668,6 +4769,61 @@ class PocClient:
         if self.doc_hwnd:
             self._close_win(self.doc_hwnd)
             self.doc_hwnd = None
+
+    def discard_doc(self):
+        """关闭当前单据且绝不保存：WM_CLOSE 后若弹保存确认，明确点『否/不保存/放弃』。"""
+        h = getattr(self, "doc_hwnd", None)
+        if not h:
+            return
+        try:
+            self._close_win(h)
+        except Exception:
+            pass
+        time.sleep(0.7)
+        # 只枚举顶层窗口/主窗直接子窗，避免对整棵 POC UIA 树反复深搜导致长时间卡住
+        for _ in range(3):
+            clicked = False
+            cands = []
+            try:
+                for w in self.ua.GetRootControl().GetChildren():
+                    try:
+                        if w.ProcessId == self.main.ProcessId and w.NativeWindowHandle not in (self.main.NativeWindowHandle, h):
+                            cands.append(w)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
+                for w in self.main.GetChildren():
+                    try:
+                        cands.append(w)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            for w in cands[:16]:
+                for label in ("否", "不保存", "放弃", "不保存(N)"):
+                    try:
+                        btn = w.ButtonControl(searchDepth=5, Name=label)
+                        if btn.Exists(0.15):
+                            try:
+                                btn.GetInvokePattern().Invoke()
+                            except Exception:
+                                btn.Click()
+                            clicked = True
+                            break
+                    except Exception:
+                        pass
+                if clicked:
+                    break
+            if clicked:
+                time.sleep(0.35)
+                break
+            break
+        try:
+            self.doc_hwnd = None
+        except Exception:
+            pass
 
     def _list_doc_rows_for(self, list_name: str) -> list:
         """枚举指定列表可视行，返回 [{row, doc_no, batch, pieces, weight, status, supplier, detail_rect}]。"""
