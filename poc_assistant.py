@@ -5312,17 +5312,31 @@ class AssistantApp:
         except Exception as e:
             messagebox.showerror("导出失败", f"{type(e).__name__}: {e}")
             return
+        zpath = os.path.abspath(zpath)
         self._log(f"[日志] 本次错误已导出：{zpath}（日志片段 {len(lines)} 行，失败截屏 {len(shots)} 张）")
+        # 导出后直接打开所在文件夹并选中 zip（不再弹阻塞弹窗盖住资源管理器）
+        opened = False
         try:
-            os.startfile(out_dir)      # 完成后自动打开输出目录
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(zpath)])
+            opened = True
         except Exception:
             try:
                 os.startfile(os.path.dirname(zpath))
+                opened = True
             except Exception:
-                pass
-        messagebox.showinfo("导出完成",
-                            f"本次运行日志片段 + 失败截屏已打包：\n{zpath}\n\n"
-                            f"已打开输出目录：{out_dir}")
+                try:
+                    os.startfile(out_dir)
+                    opened = True
+                except Exception:
+                    opened = False
+        if opened:
+            self._toast("本次错误已导出，已自动打开所在文件夹", "success")
+        else:
+            self._log("[日志] 导出完成，但未能自动打开文件夹，请手动打开：" + os.path.dirname(zpath))
+            messagebox.showinfo("导出完成",
+                                f"本次运行日志片段 + 失败截屏已打包：\n{zpath}\n\n"
+                                f"未能自动打开输出目录：{out_dir}")
 
     def _adjust_mark_done(self, kind: str, item: dict):
         """把条目从『失败待重跑』清单移除（已成功保存 / 已按台账或未审核单跳过的都移出）。"""
