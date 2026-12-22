@@ -1812,7 +1812,7 @@ class AssistantApp:
         c0.pack(fill="x", pady=(0, 12))
         row0 = tk.Frame(c0.inner, bg=uik.CARD)
         row0.pack(fill="x")
-        tk.Label(row0, text="POC 导出表:", bg=uik.CARD, fg=uik.MUTED,
+        tk.Label(row0, text="POC 导出表（导出后直接读取）:", bg=uik.CARD, fg=uik.MUTED,
                  font=uik.F(9)).pack(side="left", padx=(0, 6))
         ep = uik.make_entry(row0, textvariable=self.poc_export_var, width=46)
         ep.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
@@ -1823,10 +1823,10 @@ class AssistantApp:
                  font=uik.F(9, "bold")).pack(side="left")
         row1 = tk.Frame(c0.inner, bg=uik.CARD)
         row1.pack(fill="x", pady=(10, 0))
+        # 结存对账改为直接读 POC 导出表，不再显示『从 POC 取库存』界面读取按钮
         self.fetch_btn = uik.make_button(row1, "从 POC 取库存", "secondary.Outline",
                                          self.fetch_poc_stock)
-        self.fetch_btn.pack(side="left", padx=(0, 6))
-        uik.make_button(row1, "导入 POC 导出表", "secondary.Outline",
+        uik.make_button(row1, "导入/重读 POC 导出表", "secondary.Outline",
                         self.import_poc_export).pack(side="left", padx=(0, 6))
         uik.make_button(row1, "重新比对", "secondary.Outline", self.reconcile).pack(
             side="left", padx=(0, 6))
@@ -1880,7 +1880,7 @@ class AssistantApp:
         self.retry_btn = uik.make_button(ar, "重跑失败条目", "secondary.Outline",
                                          self.retry_failed_adjust, state="disabled")
         self.retry_btn.pack(side="left", padx=(0, 8))
-        self.adj_stat = tk.StringVar(value="⛔ 禁止补平：POC 库存尚未完整读取/导入导出表")
+        self.adj_stat = tk.StringVar(value="⛔ 禁止补平：请先选择并导入 POC 导出表")
         tk.Label(c1.inner, textvariable=self.adj_stat, bg=uik.CARD, fg=uik.DANGER,
                  font=uik.F(9)).pack(anchor="w", pady=(8, 0))
 
@@ -4462,7 +4462,7 @@ class AssistantApp:
                     self.adj_stat.set("")
             else:
                 self.adj_btn.configure(state="disabled", text="执行补平")
-                why = self.poc_stock_invalid_reason or "POC 库存尚未完整读取/导入导出表"
+                why = self.poc_stock_invalid_reason or "请先导入 POC 导出表（直接读取导出文件）"
                 self.adj_stat.set("⛔ 禁止补平：" + why)
         except Exception:
             pass
@@ -5076,14 +5076,13 @@ class AssistantApp:
             return
         # 安全闸门：POC 库存基准不可信（读取不完整 / 与导出表差异过大 / 补平后重读失败）一律禁止补平
         if not self.poc_stock_valid:
-            why = self.poc_stock_invalid_reason or "POC 库存尚未完整读取/导入导出表"
+            why = self.poc_stock_invalid_reason or "请先导入 POC 导出表（直接读取导出文件）"
             self._log(f"[禁止补平] {why}")
             self._update_adjust_buttons()
             messagebox.showwarning(
                 "禁止补平",
                 f"当前 POC 库存基准不可信，已禁止补平：\n{why}\n\n"
-                "请点『从 POC 取库存』等完整性校验通过，或到 POC『原料库存查询』页点【导出】后"
-                "点本工具『导入 POC 导出表』。")
+                "请到 POC『原料库存查询』页点【导出】，再回本页选择/导入该导出表即可，无需在界面里翻页取库存。")
             return
         self._log("生成补平计划（不建单）…")
         plan = self._build_adjust_plan()
@@ -6069,6 +6068,11 @@ class AssistantApp:
                                   f"差异 {len(probs)} 项：")
                         for p in probs:
                             self._log(f"    - {p}")
+                        shot = self._adjust_fail_shot(
+                            ok_items[0].get("batch_no", "") if ok_items else "",
+                            "整单复核未通过：" + (probs[0] if probs else "未知差异"))
+                        if shot:
+                            self._log(f"  复核失败截图：{os.path.basename(shot)}")
                         _pops = list(probs); _k = kind
                         self._ui(lambda pp=_pops, k=_k: messagebox.showerror(
                             "整单复核未通过，已禁止保存",
@@ -6078,15 +6082,17 @@ class AssistantApp:
                         for x in ok_items:
                             _fail_item(kind, x, "整单复核未通过，已禁止保存：" + "；".join(probs[:3]), shot=False)
                         try:
-                            client.close_adjust_doc()
+                            client.discard_doc()
                         except Exception:
                             pass
                         ledger_ok = []
                         continue
                     dpcs, dwt = rev.get("doc_sum", (0.0, 0.0))
                     ftr = rev.get("footer", (None, None))
-                    self._log(f"  [整单复核通过] {part_tag} 行数={len(ok_items)} 合计={dpcs}件/{dwt}kg "
-                              f"底部合计OCR={ftr[0]}件/{ftr[1]}kg 逐行回读全部一致")
+                    fnote = (f" 底部合计OCR={ftr[0]}件/{ftr[1]}kg"
+                             if rev.get("footer_checked", True) else "（其他出入库单无底栏合计框，按逐行回读合计校验）")
+                    self._log(f"  [整单复核通过] {part_tag} 行数={len(ok_items)} 合计={dpcs}件/{dwt}kg"
+                              f"{fnote} 逐行回读全部一致")
 
                     saved_ok = False
                     no = ""
@@ -6360,7 +6366,7 @@ class AssistantApp:
                 if self.poc_stock_source == "export":
                     self.poc_stock_source = "export"
                 self._log(f"补平后本地库存基准已按已保存单据更新：{len(new_stock)} 个批号"
-                          f"（未翻页读取 POC 库存查询；如需最新界面库存可手动点『从 POC 取库存』或重新导入导出表）")
+                          f"（未翻页读取 POC 库存查询；如需最新库存请在 POC 库存查询页导出后，本页选择/导入导出表自动重读）")
         self._applied_local_stock = None
         self._post_local_problems = []
         self.reconcile()

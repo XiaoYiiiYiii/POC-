@@ -3879,27 +3879,49 @@ class PocClient:
             problems.append(f"件数合计不符：单据逐行合计 {doc_pcs}，清单 {exp_pcs}")
         if abs(doc_wt - exp_wt) > 0.011:
             problems.append(f"重量合计不符：单据逐行合计 {doc_wt}，清单 {exp_wt}")
-        footer, raw = grid.read_totals(retries=3)
-        fp, fw = footer
-        if fp is None or fw is None:
-            problems.append(f"未能读取底部合计栏（OCR 结果：{raw}）")
+        if is_adjust:
+            # 其他入库/其他出库单据界面没有底部合计栏（底栏只有『记录 X of N』+滚动条），
+            # 不再用底部 OCR 读合计（会误读明细行/状态栏数字）；
+            # 行数、逐行回读、单据明细合计 vs 清单合计仍全部强制校验。
+            footer, raw = (None, None), []
+            log("[整单复核] 其他出入库单无底部合计框：按逐行回读合计+清单合计校验（逐行/合计/行数均保留）")
         else:
-            log(f"[整单复核] 底部合计栏 OCR：{fp} 件 / {fw} kg")
-            if abs(fp - exp_pcs) > 0.011:
-                problems.append(f"底部件数合计不符：单据底部 {fp}，清单 {exp_pcs}")
-            if abs(fw - exp_wt) > 0.011:
-                problems.append(f"底部重量合计不符：单据底部 {fw}，清单 {exp_wt}")
-            if abs(fp - doc_pcs) > 0.011 or abs(fw - doc_wt) > 0.011:
-                problems.append(f"底部合计 {fp} 件 / {fw} kg 与逐行回读合计 {doc_pcs} 件 / {doc_wt} kg 不一致")
+            footer, raw = grid.read_totals(retries=3)
+            fp, fw = footer
+            if fp is None or fw is None:
+                problems.append(f"未能读取底部合计栏（OCR 结果：{raw}）")
+            else:
+                log(f"[整单复核] 底部合计栏 OCR：{fp} 件 / {fw} kg")
+                if abs(fp - exp_pcs) > 0.011:
+                    problems.append(f"底部件数合计不符：单据底部 {fp}，清单 {exp_pcs}")
+                if abs(fw - exp_wt) > 0.011:
+                    problems.append(f"底部重量合计不符：单据底部 {fw}，清单 {exp_wt}")
+                if abs(fp - doc_pcs) > 0.011 or abs(fw - doc_wt) > 0.011:
+                    problems.append(f"底部合计 {fp} 件 / {fw} kg 与逐行回读合计 {doc_pcs} 件 / {doc_wt} kg 不一致")
+        fp, fw = footer
         ok = not problems
         self._outbound_require_review = True
         self._outbound_review_ok = ok
+        shot_path = ""
+        if not ok:
+            try:
+                import log_manager
+                hwnd = win.NativeWindowHandle if win is not None else getattr(self, "doc_hwnd", None)
+                shot_path = log_manager.capture_failure_shot(
+                    batch=str((items[0] if items else {}).get("batch_no", "")),
+                    reason="整单复核未通过",
+                    poc_hwnd=hwnd, run_id=self.run_id or None)
+                if shot_path:
+                    log(f"[整单复核] 失败截图：{shot_path}")
+            except Exception as e:
+                log(f"[整单复核] 失败截图异常：{type(e).__name__}: {e}")
         log(f"[整单复核] 结果：{'通过 ✔' if ok else '未通过 ✘，已禁止保存和审核'}；共 {len(problems)} 项问题")
         for p in problems:
             log(f"  [禁止保存] {p}")
         return {"ok": ok, "problems": problems, "row_mismatches": mismatches,
                 "rows": rows_by_no, "total": total, "doc_sum": (doc_pcs, doc_wt),
-                "footer": (fp, fw), "expected_sum": (exp_pcs, exp_wt)}
+                "footer": (fp, fw), "footer_checked": not is_adjust,
+                "expected_sum": (exp_pcs, exp_wt), "shot": shot_path}
 
     @_tuned_step("save_click")
     def save(self):
