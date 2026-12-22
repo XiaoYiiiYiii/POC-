@@ -206,6 +206,8 @@ class AssistantApp:
         self.poc_stock_valid = False
         self.poc_stock_source = ""          # "export" 导出表 / "poc_ui" 界面完整回读
         self.poc_stock_invalid_reason = ""
+        self._poc_export_sig = None       # 已加载 POC 导出表的（路径, mtime_ns, size）
+        self._poc_export_loaded_path = ""
         self._stock_busy = False
         self.poc_export_var = tk.StringVar()
         self.sort_col = None
@@ -3953,14 +3955,55 @@ class AssistantApp:
         ep = self.poc_export_var.get().strip() or self.cfg.get("poc_export_path", "")
         if ep and os.path.exists(ep):
             try:
-                self.poc_stock = core.read_poc_export(ep)
-                self.poc_stock_valid = True
-                self.poc_stock_source = "export"
-                self.poc_stock_invalid_reason = ""
-                self.cfg["poc_export_path"] = ep
-                self._update_adjust_buttons()
+                self._load_poc_export(ep, log_prefix="已载入 POC 导出表")
             except Exception as e:
                 self._log(f"读取 POC 导出表失败（厂家反查跳过）: {e}")
+
+    @staticmethod
+    def _poc_export_signature(path):
+        try:
+            st = os.stat(path)
+            return (os.path.normcase(os.path.abspath(path)), int(st.st_mtime_ns), int(st.st_size))
+        except Exception:
+            return None
+
+    def _load_poc_export(self, path, log_prefix="已导入 POC 导出表"):
+        """按路径重读 POC 导出表并记为 export 基准，同时记住文件签名。"""
+        sig = self._poc_export_signature(path)
+        stock = core.read_poc_export(path)
+        self.poc_stock = stock
+        self.poc_stock_valid = True
+        self.poc_stock_source = "export"
+        self.poc_stock_invalid_reason = ""
+        self.cfg["poc_export_path"] = path
+        self._poc_export_sig = sig
+        self._poc_export_loaded_path = sig[0] if sig else os.path.normcase(os.path.abspath(path))
+        self._log(f"{log_prefix}：{os.path.basename(path)}，共 {len(stock)} 个批号（补平基准可信）")
+        return stock
+
+    def _refresh_poc_export_if_changed(self, force=False):
+        """POC 导出表被重新导出/覆盖或路径变化时自动重读，避免继续拿旧内存数据对账。
+        界面回读基准（poc_ui）不在此自动覆盖；返回 True 表示本次重读了文件。"""
+        path = self.poc_export_var.get().strip() or self.cfg.get("poc_export_path", "")
+        if not path or not os.path.exists(path):
+            return False
+        if self.poc_stock_source == "poc_ui" and not force:
+            return False
+        sig = self._poc_export_signature(path)
+        if not sig:
+            return False
+        same = (sig == self._poc_export_sig and sig[0] == self._poc_export_loaded_path)
+        if same and self.poc_stock and not force:
+            return False
+        try:
+            self._load_poc_export(path, log_prefix="已自动重读 POC 导出表" if (self.poc_stock or force) else "已导入 POC 导出表")
+            if self.rows:
+                self._backfill_supplier()
+                self._render()
+            return True
+        except Exception as e:
+            self._log(f"读取 POC 导出表失败: {e}")
+            return False
 
     def _backfill_supplier(self):
         """按 POC 库存批号反查历史厂家，回填当前仍待核实的采购入库行；已识别的不覆盖。"""
@@ -4360,6 +4403,8 @@ class AssistantApp:
             self._log(f"读结存失败: {e}")
             messagebox.showerror("错误", f"读结存失败:\n{e}")
             return
+        # POC 导出表若被重新导出覆盖或尚未加载，读取结存时一并刷新，禁止拿旧内存对账
+        self._refresh_poc_export_if_changed()
         self.reconcile()
 
     def refresh_all(self):
@@ -4377,13 +4422,8 @@ class AssistantApp:
         ep = self.poc_export_var.get().strip()
         if ep and os.path.exists(ep):
             try:
-                self.poc_stock = core.read_poc_export(ep)
-                self.poc_stock_valid = True
-                self.poc_stock_source = "export"
-                self.poc_stock_invalid_reason = ""
-                self.cfg["poc_export_path"] = ep
-                self._save_cfg()
-                self._log(f"已重读 POC 导出表：{len(self.poc_stock)} 批号")
+                self.poc_export_var.set(ep)
+                self._load_poc_export(ep, log_prefix="已重读 POC 导出表")
                 if self.rows:
                     self._backfill_supplier()
                     self._render()
@@ -4542,6 +4582,8 @@ class AssistantApp:
         if p:
             self.poc_export_var.set(p)
             self._sync_cfg(save_path=False)
+            # 选完文件立即读取；不能只改路径让界面继续显示旧内存数据
+            self.import_poc_export()
 
     def import_poc_export(self):
         """导入 POC 库存查询导出的 Excel/CSV 作为 POC 结存来源（比逐行读取快且全）。"""
@@ -4557,12 +4599,7 @@ class AssistantApp:
             messagebox.showerror("错误", f"文件不存在:\n{path}")
             return
         try:
-            self.poc_stock = core.read_poc_export(path)
-            self.poc_stock_valid = True
-            self.poc_stock_source = "export"
-            self.poc_stock_invalid_reason = ""
-            self.cfg["poc_export_path"] = path
-            self._log(f"已导入 POC 导出表：{os.path.basename(path)}，共 {len(self.poc_stock)} 个批号（补平基准可信）")
+            self._load_poc_export(path)
             if self.rows:
                 self._backfill_supplier()
                 self._render()
@@ -4577,6 +4614,8 @@ class AssistantApp:
     def reconcile(self):
         if not self.balance_rows:
             return
+        # 每次比对前检查 POC 导出表是否已被新导出覆盖，变化则自动重读
+        self._refresh_poc_export_if_changed()
         self.diff_rows = core.diff_balance(self.balance_rows, self.poc_stock)
         self._render_diff()
         diffs = [d for d in self.diff_rows if d["direction"] != "一致"]
@@ -4587,7 +4626,7 @@ class AssistantApp:
             extra = "（POC 导出表）"
         if not self.poc_stock_valid and self.poc_stock_invalid_reason:
             extra += " ⚠基准不可信"
-        self.bal_stat.set(f"结存 {len(self.balance_rows)} 批号；差异 {len(diffs)} 条{extra}")
+        self.bal_stat.set(f"结存 {len(self.balance_rows)} 行 / POC {len(self.poc_stock)} 批号；差异 {len(diffs)} 条{extra}")
         self._update_adjust_buttons()
 
     # 差异表列 → 数据字段，及哪些列按数值排序
