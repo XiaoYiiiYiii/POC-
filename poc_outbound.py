@@ -388,15 +388,42 @@ class PocClient:
         cur_tid = kernel32.GetCurrentThreadId()
         fg = user32.GetForegroundWindow()
         fg_tid = user32.GetWindowThreadProcessId(fg, None)
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached = []
+        for tid in set(t for t in (fg_tid, tgt_tid) if t and t != cur_tid):
+            try:
+                if user32.AttachThreadInput(cur_tid, tid, True):
+                    attached.append(tid)
+            except Exception:
+                pass
         try:
-            user32.AttachThreadInput(cur_tid, fg_tid, True)
             user32.ShowWindow(hwnd, 9)      # SW_RESTORE，先脱离最小化/最大化态
             if maximize:
                 user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
             user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
+            # 模拟 Alt 轻按可解除 Windows 对后台进程 SetForegroundWindow 的前台锁定
+            try:
+                user32.keybd_event(0x12, 0, 0, 0)
+                user32.SetForegroundWindow(hwnd)
+                user32.keybd_event(0x12, 0, 2, 0)
+            except Exception:
+                user32.SetForegroundWindow(hwnd)
+            try:
+                user32.SetFocus(hwnd)
+            except Exception:
+                pass
+            if user32.GetForegroundWindow() != hwnd:
+                # 仍被其它窗口压住时用临时 TOPMOST→NOTOPMOST 强制提到最前
+                SWP = 0x0001 | 0x0002 | 0x0040  # NOSIZE | NOMOVE | SHOWWINDOW
+                user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, SWP)  # HWND_TOPMOST
+                user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, SWP)  # HWND_NOTOPMOST
+                user32.SetForegroundWindow(hwnd)
         finally:
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
+            for tid in attached:
+                try:
+                    user32.AttachThreadInput(cur_tid, tid, False)
+                except Exception:
+                    pass
         time.sleep(0.4)
         # 按用户要求：不把 POC 固定置顶（不再设 TOPMOST），仅临时提到前台。
 
@@ -858,11 +885,21 @@ class PocClient:
             raise EntryLocateError("POC 主窗口未就绪，无法定位入口", info={"list_name": list_name, "ok": False})
         log = self._ensure_log()
 
-        # 入库目标列表：先关掉其他入库列表页签，避免多页签并存时被切到旧页/后台页签；
-        # 只关“其他”列表，保留目标页本身（目标页可能刚同步过业务日期，不能随意丢）。
+        # 入库目标列表：先关掉其它列表/查询窗口，避免多页签并存时被切到旧页/后台页签，
+# 也避免 UIA 树过大导致就绪探测变慢；目标页本身保留（可能刚同步过业务日期）。
         if list_name in self.INBOUND_LIST_NAMES:
             try:
                 self._close_inbound_lists(keep=list_name, log=log)
+                existing = self._find_non_main_child(list_name)
+                others = [nm for _c, _h, nm in self._all_non_main_children()
+                          if nm and nm != list_name and not self._is_list_window_title(nm)]
+                if existing is not None and not others:
+                    # 只有目标入库页还开着（其它列表/单据窗口已清掉），直接激活主窗复用，不必再 OCR 找入口
+                    self._force_front(int(hwnd), maximize=True)
+                    time.sleep(0.25)
+                    self._trusted_open_list = list_name
+                    log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活（无需重新 OCR 点入口）")
+                    return {"via": "existing", "score": 1.0, "x": 0, "y": 0, "rect": ()}
             except Exception:
                 pass
 
@@ -1064,11 +1101,16 @@ class PocClient:
             return base
         hit = (self._last_entry_hit or {}).get(list_name) or {}
         entry_rect = hit.get("rect") or None
-        try:
-            ep = el.entry_pressed_state(list_name, hwnd, entry_rect=entry_rect,
-                                        activate=self._activate_poc_main, log=self._ensure_log())
-        except Exception as e:
-            ep = {"pressed": False, "via": "error", "score": 0.0, "detail": str(e)}
+        if not entry_rect and list_name == getattr(self, "_trusted_open_list", ""):
+            # 该入库列表是刚清理其它列表窗口后作为唯一列表页直接激活的，无需再整窗 OCR 找入口外观
+            ep = {"pressed": True, "via": "existing", "score": 1.0,
+                  "detail": "目标列表已在工作区打开（其它列表窗口已清理），跳过入口外观 OCR"}
+        else:
+            try:
+                ep = el.entry_pressed_state(list_name, hwnd, entry_rect=entry_rect,
+                                            activate=self._activate_poc_main, log=self._ensure_log())
+            except Exception as e:
+                ep = {"pressed": False, "via": "error", "score": 0.0, "detail": str(e)}
         try:
             st = el.read_status_bar(list_name, hwnd, activate=self._activate_poc_main)
         except Exception as e:
@@ -1097,16 +1139,53 @@ class PocClient:
         return base
 
     def _wait_list_page_ready(self, list_name: str, timeout: float = None, log=None):
-        """在 timeout 内轮询等待：入口按下/选中 + 状态栏 OCR 出现“操作模块:目标列表名” + 查询结束
-        （查询按钮可用且无查询中文字）+ 行数连续 3 次一致（稳定）。返回 (ok, reason, info)。"""
+        """在 timeout 内轮询等待列表页就绪：
+        先用轻量 UIA 内容探测快速确认「查询结束 + 网格已加载 + 行数连续 3 次一致」，
+        再做一次完整探测确认「顶部入口按下/选中 + 状态栏 OCR 出现操作模块:目标列表名」。
+        原先每轮都做两次 OCR，单轮 6 秒左右，15 秒内最多跑 2 轮，行数稳定条件永远凑不满 3 轮；
+        分开后稳定判断只需 ~1 秒，完整 OCR 校验一次即可。"""
         log = log or (lambda m: None)
         timeout = float(self.LIST_PAGE_READY_TIMEOUT if timeout is None else timeout)
         t0 = time.time()
         last_count = None
         stable = 0
+        content_ok = False
         last_reason = "等待页面出现"
         last_info = {}
+        last_content = {}
         while time.time() - t0 < timeout:
+            if not content_ok:
+                try:
+                    cs = self._list_content_probe()
+                except Exception as e:
+                    cs = {"rows": 0, "grid_present": False, "content_present": False,
+                          "query_enabled": None, "busy_text": "", "detail": f"探测异常：{type(e).__name__}: {e}"}
+                last_content = cs
+                busy = cs.get("busy_text")
+                if busy:
+                    last_reason = f"查询未结束（{busy}）"
+                    stable, last_count = 0, None
+                elif cs.get("query_enabled") is False:
+                    last_reason = "查询未结束（查询按钮不可用）"
+                    stable, last_count = 0, None
+                elif not cs.get("content_present"):
+                    last_reason = "中间列表区域未加载（未找到列表网格/查询栏）"
+                    stable, last_count = 0, None
+                else:
+                    cnt = cs.get("rows")
+                    if last_count is not None and cnt == last_count:
+                        stable += 1
+                    else:
+                        stable = 0
+                    last_count = cnt
+                    if stable >= 2:
+                        content_ok = True
+                        continue
+                    last_reason = f"行数未稳定（当前 {cnt} 条，连续 {stable + 1} 次一致）"
+                time.sleep(0.35)
+                continue
+
+            # 内容已稳定：做一次完整就绪探测（入口按下/选中 + 状态栏 OCR + 内容复核）
             try:
                 pr = self._list_page_probe(list_name)
             except Exception as e:
@@ -1114,38 +1193,43 @@ class PocClient:
             last_info = pr
             if not pr.get("found"):
                 last_reason = pr.get("reason") or "页面未出现"
+                content_ok = False
                 stable, last_count = 0, None
             elif pr.get("reason"):
                 last_reason = pr["reason"]
-                stable, last_count = 0, None
+                cs2 = pr.get("content") or {}
+                if cs2.get("busy_text") or cs2.get("query_enabled") is False or not cs2.get("content_present"):
+                    content_ok = False
+                    stable, last_count = 0, None
             elif pr.get("busy_text"):
                 last_reason = f"查询未结束（{pr['busy_text']}）"
+                content_ok = False
                 stable, last_count = 0, None
             elif pr.get("query_enabled") is False:
                 last_reason = "查询未结束（查询按钮不可用）"
+                content_ok = False
                 stable, last_count = 0, None
             else:
                 cnt = pr.get("rows")
-                if last_count is not None and cnt == last_count:
-                    stable += 1
-                else:
+                if cnt != last_count:
+                    # 完整探测时行数变了：回到快速稳定性轮询
+                    content_ok = False
+                    last_count = cnt
                     stable = 0
-                last_count = cnt
-                if stable >= 2:
+                    last_reason = f"行数未稳定（当前 {cnt} 条，连续 1 次一致）"
+                else:
                     return True, "", {"rows": cnt, "title": pr.get("title", ""),
                                       "elapsed": round(time.time() - t0, 3),
                                       "entry_pressed": pr.get("entry_pressed") or {},
                                       "status": pr.get("status") or {},
                                       "content": pr.get("content") or {}}
-                last_reason = f"行数未稳定（当前 {cnt} 条，连续 {stable + 1} 次一致）"
-            # 自适应轮询 0.35s；校验类固定节奏，不被压缩
             time.sleep(0.35)
         return False, last_reason or "就绪检测超时", {
             "rows": last_count, "title": (last_info or {}).get("title", ""),
             "elapsed": round(time.time() - t0, 3),
             "entry_pressed": (last_info or {}).get("entry_pressed") or {},
             "status": (last_info or {}).get("status") or {},
-            "content": (last_info or {}).get("content") or {}}
+            "content": (last_info or {}).get("content") or last_content}
 
     def _ensure_log(self):
         """页面就绪日志输出：优先走助手 _log（写界面+日期目录日志），没有时 print。"""
@@ -1233,15 +1317,14 @@ class PocClient:
                 retries_done = attempt - 1
             t_att = time.time()
             try:
-                # 重试时先把未就绪/超时的目标页签关掉，再重新导航打开一张干净的页面
+                # 重试时先把旧列表窗口关掉（入库会连其它列表窗口一起清掉），再重新导航打开一张干净页面
                 if attempt > 1:
-                    old = self._find_mdi_child(list_name)
-                    if old is not None:
+                    if list_name in self.INBOUND_LIST_NAMES:
+                        self.reopen_inbound_list(list_name, log=log)
+                    else:
                         try:
-                            h = old.NativeWindowHandle
-                            if h:
-                                ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)
-                                time.sleep(0.5)
+                            if self._find_non_main_child(list_name) is not None:
+                                self._close_mdi_child(list_name)
                         except Exception:
                             pass
                 self._activate_poc_main()
@@ -1851,8 +1934,9 @@ class PocClient:
         return False
 
     # 入库相关列表：同时开多张时，隐藏页签的日期控件点击会落到前台页签上（日期写不进去），
-    # 所以入库操作/日期同步前只保留目标入库列表，必要时把旧窗口关掉重新打开一张干净页面。
+    # 且多页签会让 UIA 控件树变大、就绪探测变慢；入库前清掉其它列表窗口只留目标。
     INBOUND_LIST_NAMES = ("原料采购入库列表", "原料其它入库列表")
+    LIST_WINDOW_EXTRA = ("存货基础资料配置", "我的领用")
 
     def _invalidate_list_page_cache(self, list_name: str = ""):
         try:
@@ -1860,38 +1944,111 @@ class PocClient:
                 if list_name:
                     PocClient._LIST_PAGE_READY.pop(list_name, None)
                 else:
-                    for nm in self.INBOUND_LIST_NAMES:
-                        PocClient._LIST_PAGE_READY.pop(nm, None)
+                    PocClient._LIST_PAGE_READY.clear()
         except Exception:
             pass
 
-    def _close_inbound_lists(self, keep: str = "", log=None) -> list:
-        """关闭已打开的入库列表页签（keep 指定要保留的目标列表，不关它）。
-        返回实际关闭的列表名列表。"""
-        closed = []
-        for nm in self.INBOUND_LIST_NAMES:
-            if keep and nm == keep:
-                continue
+    def _known_list_window_names(self) -> set:
+        names = set(self.INBOUND_LIST_NAMES) | set(self.LIST_WINDOW_EXTRA)
+        try:
+            nav = ((self.full_cfg or {}).get("anchors") or {}).get("nav") or {}
+            names |= {str(k).strip() for k in (nav.get("icons") or {}).keys() if str(k).strip()}
+        except Exception:
+            pass
+        for nm in (getattr(self, "LIST_NAME", ""),
+                   (self.cfg or {}).get("list_window_name", "")):
+            if nm:
+                names.add(str(nm).strip())
+        return names
+
+    def _is_list_window_title(self, nm: str) -> bool:
+        nm = str(nm or "").strip()
+        if not nm:
+            return False
+        if nm in self._known_list_window_names():
+            return True
+        return any(k in nm for k in ("列表", "库存查询", "基础资料配置", "库存明细"))
+
+    def _all_non_main_children(self) -> list:
+        """返回主窗下所有 MDI 子窗 [(ctrl, hwnd, name)]，排除主窗本身。"""
+        try:
+            main_h = getattr(self.main, "NativeWindowHandle", 0)
+        except Exception:
+            main_h = 0
+        out = []
+
+        def walk(c, d=0):
+            if d > 8:
+                return
             try:
-                if self._find_non_main_child(nm) is not None and self._close_mdi_child(nm):
-                    closed.append(nm)
-                    self._invalidate_list_page_cache(nm)
+                h = getattr(c, "NativeWindowHandle", 0)
+                is_main = bool(h) and h == main_h
+                if (not is_main and h and c.ControlTypeName == "WindowControl"):
+                    out.append((c, h, (c.Name or "").strip()))
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
             except Exception:
                 pass
-        if closed and log:
-            log(f"[入库窗口] 已关闭旧入库列表窗口：{'、'.join(closed)}"
-                + (f"；重新切到『{keep}』" if keep else ""))
+
+        try:
+            for ch in self.main.GetChildren():
+                walk(ch, 0)
+        except Exception:
+            pass
+        return out
+
+    def _close_list_windows(self, keep: str = "", include_keep: bool = False,
+                            log=None, label: str = "入库") -> list:
+        """关闭 POC 里已打开的列表/查询类窗口（keep 指定保留的目标列表；include_keep=True 连目标旧页也关）。
+        只关列表类窗口，不碰未保存单据窗；关闭后清空页面就绪缓存。返回实际关闭的窗口名。"""
+        closed = []
+        for _ctrl, hwnd, nm in self._all_non_main_children():
+            if not self._is_list_window_title(nm):
+                continue
+            is_keep = bool(keep and (nm == keep or keep in nm))
+            if is_keep and not include_keep:
+                continue
+            try:
+                ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                for _ in range(12):
+                    time.sleep(0.15)
+                    if not ctypes.windll.user32.IsWindow(hwnd):
+                        break
+                closed.append(nm)
+                self._invalidate_list_page_cache(nm)
+            except Exception:
+                pass
+        if closed:
+            try:
+                self._trusted_open_list = ""
+            except Exception:
+                pass
+            self._invalidate_list_page_cache()
+            if log:
+                if keep and not include_keep:
+                    log(f"[入库窗口] 已关闭其他窗口：{'、'.join(closed)}；直接打开『{keep}』")
+                else:
+                    log(f"[入库窗口] 入库前关闭旧窗口：{'、'.join(closed)}"
+                        + (f"；重新打开『{keep}』" if keep else ""))
         return closed
 
+    def _close_inbound_lists(self, keep: str = "", log=None) -> list:
+        """兼容旧调用：入库前关闭所有其它列表窗口（keep 指定要保留的目标列表）。"""
+        return self._close_list_windows(keep=keep, include_keep=False, log=log, label="入库")
+
     def reopen_inbound_list(self, list_name: str, log=None):
-        """入库前把旧的入库列表窗口（含目标同名旧页）全部关掉，随后由 navigate_to 重新打开干净页面。
-        解决多页签并存时日期控件写到后台/旧页、日期回读一直不变的问题。"""
+        """入库前把旧列表窗口（含目标同名旧页、其它列表/查询/基础资料页）全部关掉，
+        随后由 navigate_to 直接重新打开目标入库列表的干净页面。"""
         if list_name not in self.INBOUND_LIST_NAMES:
             return []
-        closed = self._close_inbound_lists(keep="", log=None)
+        try:
+            self._trusted_open_list = ""
+        except Exception:
+            pass
+        closed = self._close_list_windows(keep=list_name, include_keep=True, log=None, label="入库")
         self._invalidate_list_page_cache()
         if log:
-            log(f"[入库窗口] 入库前关闭旧入库列表窗口并重新打开『{list_name}』"
+            log(f"[入库窗口] 入库前关闭旧窗口并重新打开『{list_name}』"
                 + (f"（已关闭：{'、'.join(closed)}）" if closed else "（无旧窗口，直接打开）"))
         return closed
 
