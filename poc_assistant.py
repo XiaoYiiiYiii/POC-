@@ -1075,6 +1075,9 @@ class AssistantApp:
             pass
 
     def _build_list_tab(self, parent):
+        # 预演/审核变量提前创建：预演模式开关放在顶部『开始录入』按钮正下方
+        self.preview_var = tk.BooleanVar(value=bool(self.cfg.get("preview_mode", False)))
+        self.approve_var = tk.BooleanVar(value=True)
         _, right = uik.make_page_header(
             parent, "出入库录入",
             "切换方向仅本地读表；比对 / 录入时才连接 POC")
@@ -1086,6 +1089,16 @@ class AssistantApp:
         self.more_btn = uik.make_button(right, "更多操作 ▾", "secondary.Outline",
                                         self._toggle_more_panel)
         self.more_btn.pack(side="right", padx=(8, 0), pady=4)
+        # 预演模式开关：紧跟『开始录入』按钮下方，页面顶部一眼可见
+        pv_bar = tk.Frame(parent, bg=uik.BG)
+        pv_bar.pack(fill="x", pady=(0, 8))
+        self.pv_chk = tk.Checkbutton(
+            pv_bar, text="预演模式（只填不保存）", variable=self.preview_var,
+            command=self._on_preview_toggle, bg=uik.BG, fg="#B45309",
+            activebackground=uik.BG, activeforeground="#B45309",
+            selectcolor="#FFFFFF", font=uik.F(10, "bold"), bd=0,
+            highlightthickness=0, cursor="hand2")
+        self.pv_chk.pack(side="right", padx=(0, 18))
 
         # 更多操作面板（默认收起）：重连 POC / 清理多余明细 / 导出 CSV / 读取本地清单 等
         self.more_open = False
@@ -1318,9 +1331,7 @@ class AssistantApp:
 
         # POC 选项（默认：启动不连 POC · 切换方向不碰 POC · 读取前自动同步日期）
         self.apply_var = tk.BooleanVar(value=True)
-        self.preview_var = tk.BooleanVar(value=bool(self.cfg.get("preview_mode", False)))
         self.save_var = tk.BooleanVar(value=True)
-        self.approve_var = tk.BooleanVar(value=False)
         self.match_var = tk.BooleanVar(value=True)
         opt_row("POC 选项", [
             ("启动后自动连接 POC", self.auto_connect_var, self._on_poc_opt_change),
@@ -1331,14 +1342,13 @@ class AssistantApp:
         ])
         r_opt = opt_row("录入选项", [
             ("连接 POC 录入", self.apply_var),
-            ("预演模式（只填不保存）", self.preview_var, self._on_preview_toggle, "#B45309"),
             ("保存草稿（待审核）", self.save_var),
             ("审核（高风险）", self.approve_var, self._confirm_entry_approve, uik.WARNING),
             ("比对已有单(不新建)", self.match_var),
         ])
         tk.Label(self.opt_body,
-                 text="预演模式：完整开单/写表头/写明细/逐行回读比对后停在保存前，不点保存/审核、不生成单号，结束关闭未保存窗体并输出逐行与总计比对报告；"
-                      "正式模式默认只保存草稿、不自动审核，审核/清理/删除仍需二次确认。",
+                 text="预演模式（页面顶部开始录入下方可勾选）：完整开单/写表头/写明细/逐行回读比对后停在保存前，不点保存/审核、不生成单号，结束关闭未保存窗体并输出逐行与总计比对报告；"
+                      "正式模式默认保存草稿并勾选审核，审核/清理/删除仍需二次确认。",
                  bg=uik.CARD, fg="#B45309", font=uik.F(8), wraplength=1100,
                  justify="left").pack(anchor="w", pady=(0, 2))
         tk.Label(r_opt, text="只录前 N 条(0=全部):", bg=uik.CARD, fg=uik.MUTED,
@@ -1360,13 +1370,16 @@ class AssistantApp:
         on = bool(self.preview_var.get())
         if on:
             self.approve_var.set(False)
+        else:
+            # 退出预演恢复正式模式默认：自动审核重新默认勾上
+            self.approve_var.set(True)
         self.cfg["preview_mode"] = on
         try:
             self._save_cfg()
         except Exception:
             pass
         self._log("[预演模式] " + ("开启：只填不保存，不点保存/审核/不生成单号，结束后关闭未保存窗体并输出比对报告"
-                                   if on else "关闭：恢复正式录入（默认保存草稿、不自动审核）"))
+                                   if on else "关闭：恢复正式录入（默认保存草稿并勾选审核）"))
 
     def _toggle_options(self, _e=None):
         if not self.opt_open:
@@ -6620,7 +6633,7 @@ class AssistantApp:
         self.run_btn.configure(state="disabled")
         target_date = self._target_date()
         self._log(f"本次业务日期（按界面所选页签）：{target_date}")
-        self._log(f"[录入模式] {'预演模式（只填不保存）' if _pv else '正式模式（默认保存草稿、不自动审核）'}")
+        self._log(f"[录入模式] {'预演模式（只填不保存）' if _pv else '正式模式（默认保存草稿并勾选审核）'}")
         # 断点续跑：点「开始录入」先把每条拆成独立任务（批号/动作/件数/重量/仓库/日期）原子写入进度文件
         try:
             if self._resume_mod is not None and not _pv:
