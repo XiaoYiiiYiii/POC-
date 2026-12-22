@@ -313,6 +313,7 @@ class AssistantApp:
         self._unpin_self()
         # 启动只读本地 Excel 报表：不自动连接/切换/读取 POC（除非用户显式勾选「启动后自动连接 POC」）
         self.root.after(200, lambda: self.read_list(trigger="startup"))
+        self.root.after(700, self._auto_load_balance)
         self.root.after(2000, self._auto_tick)
         # 启动维护：自动清理超过 N 天的旧日志 + 检查上次未完成的断点任务
         self.root.after(1800, self._startup_log_maintenance)
@@ -1859,10 +1860,10 @@ class AssistantApp:
         # 连接 POC 补平（默认空跑，不碰 POC）
         c1 = uik.Card(parent, padx=16, pady=11)
         c1.pack(fill="x", pady=(0, 12))
-        uik.card_title(c1, "连接 POC 补平", "默认空跑，不碰 POC；审核为高风险项，需先保存草稿并二次确认")
-        self.adj_apply_var = tk.BooleanVar(value=False)
+        uik.card_title(c1, "连接 POC 补平", "默认三项全勾：连接补平 / 保存草稿 / 审核；执行前仍需确认，审核不可撤回")
+        self.adj_apply_var = tk.BooleanVar(value=True)
         self.adj_save_var = tk.BooleanVar(value=True)
-        self.adj_approve_var = tk.BooleanVar(value=False)
+        self.adj_approve_var = tk.BooleanVar(value=True)
         ar = tk.Frame(c1.inner, bg=uik.CARD)
         ar.pack(fill="x")
         for txt, var, cmd, fg in [
@@ -4455,15 +4456,14 @@ class AssistantApp:
             if busy or self._adjust_running:
                 self.adj_btn.configure(state="disabled", text="补平中…")
                 return
+            # 不再因“尚未读取/导入导出表”禁用按钮：直接点『执行补平』会自动读导出表并校验
+            self.adj_btn.configure(state="normal", text="执行补平")
             if self.poc_stock_valid:
-                self.adj_btn.configure(state="normal", text="执行补平")
                 cur = self.adj_stat.get()
                 if cur.startswith(("⛔", "补平中", "正在")):
                     self.adj_stat.set("")
-            else:
-                self.adj_btn.configure(state="disabled", text="执行补平")
-                why = self.poc_stock_invalid_reason or "请先导入 POC 导出表（直接读取导出文件）"
-                self.adj_stat.set("⛔ 禁止补平：" + why)
+            elif self.poc_stock_invalid_reason:
+                self.adj_stat.set("⚠ " + self.poc_stock_invalid_reason)
         except Exception:
             pass
 
@@ -5069,10 +5069,25 @@ class AssistantApp:
             if not self.adj_apply_var.get():
                 self._exec_btn.configure(state="disabled")
 
+    def _auto_load_balance(self):
+        """启动时直接读报表结存 + POC 导出表并比对，用户无需先进库存页或手动点读取。"""
+        try:
+            self._sync_cfg(save_path=False)
+            if not self.balance_rows:
+                self.balance_rows = core.read_balance(self.cfg)
+                self._log(f"启动自动读取表格结存：{len(self.balance_rows)} 行")
+            self._refresh_poc_export_if_changed()
+            self.reconcile()
+        except Exception as e:
+            self._log(f"启动自动读取结存失败: {type(e).__name__}: {e}")
+
     def start_adjust(self):
         """第一段：只生成补平计划（不落单），弹预览窗；确认后才进入第二段执行。"""
         if not self.diff_rows:
-            messagebox.showinfo("提示", "请先读取结存并比对")
+            # 直接点『执行补平』时自动补读报表结存与 POC 导出表，无需先手动点读取/比对
+            self.read_balance()
+        if not self.diff_rows:
+            messagebox.showinfo("提示", "未读到结存差异，请确认库存报表和 POC 导出表路径。")
             return
         # 安全闸门：POC 库存基准不可信（读取不完整 / 与导出表差异过大 / 补平后重读失败）一律禁止补平
         if not self.poc_stock_valid:
