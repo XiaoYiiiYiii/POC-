@@ -648,9 +648,54 @@ class RunWatchdog:
         self._last_status = ""
         self._stop = threading.Event()
         self._thread = None
+        # 免打扰窗口：写明细/写表头/保存/审核等长动作期间暂停判定（仍检查进程存活）
+        self._quiet_lock = threading.Lock()
+        self._quiet_depth = 0
+        self._quiet_label = ""
+        self._quiet_since = 0.0
 
     def touch(self, *_a, **_k):
+        # 兼容旧接口：仅记录时间，不再作为存活判据（存活只看进程/句柄/窗口消息）
         self.last_heartbeat = time.time()
+
+    @property
+    def in_quiet(self) -> bool:
+        with self._quiet_lock:
+            return self._quiet_depth > 0
+
+    def enter_quiet(self, label: str = ""):
+        """进入免打扰窗口：暂停消息探测/忙碌判定/自动恢复，仅保留进程与句柄存活检查。"""
+        with self._quiet_lock:
+            self._quiet_depth += 1
+            if self._quiet_depth == 1:
+                self._quiet_label = str(label or "")
+                self._quiet_since = time.time()
+                self._say(f"[POC看门狗] 进入免打扰窗口（{self._quiet_label or '长动作'}），暂停无响应判定")
+            if self.state == "busy":
+                self.state = "ok"
+                self.busy_since = 0.0
+                self.busy_elapsed = 0.0
+                self._emit_status("")
+
+    def exit_quiet(self):
+        """退出免打扰窗口：重置忙碌计时，恢复常规存活探测。"""
+        with self._quiet_lock:
+            if self._quiet_depth > 0:
+                self._quiet_depth -= 1
+            if self._quiet_depth == 0:
+                label = self._quiet_label
+                elapsed = time.time() - self._quiet_since if self._quiet_since else 0.0
+                self._quiet_label = ""
+                self.busy_since = 0.0
+                self.busy_elapsed = 0.0
+                if self.state == "busy":
+                    self.state = "ok"
+                    self._emit_status("")
+                if label:
+                    try:
+                        self.log(f"[POC看门狗] 退出免打扰窗口（{label}，历时 {elapsed:.1f}s），恢复存活探测")
+                    except Exception:
+                        pass
 
     def start(self):
         self.touch()
@@ -724,9 +769,10 @@ class RunWatchdog:
         if not alive:
             self._finalize(why)
             return
-        if self.state == "ok" and time.time() - self.last_heartbeat > self.timeout_sec:
-            self.reason_finalize_heartbeat = True
-            self._finalize(f"POC 超过 {int(self.timeout_sec)} 秒无进展/无刷新")
+        # 存活判据只有：进程存活 + 窗口句柄有效 + 窗口消息有响应（WM_NULL 短超时）。
+        # 不再用“界面是否刷新/心跳是否上报”判定异常——界面重绘、录入盲等都会误杀。
+        if self.in_quiet:
+            # 写明细/写表头/保存/审核等长动作期间：只保留上面的进程/句柄检查，不做消息探测与弹窗点击
             return
         responsive = _send_message_timeout(hwnd, self.msg_timeout_ms)
         if responsive:
@@ -790,8 +836,10 @@ class RunWatchdog:
 
     def _finalize_after_recovery(self, hwnd, elapsed):
         """持续超过最大等待时间：暂停前尝试重新激活窗口、重连接口、重试探测 2~3 次。"""
+        if self.in_quiet:
+            return
         for attempt in range(1, self.recover_retries + 1):
-            if self._stop.is_set() or self.reason:
+            if self._stop.is_set() or self.reason or self.in_quiet:
                 return
             self._say(f"[POC看门狗] 持续无响应 {elapsed:.0f} 秒，暂停前恢复尝试 {attempt}/{self.recover_retries}："
                       "重新激活 POC 窗口并重连接口…")
@@ -827,6 +875,8 @@ class RunWatchdog:
                         self._say(f"[POC看门狗] 弹窗处理后 POC 恢复响应（累计等待 {el2:.1f} 秒），自动继续当前步骤")
                         self._emit_status("")
                         return
+        if self.in_quiet:
+            return
         self._finalize(f"POC 无响应（消息超时持续 {elapsed:.0f} 秒，超过最大等待 {self.busy_wait_sec:g} 秒；"
                        f"已重新激活窗口并重连接口 {self.recover_retries} 次仍无响应）")
 
@@ -850,6 +900,8 @@ class RunWatchdog:
         """主线程心跳调用：若看门狗处于忙碌等待，则在此阻塞等待恢复（期间主线程不点击）；
         真异常返回原因字符串（_heartbeat 会抛 PocPauseError）；恢复后返回空串继续当前步骤。"""
         while not self._stop.is_set() and not self.reason:
+            if self.in_quiet:
+                break
             if self.state == "busy":
                 time.sleep(0.15)
                 continue

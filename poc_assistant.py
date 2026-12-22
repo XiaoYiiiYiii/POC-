@@ -252,6 +252,7 @@ class AssistantApp:
         self._run_ctx_lock = __import__("threading").Lock()
         self._run_progress = None     # 当前 TaskProgress
         self._run_watchdog = None
+        self._poc_io_busy = False     # 正在连接/读取/录入 POC（与自动刷新严格隔离）
         self._task_prog_busy = False
         # 设置页变量：自适应调速 / 日志
         _atcfg = dict(self.cfg.get("adaptive_control") or {})
@@ -281,6 +282,13 @@ class AssistantApp:
         self.auto_archive_var = tk.BooleanVar(value=bool(self.cfg.get("auto_archive_before_delete", True)))
         self.cache_limit_var = tk.StringVar(
             value=f"{float(self.cfg.get('cache_limit_mb') or 500):g}")
+        # ---- 自动建档分类（POY/FDY 可配置映射，默认 POY）----
+        _ac = dict(self.cfg.get("auto_archive_category") or {})
+        self.archive_default_var = tk.StringVar(
+            value=str(_ac.get("default_subclass") or "POY").strip().upper() or "POY")
+        self._archive_rules_init = str(
+            _ac.get("rules_text") or "规格=FDY -> FDY\n备注=FDY -> FDY")
+        self.archive_rules_text = None
         self.cache_usage_var = tk.StringVar(value="缓存占用：计算中…")
         self.cache_usage_lbl = None
         self._run_id = ""
@@ -870,6 +878,37 @@ class AssistantApp:
                                         anchor="w", justify="left")
         self.cache_usage_lbl.pack(fill="x", pady=(4, 0))
 
+        # ⑥ 自动建档分类（POY/FDY 映射，默认 POY）
+        c6 = card_at(3, 0, "自动建档分类（POY / FDY）",
+                     "新建存货档案时强制分类：规格页选「原料」，档案页/明细页选「原料 → POY/FDY」，三页回读一致才允许保存",
+                     colspan=2)
+        body6 = tk.Frame(c6.inner, bg=uik.CARD)
+        body6.pack(fill="x")
+        row6 = tk.Frame(body6, bg=uik.CARD)
+        row6.pack(fill="x", pady=(0, 8))
+        tk.Label(row6, text="默认小类", bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(
+            side="left", padx=(0, 8))
+        cb6 = ttk.Combobox(row6, textvariable=self.archive_default_var, values=["POY", "FDY"],
+                           width=8, state="readonly", font=uik.F(10))
+        cb6.pack(side="left", padx=(0, 16), ipady=3)
+        tk.Label(row6, text="FDY 匹配规则（每行一条：字段=关键字 -> POY/FDY，如 规格=FDY -> FDY）",
+                 bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(side="left")
+        rules_wrap = tk.Frame(body6, bg=uik.CARD)
+        rules_wrap.pack(fill="x", pady=(0, 4))
+        self.archive_rules_text = tk.Text(
+            rules_wrap, height=3, font=uik.F(9), bg=uik.INPUT_BG, fg=uik.TEXT,
+            relief="flat", bd=1, highlightthickness=0, insertbackground=uik.TEXT)
+        self.archive_rules_text.insert("1.0", self._archive_rules_init)
+        self.archive_rules_text.pack(fill="x", ipady=4)
+        tk.Label(c6.inner,
+                 text="字段可用：规格 / 备注 / 批号（对应报表字段，按包含匹配、不区分大小写）；"
+                      "全部规则都不命中时使用「默认小类」，默认 POY。\n"
+                      "建档时依次校验 规格配置 → 存货档案配置 → 存货明细配置："
+                      "规格页存货类型=原料，档案页与明细页存货分类=原料→POY/FDY；"
+                      "发现机物件/机物辅料/五金/包装等非原料分类或三页不一致时立即中止、不保存并截图报错。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=1000,
+                 justify="left").pack(anchor="w")
+
         self.set_status_var = tk.StringVar(value="")
         tk.Label(parent, textvariable=self.set_status_var, bg=uik.BG, fg=uik.SUCCESS,
                  font=uik.F(9)).pack(anchor="w", padx=4, pady=(0, 12))
@@ -921,6 +960,22 @@ class AssistantApp:
         except Exception:
             messagebox.showwarning("提示", "磁盘占用上限必须是大于 0 的数字（MB）。")
             return
+        default_sub = (self.archive_default_var.get() or "POY").strip().upper()
+        if default_sub not in ("POY", "FDY"):
+            messagebox.showwarning("提示", "自动建档默认小类只能是 POY 或 FDY。")
+            return
+        rules_text = ""
+        try:
+            rules_text = self.archive_rules_text.get("1.0", "end-1c").strip() if self.archive_rules_text else ""
+            from poc_inbound_v2 import parse_archive_rules
+            archive_rules, rule_errs = parse_archive_rules(rules_text)
+            if rule_errs:
+                messagebox.showwarning("提示", "自动建档 POY/FDY 映射规则格式不正确：\n"
+                                       + "\n".join(rule_errs))
+                return
+        except Exception as e:
+            messagebox.showwarning("提示", f"自动建档映射规则读取失败：{e}")
+            return
         try:
             wd_msg = int(float(self.wd_msg_timeout_var.get().strip() or "5000"))
             wd_busy = float(self.wd_busy_wait_var.get().strip() or "45")
@@ -945,6 +1000,11 @@ class AssistantApp:
         self.cfg["keep_recent_runs"] = keep_runs
         self.cfg["auto_archive_before_delete"] = bool(self.auto_archive_var.get())
         self.cfg["cache_limit_mb"] = cache_limit
+        self.cfg["auto_archive_category"] = {
+            "default_subclass": default_sub,
+            "rules": archive_rules,
+            "rules_text": rules_text,
+        }
         self.cfg["error_export_dir"] = self.error_export_dir_var.get().strip()
         self.cfg["watchdog"] = {
             "msg_timeout_ms": wd_msg, "busy_wait_sec": wd_busy, "probe_interval_sec": wd_intv,
@@ -961,14 +1021,15 @@ class AssistantApp:
                 f"看门狗 超时{wd_msg}ms/忙碌等待{wd_busy:g}s/间隔{wd_intv:g}s/连续{wd_cnt}次/恢复{wd_retry}次/"
                 f"自动处理弹窗={'开' if self.cfg['watchdog']['auto_dismiss_popup'] else '关'}；"
                 f"自动清理={'开' if self.cfg['log_auto_clean'] else '关'}（日志{days}天/成功截图{shot_days}天/"
-                f"失败截图{fail_days}天/最近{keep_runs}次），上限{cache_limit:g}MB")
+                f"失败截图{fail_days}天/最近{keep_runs}次），上限{cache_limit:g}MB；"
+                f"自动建档默认小类={default_sub}，POY/FDY规则{len(archive_rules)}条")
             self._log(f"[助手设置] 已保存 操作人={op} 领用人={rc} 单张行数上限={mr}；"
                       f"自适应 下限={floor} 上限={cap} 步长={step} 失败加档={up_step}；"
                       f"看门狗 超时={wd_msg}ms 忙碌等待={wd_busy}s 探测间隔={wd_intv}s 连续探测={wd_cnt}次 "
                       f"恢复重试={wd_retry}次 自动处理弹窗={self.cfg['watchdog']['auto_dismiss_popup']}；"
                       f"自动清理={self.cfg['log_auto_clean']} 日志{days}天 成功截图{shot_days}天 "
                       f"失败截图{fail_days}天 保留最近{keep_runs}次 先归档={self.cfg['auto_archive_before_delete']} "
-                      f"上限={cache_limit}MB")
+                      f"上限={cache_limit}MB 自动建档默认小类={default_sub} 映射规则={len(archive_rules)}条")
             self._refresh_cache_usage()
         except Exception as e:
             messagebox.showerror("保存失败", f"配置写入失败：{e}")
@@ -3020,7 +3081,14 @@ class AssistantApp:
         仅启动/切换业务日期页签/手动刷新最新表/检测到源文件修改时间+大小变化时调用。"""
         t0 = time.perf_counter()
         self._log_source()          # 准备/复用 E 盘本地副本，并记录源与副本信息
-        all_rows = core.read_all_rows(self.cfg)
+        read_cfg = dict(self.cfg)
+        if trigger == "auto":
+            # 自动刷新严格本地解析：禁止回退 COM（COM/消息泵只留给自动化线程）
+            read_cfg["_no_com"] = True
+        all_rows = core.read_all_rows(read_cfg)
+        if trigger == "auto":
+            self.cfg["_resolved_sheet"] = read_cfg.get("_resolved_sheet", "")
+            self.cfg["_sheet_hit"] = read_cfg.get("_sheet_hit", True)
         self._tag_row_directions(all_rows)
         self._all_rows = list(all_rows or [])
         self._data_loaded = True
@@ -3157,7 +3225,11 @@ class AssistantApp:
                 self._dismissed_sig = dict(sig or {})
                 self._log("[方向切换] 检测到源文件更新，已选择暂不重新加载；继续使用当前内存缓存")
         elif mode == "auto":
-            self._log("[自动刷新] 检测到源文件修改时间/大小变化 → 重新读盘加载")
+            # 自动刷新严格隔离：POC 自动化/读取/切换进行中一律跳过；且只允许更新本地清单与指标卡，
+            # 绝不触碰 POC 窗口、不切前台、不触发 OCR/点击。
+            if self._poc_automation_busy() or getattr(self, "_dir_switching", False):
+                return
+            self._log("[自动刷新] 检测到源文件修改时间/大小变化 → 重新读盘加载（仅本地）")
             self._follow_latest_sheet()
             self.read_list(check_cloud=False, trigger="auto", force=True)
 
@@ -3389,6 +3461,9 @@ class AssistantApp:
           manual  —— 用户手动点「刷新最新表/读取清单」：重新读盘解析；
           auto    —— 自动刷新：只有源文件修改时间/大小变化才重新读盘，否则仅内存过滤刷新。
         """
+        if trigger == "auto" and self._poc_automation_busy():
+            self._log("[自动刷新] POC 自动化/读取进行中，本次自动刷新跳过（不触碰 POC）")
+            return
         if trigger == "auto" and force is None:
             force = False
         elif force is None:
@@ -3515,6 +3590,7 @@ class AssistantApp:
             details.extend(by_kind["transfer"])
 
         try:
+            self._poc_io_busy = True
             poc_com.run_with_com(_work, self._log, "比对/回读")
             self._poc_live_connected = True
         except _DateSyncError as e:
@@ -3528,6 +3604,8 @@ class AssistantApp:
             self._poc_live_connected = False
             self.poc_read_error = poc_com.describe(e)
             self._log(f"连接 POC 失败: {self.poc_read_error}（{type(e).__name__}: {e}）")
+        finally:
+            self._poc_io_busy = False
         self.poc_read_ok = ok_read
         self.poc_state = "ok" if ok_read else "fail"
         if not ok_read:
@@ -3902,6 +3980,7 @@ class AssistantApp:
         """是否正在执行 POC 录入/补平/回读：忙碌期间不让自动刷新换掉当前清单。"""
         return bool(getattr(self, "_adjust_running", False)
                     or getattr(self, "enh_busy", False)
+                    or getattr(self, "_poc_io_busy", False)
                     or getattr(self, "_run_watchdog", None) is not None
                     or getattr(self, "_stock_busy", False))
 
@@ -6533,8 +6612,9 @@ class AssistantApp:
                 return d
         return _date.today().isoformat()
 
-    def _preflight(self, client, lists, date):
-        """关残留单据窗 + 把列表查询日期对齐到 date；返回是否通过（False 表示不要继续录入）。"""
+    def _preflight(self, client, lists, date, skip_date=False):
+        """关残留单据窗 + 把列表查询日期对齐到 date；返回是否通过（False 表示不要继续录入）。
+        skip_date=True 时只关残留单据窗：比对开启时随后读取前同步会统一对齐日期，避免重复关开列表。"""
         import poc_preflight as pf
 
         def ask(title, text):
@@ -6549,7 +6629,7 @@ class AssistantApp:
 
         unattended = bool(getattr(self, "unattended_var", None) and self.unattended_var.get())
         pre = pf.Preflight(client, self.cfg, self._log, date, ask=None if unattended else ask)
-        ok = pre.run(lists)
+        ok = pre.run(lists, skip_date=skip_date)
         self.pf_closed = list(pre.closed)
         self.pf_residues = [r["desc"] for r in pre.residues]
         self.pf_lists = dict(pre.list_dates)
@@ -6710,14 +6790,18 @@ class AssistantApp:
             client.page_log = self._log
             _wd = self._start_client_watchdog(client)
             self._log("已连接 POC：采购入库 v2（按字段名录入 → 逐格回读 → 保存前强校验）")
-            try:
-                client.ensure_list_page("原料采购入库列表", timeout=15.0, retries=3,
-                                        allow_reuse=True, log=self._log, raise_on_fail=True)
-            except ListPageNotReadyError as e:
-                self._log(f"[入库列表页未就绪] {e}；已中止本次方向任务，不录入任何单据")
-                self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
-                return
-            if not self._preflight(client, ["原料采购入库列表"], date):
+            # 勾选自动比对时：随后的读取前同步会重新打开并校验列表/日期（且最后停在采购入库列表），
+            # 这里不再先打开一次，避免比对前反复关开/最大化窗口。
+            if not self.match_var.get():
+                try:
+                    client.ensure_list_page("原料采购入库列表", timeout=15.0, retries=3,
+                                            allow_reuse=True, log=self._log, raise_on_fail=True)
+                except ListPageNotReadyError as e:
+                    self._log(f"[入库列表页未就绪] {e}；已中止本次方向任务，不录入任何单据")
+                    self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
+                    return
+            if not self._preflight(client, ["原料采购入库列表"], date,
+                                   skip_date=bool(self.match_var.get())):
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
             if self.match_var.get():
@@ -6738,6 +6822,7 @@ class AssistantApp:
                 return
 
             runner = InboundV2(client, self.cfg, self._log)
+            runner.fail_shot_hook = self._failure_shot
             counts, total = runner.run(groups, no_sup,
                                        save=self.save_var.get(),
                                        approve=self.approve_var.get(),
@@ -6830,14 +6915,16 @@ class AssistantApp:
             client.page_log = self._log
             _wd = self._start_client_watchdog(client)
             self._log("已连接 POC：调拨入库 v2（按控件名/列名录入 → 逐格回读 → 保存前强校验）")
-            try:
-                client.ensure_list_page("原料其它入库列表", timeout=15.0, retries=3,
-                                        allow_reuse=True, log=self._log, raise_on_fail=True)
-            except ListPageNotReadyError as e:
-                self._log(f"[入库列表页未就绪] {e}；已中止本次方向任务，不录入任何单据")
-                self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
-                return
-            if not self._preflight(client, ["原料其它入库列表"], date):
+            if not self.match_var.get():
+                try:
+                    client.ensure_list_page("原料其它入库列表", timeout=15.0, retries=3,
+                                            allow_reuse=True, log=self._log, raise_on_fail=True)
+                except ListPageNotReadyError as e:
+                    self._log(f"[入库列表页未就绪] {e}；已中止本次方向任务，不录入任何单据")
+                    self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
+                    return
+            if not self._preflight(client, ["原料其它入库列表"], date,
+                                   skip_date=bool(self.match_var.get())):
                 self._log("[复位失败] 残留单据未处理或列表日期没对齐，本次不录入，请处理后重试")
                 return
             if self.match_var.get():
@@ -6855,6 +6942,7 @@ class AssistantApp:
                 return
 
             runner = TransferV2(client, self.cfg, self._log)
+            runner.fail_shot_hook = self._failure_shot
             counts, total = runner.run(rows,
                                        save=self.save_var.get(),
                                        approve=self.approve_var.get(),

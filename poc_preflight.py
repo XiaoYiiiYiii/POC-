@@ -205,17 +205,14 @@ def sync_read_dates(client, list_names, date_str, log=None, navigate=True):
         return True, ""
     for list_name in list_names or []:
         if navigate:
-            # 入库列表：日期同步前关闭旧入库列表窗口（含目标旧页）并重新打开干净页面，
-            # 防止多页签并存时日期写到后台/旧页、回读一直停留在旧日期。
-            reopen = getattr(client, "reopen_inbound_list", None)
-            if callable(reopen):
-                try:
-                    reopen(list_name, log=log)
-                except Exception:
-                    pass
-            client.navigate_to(list_name)
-            time.sleep(1.0)
-        child = client._find_mdi_child(list_name)
+            # 目标列表已在工作区打开→直接激活复用，不关闭不重开；只有确实没打开才导航打开一次。
+            ensure = getattr(client, "ensure_list_open_reuse", None)
+            if callable(ensure):
+                ensure(list_name, log=log)
+            else:
+                client.navigate_to(list_name)
+            time.sleep(0.6)
+        child = client._find_mdi_child(list_name) or client._find_non_main_child(list_name)
         if child is None:
             child = getattr(client, "main", None)
         if child is None:
@@ -421,15 +418,16 @@ class Preflight:
             self.log("  [日期] 没有目标日期，跳过列表日期设置")
             return False
         target = parse_date(self.date) or self.date
-        reopen = getattr(c, "reopen_inbound_list", None)
-        if callable(reopen):
+        ensure = getattr(c, "ensure_list_open_reuse", None)
+        if callable(ensure):
             try:
-                reopen(list_name, log=self.log)
-            except Exception:
-                pass
-        c.navigate_to(list_name)
-        time.sleep(1.0)
-        child = c._find_mdi_child(list_name)
+                ensure(list_name, log=self.log)
+            except Exception as e:
+                self.log(f"  [日期] 打开/激活列表『{list_name}』失败：{type(e).__name__}: {e}")
+        else:
+            c.navigate_to(list_name)
+        time.sleep(0.6)
+        child = c._find_mdi_child(list_name) or c._find_non_main_child(list_name)
         if child is None:
             self.log(f"  [日期] 打不开列表『{list_name}』")
             self.date_error = f"POC 日期切换失败，打不开列表『{list_name}』，已停止读取"
@@ -490,12 +488,16 @@ class Preflight:
         return False
 
     # ---------- 3. 入口 ----------
-    def run(self, list_names):
+    def run(self, list_names, skip_date=False):
         self.log(f"=== 录入前复位：目标业务日期 {self.date or '（未指定）'} ===")
         if not self.close_open_docs():
             return False
         if not self.closed:
             self.log("  [关窗] 没有残留单据窗")
+        if skip_date:
+            # 比对前还要按日期同步重新打开列表并读取，这里不重复同步（少关开一次窗口）
+            self.log("=== 复位完成：残留单据窗已处理；列表查询日期由随后的读取前同步统一对齐 ===")
+            return True
         date_ok = True
         for name in list_names:
             if not self.set_list_date(name):

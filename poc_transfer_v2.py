@@ -58,7 +58,7 @@ class TransferV2(InboundV2):
             raise RuntimeError(f"单据窗里找不到控件 {aid}")
         r = ctl.BoundingRectangle
         pyautogui.click(r.xcenter(), r.ycenter())
-        time.sleep(0.4)
+        self._sleep(0.4)
         return ctl
 
     # ---------- 参照弹窗（操作人 / 调拨出库仓库 / 目的仓）----------
@@ -80,9 +80,9 @@ class TransferV2(InboundV2):
         for _ in range(8):
             pops = u._popup_windows(self.c.main)
             if pops:
-                time.sleep(0.3)
+                self._sleep(0.3)
                 return pops[0]
-            time.sleep(0.5)
+            self._sleep(0.5)
         return None
 
     def _names_of(self, pop):
@@ -95,10 +95,10 @@ class TransferV2(InboundV2):
                 if b.Exists(0.3):
                     r = b.BoundingRectangle
                     pyautogui.click(r.xcenter(), r.ycenter())
-                    time.sleep(0.4)
+                    self._sleep(0.4)
                     return
             pyautogui.press("escape")
-            time.sleep(0.4)
+            self._sleep(0.4)
         except Exception:
             pass
 
@@ -121,7 +121,7 @@ class TransferV2(InboundV2):
                 picked = nm
                 rr = r0["名称"]["rect"]
                 pyautogui.doubleClick((rr[0] + rr[2]) // 2, (rr[1] + rr[3]) // 2)
-                time.sleep(1.0)
+                self._sleep(1.0)
                 break
         if picked is None:
             self._close_popup(pop)
@@ -185,7 +185,7 @@ class TransferV2(InboundV2):
         if hit:
             rr = hit[1]["名称"]["rect"]
             pyautogui.doubleClick((rr[0] + rr[2]) // 2, (rr[1] + rr[3]) // 2)
-            time.sleep(1.0)
+            self._sleep(1.0)
             got = self.read_id(HEAD_IDS["ware"])
             if u.norm_name(got) != u.norm_name(hit[0]):
                 raise RuntimeError(f"目的仓写入后回读不符：期望 {hit[0]!r}，实际 {got!r}")
@@ -205,26 +205,26 @@ class TransferV2(InboundV2):
         c = self.c
         c._close_doc_windows()
         c._force_front(c.main.NativeWindowHandle, maximize=True)
-        time.sleep(0.4)
+        self._sleep(0.4)
         c.navigate_to(c.LIST_NAME)
         child = c._find_mdi_child(c.LIST_NAME)
         if child is None:
             raise RuntimeError(f"未打开『{c.LIST_NAME}』列表页")
         c._force_front(child.NativeWindowHandle, maximize=False)
-        time.sleep(0.4)
+        self._sleep(0.4)
         c.doc_hwnd = None
         for _ in range(3):
             c._click_btn_in(c._find_mdi_child(c.LIST_NAME) or child, "新增")
-            time.sleep(2.0)
+            self._sleep(2.0)
             c.doc_hwnd = c._wait_win(c.DOC_TITLE, 4.0)
             if c.doc_hwnd:
                 break
             c._force_front(c.main.NativeWindowHandle, maximize=True)
-            time.sleep(0.4)
+            self._sleep(0.4)
         if not c.doc_hwnd:
             raise RuntimeError("点【新增】后没弹出『原料入库-其他』调拨单据窗")
         c._force_front(c.doc_hwnd, maximize=True)
-        time.sleep(0.6)
+        self._sleep(0.6)
         self.log(f"  已开调拨单据窗：入库类型「{self.read_id('tBusType')}」"
                  f"入库打印「{self.read_id('tPrint')}」")
 
@@ -236,41 +236,45 @@ class TransferV2(InboundV2):
             raise RuntimeError("查询窗里找不到搜索框 teFind")
         r = fe.BoundingRectangle
         pyautogui.click(r.xcenter(), r.ycenter())
-        time.sleep(0.25)
+        self._sleep(0.25)
         pyautogui.hotkey("ctrl", "a")
-        time.sleep(0.1)
+        self._sleep(0.1)
         c._set_clipboard(str(keyword))
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.25)
+        self._sleep(0.25)
         bt = q.Control(searchDepth=12, AutomationId="btFind")
         if bt.Exists(0.5):
             rr = bt.BoundingRectangle
             pyautogui.click(rr.xcenter(), rr.ycenter())
         else:
             pyautogui.press("enter")
-        time.sleep(1.5)
+        self._sleep(1.5)
 
     def enter_row(self, item, idx):
+        with self._quiet_watchdog(f"写调拨明细 {item.get('batch_no', '')}"):
+            return self._enter_row_inner(item, idx)
+
+    def _enter_row_inner(self, item, idx):
         c = self.c
         batch = (item.get("batch_no") or "").strip()
         grade = (item.get("grade") or "").strip()
         c._force_front(c.doc_hwnd, maximize=True)
-        time.sleep(0.4)
+        self._sleep(0.4)
 
         dlg = None
         for _ in range(2):
             self.click_id("tAdd")
-            time.sleep(1.5)
+            self._sleep(1.5)
             dlg = u.find_descendant_window(c.main, "查询", timeout=2.5)
             if dlg is not None:
                 break
             c._force_front(c.doc_hwnd, maximize=True)
-            time.sleep(0.4)
+            self._sleep(0.4)
         if dlg is None:
             raise RuntimeError("点明细【新增】(tAdd) 没弹出存货『查询』窗")
 
         c._force_front(dlg.NativeWindowHandle, maximize=False)
-        time.sleep(0.4)
+        self._sleep(0.4)
         self._filter_query(dlg, batch)
         rows = c._popup_rows(dlg)
         self.log(f"    查询「{batch}」命中 {len(rows)} 行")
@@ -302,18 +306,18 @@ class TransferV2(InboundV2):
             first = next(iter(hit.values()))
             l, t, r, b = u.as_box(first["rect"])
             pyautogui.click((l + r) // 2 - 250, (t + b) // 2)
-        time.sleep(0.5)
+        self._sleep(0.5)
 
         ok_btn = dlg.Control(searchDepth=6, AutomationId="tAdd")
         if not ok_btn.Exists(0.5):
             raise RuntimeError("查询窗里找不到『确认』按钮 tAdd")
         rr = ok_btn.BoundingRectangle
         pyautogui.click(rr.xcenter(), rr.ycenter())
-        time.sleep(2.2)
+        self._sleep(2.2)
 
         # 建档/切窗返回后：重新激活单据窗，按列名重新定位（不吃旧焦点）
         c._force_front(c.doc_hwnd, maximize=False)
-        time.sleep(0.5)
+        self._sleep(0.5)
         row_no = None
         for _ in range(8):
             cells = c._detail_cells()
@@ -323,7 +327,7 @@ class TransferV2(InboundV2):
                     row_no = no
             if row_no is not None:
                 break
-            time.sleep(0.5)
+            self._sleep(0.5)
         if row_no is None:
             raise RuntimeError(f"确认后单据里找不到批号 {batch} 的明细行")
         self.log(f"  第{row_no + 1}行定位成功：批号「{batch}」等级「{grade}」，开始按列名写件数/重量")
@@ -426,11 +430,11 @@ class TransferV2(InboundV2):
         self.readback_error = ""
         try:
             self.c.navigate_to(self.c.LIST_NAME)
-            time.sleep(1.0)
+            self._sleep(1.0)
             child = self.c._find_mdi_child(self.c.LIST_NAME)
             if child is not None:
                 self.c._force_front(child.NativeWindowHandle, maximize=False)
-                time.sleep(0.4)
+                self._sleep(0.4)
             rows = self.c._list_doc_rows()
         except Exception as e:
             self.readback_error = f"{type(e).__name__}: {e}"
@@ -495,7 +499,7 @@ class TransferV2(InboundV2):
         for wh, grp in groups.items():
             self.log(f"=== 调拨入库单：调出仓「{wh}」，{len(grp)} 条 ===")
             try:
-                self.open_doc()
+                self._call_quiet("开调拨单", self.open_doc)
             except Exception as e:
                 for r in grp:
                     mark(r, RowOutcome.FAILED, f"开单失败：{e}")
@@ -505,7 +509,8 @@ class TransferV2(InboundV2):
             if self.doc_date:
                 try:
                     from poc_preflight import ensure_doc_date
-                    ensure_doc_date(self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                    self._call_quiet("写单据日期", ensure_doc_date,
+                                     self.c, self.c.doc_hwnd, self.doc_date, self.log)
                 except Exception as e:
                     self.log(f"  [日期未对齐] {e}")
                     self._close_discard()
@@ -513,9 +518,9 @@ class TransferV2(InboundV2):
                         mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
                     continue
             try:
-                self.set_operator()
-                self.set_out_warehouse(wh)
-                self.set_target_warehouse(grp[0].get("remark") or "")
+                self._call_quiet("写表头", self.set_operator)
+                self._call_quiet("写表头", self.set_out_warehouse, wh)
+                self._call_quiet("写表头", self.set_target_warehouse, grp[0].get("remark") or "")
                 self.log(f"    [关联单号] 可不填，留空（当前值「{self.read_id('tRelCode')}」）")
             except Exception as e:
                 self.log(f"  [头部未填全] {e}")
@@ -545,7 +550,7 @@ class TransferV2(InboundV2):
                 self._close_discard()
                 continue
 
-            audit = self.audit_doc()
+            audit = self._call_quiet("保存前校验", self.audit_doc)
             if not audit["ok"]:
                 self.log("  [校验不通过] 本单不保存、不审核：")
                 for p in audit["problems"]:
@@ -557,28 +562,30 @@ class TransferV2(InboundV2):
 
             saved, doc_no = False, ""
             try:
-                self.commit_grid_edit()
+                self._call_quiet("提交明细编辑", self.commit_grid_edit)
                 # 保存前再写一次并校验日期，不一致禁止保存
                 if self.doc_date:
                     from poc_preflight import ensure_doc_date
-                    ensure_doc_date(self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                    self._call_quiet("写单据日期", ensure_doc_date,
+                                     self.c, self.c.doc_hwnd, self.doc_date, self.log)
                 if save:
-                    self.c.save()
+                    self._call_quiet("保存单据", self.c.save)
                     for _ in range(12):
                         doc_no = self._read_doc_no()
                         if doc_no:
                             break
-                        time.sleep(0.4)
+                        self._sleep(0.4)
                     saved = bool(doc_no)
                     if not saved:
                         self.log("  [保存失败] 点『保存』后没生成单号，本单不审核、不当作成功")
                 if saved and approve:
                     if self.doc_date:
                         from poc_preflight import assert_doc_date
-                        assert_doc_date(self.c, self.c.doc_hwnd, self.doc_date,
-                                        self.log, tag="审核前")
-                    self.c.approve()
-                    time.sleep(0.8)
+                        self._call_quiet("审核前校验", assert_doc_date,
+                                         self.c, self.c.doc_hwnd, self.doc_date,
+                                         self.log, tag="审核前")
+                    self._call_quiet("审核单据", self.c.approve)
+                    self._sleep(0.8)
                     status = self.read_id("tBusType")
                     self.log(f"  [审核] 单据 {doc_no} 已点审核（入库类型「{status}」，"
                              f"日期 {self.read_id('tDate')}）")
@@ -593,8 +600,8 @@ class TransferV2(InboundV2):
             else:
                 for r in grp:
                     mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
-            self.c.close_doc()
-            time.sleep(0.8)
+            self._call_quiet("关闭单据", self.c.close_doc)
+            self._sleep(0.8)
             self.c.doc_hwnd = None
 
         return self._summary()

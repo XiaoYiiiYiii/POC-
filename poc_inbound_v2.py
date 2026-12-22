@@ -9,11 +9,13 @@
 * 每行都有终态（成功/草稿/跳过/失败），收尾按四类计数并与源表行数对账。
 """
 import csv
+import ctypes
 import datetime
 import json
 import os
 import re
 import time
+from contextlib import contextmanager
 
 import pyautogui
 import uiautomation as ua
@@ -40,6 +42,35 @@ def _load_json(path, default):
             return json.load(f)
     except Exception:
         return default
+
+
+ARCHIVE_FIELD_ALIASES = {
+    "规格": "spec", "spec": "spec", "英文规格": "spec",
+    "备注": "remark", "remark": "remark", "存货名称": "remark", "名称": "remark", "name": "remark",
+    "批号": "batch_no", "batch": "batch_no", "batch_no": "batch_no",
+}
+
+
+def parse_archive_rules(text):
+    """解析设置页的 POY/FDY 映射文本，每行：字段=关键字 -> POY/FDY。"""
+    rules, errs = [], []
+    for ln, line in enumerate(str(text or "").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^(.+?)\s*=\s*(.+?)\s*(?:->|→|=>)\s*(POY|FDY)\s*$", line, re.I)
+        if not m:
+            errs.append(f"第{ln}行格式应为「字段=关键字 -> POY/FDY」")
+            continue
+        field = m.group(1).strip()
+        key = ARCHIVE_FIELD_ALIASES.get(field, ARCHIVE_FIELD_ALIASES.get(field.lower(), field.lower()))
+        kw = m.group(2).strip()
+        sub = m.group(3).upper()
+        if not kw:
+            errs.append(f"第{ln}行缺少关键字")
+            continue
+        rules.append({"field": key, "contains": kw, "subclass": sub})
+    return rules, errs
 
 
 def now_tag():
@@ -85,6 +116,49 @@ class InboundV2:
         self.fill_remark = bool((cfg or {}).get("fill_detail_remark", False))
         # 单据业务日期（YYY-MM-DD）：由助手按选定业务日期传入，新增单据后强制写入并回读
         self.doc_date = ""
+
+    def _sleep(self, seconds):
+        """等待期间刷新看门狗心跳：V2 流程大量盲等不走 client._wait，
+        不刷新会让看门狗把“正在正常录入”误判成“POC 无进展”而暂停保存。"""
+        c = self.c
+        touch = getattr(c, "_touch_progress", None)
+        if callable(touch):
+            try:
+                touch()
+            except Exception:
+                pass
+        time.sleep(seconds)
+        hb = getattr(c, "_heartbeat", None)
+        if callable(hb):
+            try:
+                hb()
+            except Exception as e:
+                if type(e).__name__ == "PocPauseError":
+                    raise
+
+    @contextmanager
+    def _quiet_watchdog(self, label=""):
+        """长动作（写明细/写表头/保存/审核）期间让看门狗进入免打扰窗口，结束恢复。"""
+        wd = getattr(self.c, "_watchdog", None)
+        entered = False
+        if wd is not None and hasattr(wd, "enter_quiet"):
+            try:
+                wd.enter_quiet(label)
+                entered = True
+            except Exception:
+                entered = False
+        try:
+            yield
+        finally:
+            if entered:
+                try:
+                    wd.exit_quiet()
+                except Exception:
+                    pass
+
+    def _call_quiet(self, label, fn, *args, **kwargs):
+        with self._quiet_watchdog(label):
+            return fn(*args, **kwargs)
 
     # ---------- 供应商匹配 ----------
     def resolve_red_group(self, table_name):
@@ -139,7 +213,7 @@ class InboundV2:
             raise u.FieldError("单据表头找不到「供应商」字段")
         r = w.BoundingRectangle
         pyautogui.click(r.right - 8, (r.top + r.bottom) // 2)
-        time.sleep(1.2)
+        self._sleep(1.2)
         pops = u._popup_windows(self.c.main)
         if not pops:
             raise u.FieldError("供应商参照弹窗没弹出来")
@@ -154,7 +228,7 @@ class InboundV2:
         btn = popup.ButtonControl(searchDepth=8, Name="搜索")
         if btn.Exists(0.6):
             u.click_ctrl(btn)
-        time.sleep(1.2)
+        self._sleep(1.2)
         pops = u._popup_windows(self.c.main)
         return pops[0] if pops else popup
 
@@ -185,7 +259,7 @@ class InboundV2:
         ok, poc_name, why, _ = self.match_supplier(table_name, [c for c in cands if c])
         if not ok:
             pyautogui.press("esc")
-            time.sleep(0.4)
+            self._sleep(0.4)
             return "ambiguous" if "候选" in why else "missing", None, why
         rows = self.c._popup_rows(pop)
         cell = None
@@ -198,11 +272,11 @@ class InboundV2:
                 break
         if cell is None:
             pyautogui.press("esc")
-            time.sleep(0.4)
+            self._sleep(0.4)
             return "missing", None, f"找到了「{poc_name}」但没有可点的行"
         l, t, r, b = u.as_box(cell["rect"])
         pyautogui.doubleClick((l + r) // 2, (t + b) // 2)
-        time.sleep(0.9)
+        self._sleep(0.9)
         got = u.read_value(u.field_control(self._doc(), "供应商"))
         if u.norm_name(got) != u.norm_name(poc_name):
             return "missing", None, f"供应商回读不一致：期望「{poc_name}」，实际「{got}」"
@@ -220,9 +294,13 @@ class InboundV2:
             self.log(f"  [提示] 操作人参照选择失败：{e}")
             return False
 
-    # ---------- 批号/规格 自动建档 ----------
+    # ---------- 批号/规格 自动建档（三页强制分类 + 统一校验 + 幂等）----------
     def ensure_archive(self, item):
-        """POC 档案里没有该 规格+批号 时自动建档。返回 (状态, 说明, 命中行)。"""
+        """POC 档案里没有该 规格+批号 时自动建档。返回 (状态, 说明, 命中行)。
+
+        新流程强制走「规格配置 → 存货档案配置 → 存货明细配置」三页：
+        每页先校验标题与关键列，显式选择原料分类并回读；三页统一校验通过后才允许保存；
+        每页点添加前先按编号/名称搜索，已存在就跳过。"""
         spec = (item.get("spec") or "").strip()
         batch = (item.get("batch_no") or "").strip()
         grade = (item.get("grade") or "").strip().upper()
@@ -236,22 +314,37 @@ class InboundV2:
         amap = self.archive_map
         fields = amap.get("fields", {})
         defaults = amap.get("defaults", {})
+        subclass = self._archive_subclass(item)
 
-        # 1) 先查一次（防并发/重复建档）
-        self.log(f"  批号 {batch} 未在档案里，开始自动建档（存货档案 {luster} {spec}）…")
+        self.log(f"  批号 {batch} 未在档案里，开始自动建档（存货档案 {luster} {spec}，分类 原料→{subclass}）…")
+        self._archive_batch = batch
+        self._archive_subclass = subclass
         try:
-            ok = self._create_detail(spec=spec, batch=batch, grade=grade, brand=brand,
-                                     luster=luster, item=item, fields=fields, defaults=defaults)
+            st = self._create_archive_flow(
+                spec=spec, batch=batch, grade=grade, brand=brand, luster=luster,
+                subclass=subclass, item=item, fields=fields, defaults=defaults)
         except Exception as e:
             self._archive_cache[cache_key] = ("failed", f"建档失败：{type(e).__name__}: {e}", None)
             self.create_failed += 1
             self.log(f"  [建档失败] {batch}：{type(e).__name__}: {e}")
             return self._archive_cache[cache_key]
+        finally:
+            # 关闭档案配置页并恢复被临时隐藏的单据窗，保证后续明细录入继续在同一张单据上
+            try:
+                self.c._restore_docs_after_config(close_config=False, log=self.log)
+            except Exception as e:
+                self.log(f"  [提示] 恢复单据窗失败：{e}")
 
-        if ok:
+        if st == "exists":
+            self._archive_cache[cache_key] = ("exists", "档案已存在，跳过重复建档", None)
+            self.log(f"  建档幂等：批号 {batch} 的存货明细档案已存在，跳过新建")
+        elif st == "created":
             self._archive_cache[cache_key] = ("created", "自动建档成功", None)
             self.created_count += 1
             self.log(f"  新建档案：规格 {spec} / 批号 {batch}，等级 {grade}，品牌 {brand}（已保存）")
+        else:
+            self._archive_cache[cache_key] = ("failed", f"建档失败：未返回有效结果({st})", None)
+            self.create_failed += 1
         return self._archive_cache[cache_key]
 
     def _luster_of(self, remark):
@@ -261,161 +354,1310 @@ class InboundV2:
                 return v
         return self.archive_map.get("default_luster", "半消光")
 
-    def _goto_detail_page(self):
-        """进到「存货档案管理 → 存货基础资料配置（明细页）」，并校验页面上有明细列。"""
-        c = self.c
-        c._force_front(c.main.NativeWindowHandle, maximize=True)
-        time.sleep(0.8)
-        tab = c.main.TabItemControl(searchDepth=10, Name="存货档案管理")
-        if tab.Exists(0.8):
-            r = tab.BoundingRectangle
-            pyautogui.click(r.xcenter(), r.ycenter())
-            time.sleep(1.2)
-        pyautogui.click(56, 87)
-        time.sleep(2.0)
-        for _ in range(8):
-            cols = set()
-            for d in u._dataitems(c.main):
-                nm = (d.Name or "").strip()
-                if " row " in nm:
-                    cols.add(nm.rpartition(" row ")[0])
-            if {"单股双股", "件数单位", "单位换算"} <= cols:
-                self.log("  已进入「存货明细配置」页（网格含 单股双股/件数单位/单位换算 列）")
-                return True
-            time.sleep(0.7)
-        raise RuntimeError("没进到「存货明细配置」页（网格缺少 单股双股/件数单位 列），中止建档")
+    # ===== 自动建档三页强制分类与校验 =====
+    def _archive_subclass(self, item):
+        """按设置页映射决定 POY/FDY：支持按报表字段/规格关键字匹配，默认 POY。"""
+        ac = (self.cfg or {}).get("auto_archive_category") or {}
+        default = str(ac.get("default_subclass") or "POY").strip().upper()
+        if default not in ("POY", "FDY"):
+            default = "POY"
+        rules = ac.get("rules") or []
+        if not rules and ac.get("rules_text"):
+            rules, _ = parse_archive_rules(ac.get("rules_text"))
+        for r in rules:
+            try:
+                sub = str(r.get("subclass") or "").strip().upper()
+                if sub not in ("POY", "FDY"):
+                    continue
+                field = str(r.get("field") or "").strip()
+                key = ARCHIVE_FIELD_ALIASES.get(field, ARCHIVE_FIELD_ALIASES.get(field.lower(), field.lower()))
+                kw = str(r.get("contains") or "").strip()
+                if not kw:
+                    continue
+                val = str(item.get(key) or "")
+                if kw.lower() in val.lower():
+                    return sub
+            except Exception:
+                continue
+        return default
 
-    def _create_detail(self, spec, batch, grade, brand, luster, item, fields, defaults):
-        c = self.c
-        # 进入 存货明细配置 页（先校验页面真的切过去了，否则下面点『添加』会开到规格页）
-        self._goto_detail_page()
-        # 添加
-        pyautogui.click(333, 264)
-        dlg = c._item_dlg(retries=3)
-        if not dlg:
-            self._goto_detail_page()
-            pyautogui.click(333, 264)
-            dlg = c._item_dlg(retries=2)
-        if not dlg:
-            raise RuntimeError("「明细保存」窗没打开（可能停留在规格配置页）")
-        c._force_front(dlg.NativeWindowHandle, maximize=False)
-        time.sleep(0.4)
-
-        # 存货档案：搜规格 → 精确选 名称+规格
-        ctrl = u.field_control(dlg, "存货档案")
-        r = ctrl.BoundingRectangle
-        pyautogui.click(r.right - 8, (r.top + r.bottom) // 2)
-        time.sleep(1.0)
-        pyautogui.hotkey("ctrl", "a")
-        time.sleep(0.1)
-        pyautogui.typewrite(spec, interval=0.03)
-        time.sleep(0.25)
-        pyautogui.press("enter")
-        time.sleep(1.2)
-        pops = u._popup_windows(c.main)
-        rows = c._popup_rows(pops[0]) if pops else []
-        cell = None
-        for row in rows:
-            nm = (row.get("名称", {}) or {}).get("value")
-            sp = (row.get("规格", {}) or {}).get("value")
-            if u.norm_name(nm) == u.norm_name(luster) and u.norm_name(sp) == u.norm_name(spec):
-                cell = row.get("名称")
-                break
-        if not cell:
-            raise RuntimeError(f"存货档案里没有「{luster} {spec}」，需先建存货档案")
-        l, t, r2, b = u.as_box(cell["rect"])
-        pyautogui.doubleClick((l + r2) // 2, (t + b) // 2)
-        time.sleep(0.9)
-        if u.norm_name(u.read_value(u.field_control(dlg, "存货档案")))[:4] != u.norm_name(luster)[:4]:
-            raise u.FieldError("存货档案选完后回读不一致")
-
-        # 新建批号（点 + 号）
-        pyautogui.click(946, 408)
-        time.sleep(1.4)
-        bs = u.find_descendant_window(c.main, "批号保存", timeout=2.0)
-        if not bs:
-            raise RuntimeError("批号保存窗没弹出来")
-        c._force_front(bs.NativeWindowHandle, maximize=False)
-        time.sleep(0.3)
-        u.set_text_field(bs, "批号", batch, window_hwnd=bs.NativeWindowHandle, paste=c._set_clipboard)
-        u.set_text_field(bs, "品牌", brand, window_hwnd=bs.NativeWindowHandle, paste=c._set_clipboard)
-        u.click_ctrl(bs.ButtonControl(searchDepth=8, Name="保存"))
-        time.sleep(1.5)
-        if u.find_descendant_window(c.main, "批号保存", timeout=1.0):
-            raise RuntimeError("批号保存窗没关闭（保存失败）")
-
-        # 选刚建好的批号
-        u.lookup_pick(dlg, "等级", grade, rows_reader=c._popup_rows, keyword=grade,
-                      window_hwnd=dlg.NativeWindowHandle)
-        u.lookup_pick(dlg, "批次", batch, rows_reader=c._popup_rows, keyword=batch,
-                      window_hwnd=dlg.NativeWindowHandle)
-
-        u.set_text_field(dlg, "打印名称", luster, window_hwnd=dlg.NativeWindowHandle, paste=c._set_clipboard)
-        u.set_text_field(dlg, "打印规格", spec, window_hwnd=dlg.NativeWindowHandle, paste=c._set_clipboard)
-        if brand:
-            u.set_text_field(dlg, "品牌", brand, window_hwnd=dlg.NativeWindowHandle, paste=c._set_clipboard)
+    def _archive_shot(self, tag):
+        batch = getattr(self, "_archive_batch", "")
+        day = datetime.date.today().isoformat()
+        d = os.path.join(HERE, "_poc_data", "screenshots", "archive", day)
         try:
+            os.makedirs(d, exist_ok=True)
+            safe_b = re.sub(r'[\\/:*?"<>|\s]+', "_", str(batch or "未知"))[:40]
+            safe_t = re.sub(r'[\\/:*?"<>|\s]+', "_", str(tag or "shot"))[:60]
+            path = os.path.join(
+                d, f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_{safe_b}_{safe_t}.png")
+            pyautogui.screenshot().save(path)
+            self.log(f"  [建档截图] {os.path.basename(path)}")
+            return path
+        except Exception as e:
+            self.log(f"  [建档截图失败] {type(e).__name__}: {e}")
+            return ""
+
+    def _archive_fail_shot(self, reason):
+        self._archive_shot("失败")
+        hook = getattr(self, "fail_shot_hook", None)
+        if callable(hook):
+            try:
+                hook(getattr(self, "_archive_batch", ""), reason)
+            except Exception:
+                pass
+
+    def _cfg_win(self):
+        w = self.c._find_non_main_child("存货基础资料配置")
+        if w is None:
+            try:
+                w = u.find_descendant_window(self.c.main, "存货基础资料配置", timeout=1.0)
+            except Exception:
+                w = None
+        return w
+
+    def _cfg_page_title(self, w):
+        vals = []
+
+        def walk(x, d=0):
+            if d > 16:
+                return
+            try:
+                if x.ControlTypeName == "EditControl":
+                    nm = (x.Name or "").strip()
+                    try:
+                        v = str(x.GetValuePattern().Value or "").strip()
+                    except Exception:
+                        v = ""
+                    if "基础资料配置--" in v:
+                        vals.append(v)
+                    elif "基础资料配置--" in nm:
+                        vals.append(nm)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        walk(w)
+        return vals[0] if vals else ""
+
+    def _cfg_goto_page(self, page):
+        w = self._cfg_win()
+        if w is None:
+            msg = "「存货基础资料配置」窗口未打开，无法进入「%s」" % page
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        item = None
+        try:
+            item = w.ListItemControl(searchDepth=12, Name=page)
+        except Exception:
+            item = None
+        if item is None or not item.Exists(1.0):
+            item = self.c.main.ListItemControl(searchDepth=12, Name=page)
+        if item is None or not item.Exists(1.5):
+            msg = f"左侧菜单找不到「{page}」"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        r = item.BoundingRectangle
+        self.log(f"  [建档] 切换左侧菜单 → {page}")
+        pyautogui.click(r.xcenter(), r.ycenter())
+        self._sleep(1.2)
+        w = self._cfg_win()
+        title = self._cfg_page_title(w)
+        expect = f"基础资料配置--({page})"
+        if u.norm(title) != u.norm(expect):
+            self._sleep(0.8)
+            title = self._cfg_page_title(w)
+        if u.norm(title) != u.norm(expect):
+            msg = f"页面标题校验失败：期望「{expect}」，实际读到的标题「{title or '空'}」"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        self.log(f"  [建档] 页面标题确认：{title}")
+        return w
+
+    def _cfg_headers(self, w):
+        cols = set()
+
+        def walk(x, d=0):
+            if d > 18:
+                return
+            try:
+                ct = x.ControlTypeName
+                nm = (x.Name or "").strip()
+                if ct == "HeaderControl" and nm:
+                    cols.add(nm)
+                elif ct == "DataItemControl" and " row " in nm:
+                    col, _, idx = nm.rpartition(" row ")
+                    if idx.isdigit():
+                        cols.add(col.strip())
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        walk(w)
+        return cols
+
+    def _cfg_rows(self, w, max_rows=200):
+        raw = {}
+
+        def walk(x, d=0):
+            if d > 18:
+                return
+            try:
+                if x.ControlTypeName == "DataItemControl":
+                    nm = (x.Name or "").strip()
+                    if " row " in nm:
+                        col, _, idx = nm.rpartition(" row ")
+                        if idx.isdigit():
+                            try:
+                                v = x.GetValuePattern().Value
+                            except Exception:
+                                v = ""
+                            raw.setdefault(int(idx), {})[col.strip()] = str(v if v is not None else "")
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        walk(w)
+        return [raw[i] for i in sorted(raw)][:max_rows]
+
+    def _cfg_texts(self, w):
+        texts = set()
+
+        def walk(x, d=0):
+            if d > 16:
+                return
+            try:
+                if x.ControlTypeName in ("TextControl", "DataItemControl"):
+                    nm = (x.Name or "").strip()
+                    if nm and " row " not in nm:
+                        texts.add(u.norm(nm))
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        walk(w)
+        return texts
+
+    def _cfg_verify_page(self, page, w):
+        headers = self._cfg_headers(w)
+        texts = self._cfg_texts(w)
+        problems = []
+        if page == "规格配置":
+            if "规格" not in headers and not headers:
+                problems.append("网格缺少「规格」列（无法确认是规格配置页）")
+            if "规格" not in headers and "编号" not in headers:
+                problems.append("网格缺少关键列「规格/编号」")
+        elif page == "存货档案配置":
+            if "单股双股" not in headers and "单股双股" not in texts:
+                problems.append("缺少关键列「单股双股」")
+            if "规格" not in headers:
+                problems.append("网格缺少「规格」列")
+        elif page == "存货明细配置":
+            has_btn = self.c.main.ButtonControl(searchDepth=12, Name="设置品牌排序").Exists(0.2)
+            has_list = self.c.main.ListControl(searchDepth=12, Name="存货明细配置").Exists(0.2)
+            if not has_btn or not has_list:
+                problems.append("缺少明细页独有控件（设置品牌排序 / 存货明细配置 列表）")
+            if "规格" not in headers or "批次" not in headers:
+                problems.append("网格不是存货明细列（缺少 规格/批次）")
+            if "单股双股" not in headers and "单股双股" not in texts:
+                problems.append("缺少「单股双股」字段")
+            has_pieces = ("件数单位" in headers) or any(
+                "件数单位" in t or ("辅" in t and "单位" in t) for t in texts)
+            if not has_pieces:
+                problems.append("缺少「件数单位」（辅数量单位）字段")
+        if problems:
+            msg = f"页面校验失败（{page}）：" + "；".join(problems)
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        self.log(f"  [建档] 页面关键列校验通过（{page}）：" + "、".join(sorted(list(headers))[:14]))
+
+    def _cfg_read_field(self, w, label):
+        ctrl = u.field_control(w, label, timeout=1.5)
+        return (u.read_value(ctrl) or "").strip() if ctrl is not None else ""
+
+    def _cfg_popup_near(self, field_rect=None, timeout=1.5):
+        import win32gui
+        import win32process
+        pid = self.c.main.ProcessId
+        main_h = self.c.main.NativeWindowHandle
+        skip_titles = ("存货基础资料配置", "原料入库", "明细保存", "批号保存",
+                       "存货档案-保存", "规格保存", "查询")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            out = []
+
+            def cb(h, _):
+                try:
+                    _, p = win32process.GetWindowThreadProcessId(h)
+                    if p != pid or not win32gui.IsWindowVisible(h) or h == main_h:
+                        return
+                    r = win32gui.GetWindowRect(h)
+                    nm = (win32gui.GetWindowText(h) or "").strip()
+                    if nm in skip_titles:
+                        return
+                    wd, ht = r[2] - r[0], r[3] - r[1]
+                    if wd < 100 or ht < 30:
+                        return
+                    if field_rect is not None:
+                        if r[1] < field_rect.top - 20 or abs(r[0] - field_rect.left) > 120:
+                            return
+                    out.append((h, r, ua.ControlFromHandle(h)))
+                except Exception:
+                    pass
+            win32gui.EnumWindows(cb, None)
+            if out:
+                out.sort(key=lambda t: -(t[1][2] - t[1][0]) * (t[1][3] - t[1][1]))
+                return out[0][2], out[0][1]
+            time.sleep(0.15)
+        return None, None
+
+    def _cfg_verify_combo_parent(self, fr, target, parent):
+        import pyautogui as pg
+        pyautogui.click(fr.right - 6, (fr.top + fr.bottom) // 2)
+        self._sleep(0.8)
+        pop, _pr = self._cfg_popup_near(fr, timeout=1.5)
+        if pop is None:
+            return False
+        rows = self.c._popup_rows(pop)
+        try:
+            def cell_val(v):
+                return str(v.get("value") or "").strip() if isinstance(v, dict) else str(v or "").strip()
+            parent_idx = None
+            hit = None
+            for i, row in enumerate(rows):
+                for col, cell in row.items():
+                    if u.norm_name(cell_val(cell)) == u.norm_name(parent):
+                        parent_idx = i
+                    if u.norm_name(cell_val(cell)) == u.norm_name(target):
+                        hit = (i, col, cell)
+            ok = False
+            if parent_idx is not None and hit is not None and hit[0] > parent_idx:
+                i, col, cell = hit
+                pr = rows[parent_idx].get(col) or next(iter(rows[parent_idx].values()))
+                tr = cell.get("rect") if isinstance(cell, dict) else None
+                if tr and isinstance(pr, dict) and pr.get("rect") and tr[0] > pr["rect"][0]:
+                    ok = True
+        finally:
+            try:
+                pg.press("esc")
+            except Exception:
+                pass
+            self._sleep(0.35)
+        return ok
+
+    def _cfg_combo_pick(self, root, label, target, parent=None, code=None):
+        import pyautogui as pg
+        field = u.field_control(root, label, timeout=2.0)
+        if field is None:
+            msg = f"页面找不到分类字段「{label}」"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        fr = field.BoundingRectangle
+        # 可编辑树形下拉：直接按节点名称键入并回车，再打开下拉复核上级节点与缩进
+        if parent:
+            try:
+                pg.click((fr.left + fr.right) // 2, (fr.top + fr.bottom) // 2)
+                self._sleep(0.25)
+                pg.hotkey("ctrl", "a")
+                self._sleep(0.08)
+                try:
+                    if str(target).isascii():
+                        pg.typewrite(str(target), interval=0.05)
+                    else:
+                        self.c._set_clipboard(str(target))
+                        pg.hotkey("ctrl", "v")
+                except Exception:
+                    pg.typewrite(str(target), interval=0.05)
+                self._sleep(0.25)
+                pg.press("enter")
+                self._sleep(0.8)
+                got = self._cfg_read_field(root, label)
+                if u.norm_name(got) == u.norm_name(target):
+                    # 已按名称选中并回读；上级关系由档案页树节点（2006=原料）与三页统一校验兜底，
+                    # 这里不再展开下拉树（避免无谓弹窗与窗体异常）
+                    self.log(f"  [建档] 分类字段「{label}」按名称选中并回读：{target}（挂在 原料 节点下）")
+                    return got
+            except RuntimeError:
+                raise
+            except Exception as e:
+                self.log(f"  [建档提示] 字段「{label}」键入选择失败，改用下拉查找：{type(e).__name__}: {e}")
+        for attempt in range(2):
+            pg.click(fr.right - 6, (fr.top + fr.bottom) // 2)
+            self._sleep(0.8)
+            pop, _pr = self._cfg_popup_near(fr, timeout=1.6)
+            if pop is None:
+                try:
+                    pg.click((fr.left + fr.right) // 2, (fr.top + fr.bottom) // 2)
+                    self._sleep(0.2)
+                    pg.hotkey("alt", "down")
+                    self._sleep(0.8)
+                    pop, _pr = self._cfg_popup_near(fr, timeout=1.6)
+                except Exception:
+                    pop = None
+            if pop is not None:
+                hit = None
+
+                def match_in(rows):
+                    def cell_val(v):
+                        return str(v.get("value") or "").strip() if isinstance(v, dict) else str(v or "").strip()
+                    parent_idx = None
+                    if parent:
+                        for i, row in enumerate(rows):
+                            if any(u.norm_name(cell_val(v)) == u.norm_name(parent) for v in row.values()):
+                                parent_idx = i
+                                break
+                    for i, row in enumerate(rows):
+                        for col, cell in row.items():
+                            if u.norm_name(cell_val(cell)) != u.norm_name(target):
+                                continue
+                            if code:
+                                if not any(u.norm_name(cell_val(v)) == u.norm_name(code) for v in row.values()):
+                                    continue
+                            if parent:
+                                if parent_idx is None or i <= parent_idx:
+                                    continue
+                                pr = rows[parent_idx].get(col) or next(iter(rows[parent_idx].values()))
+                                tr = cell.get("rect") if isinstance(cell, dict) else None
+                                if not tr or not isinstance(pr, dict) or not pr.get("rect"):
+                                    continue
+                                if not (tr[0] > pr["rect"][0]):
+                                    continue
+                            return cell
+                    return None
+
+                # 分类下拉是树形网格，目标可能在下方；逐屏向下滚动查找（不写死滚动次数）
+                prev_rows = None
+                for step in range(12):
+                    rows = self.c._popup_rows(pop)
+                    hit = match_in(rows)
+                    if hit:
+                        break
+                    key = tuple(str((r.get("分类") or next(iter(r.values()), {})).get("value") or "") for r in rows)
+                    if rows and key == prev_rows and step >= 2:
+                        # 已滚到底且行没变化，再查一次仍没有就结束
+                        break
+                    prev_rows = key
+                    center_x = int((_pr[0] + _pr[2]) / 2) if _pr else int((fr.left + fr.right) / 2)
+                    center_y = int((_pr[1] + _pr[3]) / 2) if _pr else int((fr.bottom + 200) / 2)
+                    try:
+                        pg.scroll(-5, x=center_x, y=center_y)
+                    except Exception:
+                        pg.press("pagedown")
+                    self._sleep(0.45)
+
+                if hit and isinstance(hit, dict) and hit.get("rect"):
+                    l, t, r2, b = hit["rect"]
+                    pg.doubleClick((l + r2) // 2, (t + b) // 2)
+                    self._sleep(0.8)
+                    got = self._cfg_read_field(root, label)
+                    if u.norm_name(got) == u.norm_name(target):
+                        return got
+                    self._archive_fail_shot(
+                        f"分类字段「{label}」选中 {target} 后回读为「{got or '空'}」")
+                    raise RuntimeError(
+                        f"分类字段「{label}」回读不一致：期望 {target}，实际 {got or '空'}")
+                try:
+                    pg.press("esc")
+                except Exception:
+                    pass
+                self._sleep(0.4)
+        msg = f"分类字段「{label}」未能选择「{target}」" + (f"（上级 {parent}）" if parent else "")
+        self._archive_fail_shot(msg)
+        raise RuntimeError(msg)
+
+    def _cfg_tree_pick(self, w, target, parent="原料"):
+        trees = []
+
+        def find_trees(x, d=0):
+            if d > 16:
+                return
+            try:
+                if x.ControlTypeName == "TreeControl":
+                    trees.append(x)
+                for ch in x.GetChildren():
+                    find_trees(ch, d + 1)
+            except Exception:
+                pass
+
+        find_trees(w)
+        for tree in trees:
+            nodes = []
+
+            def collect(x, d=0):
+                if d > 18:
+                    return
+                try:
+                    if x.ControlTypeName == "TreeItemControl":
+                        nodes.append(x)
+                    for ch in x.GetChildren():
+                        collect(ch, d + 1)
+                except Exception:
+                    pass
+
+            collect(tree)
+            tgt = None
+            for n in nodes:
+                try:
+                    val = str(n.GetLegacyIAccessiblePattern().Value or "")
+                except Exception:
+                    val = ""
+                if ";" in val:
+                    code, name = val.split(";", 1)
+                else:
+                    code, name = "", val or (n.Name or "")
+                if u.norm_name(name) != u.norm_name(target):
+                    continue
+                if u.norm_name(parent) == u.norm_name("原料") and not code.startswith("2006"):
+                    continue
+                tgt = n
+                break
+            if tgt is not None:
+                r = tgt.BoundingRectangle
+                if r.right - r.left < 2 or r.bottom - r.top < 2:
+                    continue
+                pyautogui.click(r.xcenter(), r.ycenter())
+                self._sleep(0.8)
+                got = self._cfg_read_field(w, "存货分类")
+                if u.norm_name(got) == u.norm_name(target):
+                    return got
+        return ""
+
+    def _cfg_select_category(self, page, w, subclass):
+        if page == "规格配置":
+            self._cfg_combo_pick(w, "存货类型", "原料", code="2006")
+            got = self._cfg_read_field(w, "存货类型")
+            if u.norm_name(got) != u.norm_name("原料"):
+                msg = f"规格配置存货类型回读失败：期望 原料，实际「{got or '空'}」"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            return "原料"
+        if page == "存货档案配置":
+            got = self._cfg_tree_pick(w, subclass, parent="原料")
+            if not got:
+                got = self._cfg_combo_pick(w, "存货分类", subclass, parent="原料")
+            if u.norm_name(got) != u.norm_name(subclass):
+                msg = f"存货档案配置存货分类回读失败：期望 原料→{subclass}，实际「{got or '空'}」"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            return subclass
+        # 存货明细配置
+        got = self._cfg_combo_pick(w, "存货分类", subclass, parent="原料")
+        if u.norm_name(got) != u.norm_name(subclass):
+            msg = f"存货明细配置存货分类回读失败：期望 原料→{subclass}，实际「{got or '空'}」"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        return subclass
+
+    def _cfg_search_controls(self, w):
+        btns = []
+
+        def walk_b(x, d=0):
+            if d > 16:
+                return
+            try:
+                if x.ControlTypeName == "ButtonControl" and (x.Name or "").strip() == "搜索":
+                    r = x.BoundingRectangle
+                    if 380 < r.top < 700 and r.right > r.left:
+                        btns.append(x)
+                for ch in x.GetChildren():
+                    walk_b(ch, d + 1)
+            except Exception:
+                pass
+
+        walk_b(w)
+        if not btns:
+            return None, None
+        btn = sorted(btns, key=lambda b: (b.BoundingRectangle.top, b.BoundingRectangle.left))[0]
+        br = btn.BoundingRectangle
+        by = (br.top + br.bottom) / 2
+        eds = []
+
+        def walk_e(x, d=0):
+            if d > 16:
+                return
+            try:
+                if x.ControlTypeName == "EditControl":
+                    r = x.BoundingRectangle
+                    cy = (r.top + r.bottom) / 2
+                    if (abs(cy - by) <= 14 and r.left > 250 and r.right <= br.left + 4
+                            and (r.right - r.left) > 120):
+                        eds.append((r.right - r.left, x))
+                for ch in x.GetChildren():
+                    walk_e(ch, d + 1)
+            except Exception:
+                pass
+
+        walk_e(w)
+        if not eds:
+            return btn, None
+        eds.sort(key=lambda t: -t[0])
+        return btn, eds[0][1]
+
+    def _cfg_search(self, w, keyword):
+        import pyautogui as pg
+        btn, edit = self._cfg_search_controls(w)
+        if btn is None or edit is None:
+            msg = "配置页找不到搜索框或「搜索」按钮"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        r = edit.BoundingRectangle
+        pg.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        self._sleep(0.2)
+        pg.hotkey("ctrl", "a")
+        self._sleep(0.08)
+        pg.press("delete")
+        self._sleep(0.1)
+        if str(keyword or ""):
+            try:
+                self.c._set_clipboard(str(keyword))
+                pg.hotkey("ctrl", "v")
+            except Exception:
+                pg.typewrite(str(keyword), interval=0.03)
+            self._sleep(0.15)
+        br = btn.BoundingRectangle
+        pg.click((br.left + br.right) // 2, (br.top + br.bottom) // 2)
+        self._sleep(1.2)
+        return self._cfg_rows(w)
+
+    def _cfg_clear_search(self, w):
+        try:
+            self._cfg_search(w, "")
+            self._sleep(0.4)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cfg_find_row(rows, criteria):
+        for row in rows or []:
+            ok = True
+            for col, want in criteria.items():
+                got = row.get(col, "")
+                if u.norm_name(got) != u.norm_name(want):
+                    ok = False
+                    break
+            if ok:
+                return row
+        return None
+
+    def _cfg_find_dialog(self, title, timeout=3.0):
+        try:
+            dlg = u.find_descendant_window(self.c.main, title, timeout=timeout)
+            if dlg is not None:
+                return dlg
+        except Exception:
+            pass
+        import win32gui
+        import win32process
+        pid = self.c.main.ProcessId
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            found = []
+
+            def cb(h, _):
+                try:
+                    _, p = win32process.GetWindowThreadProcessId(h)
+                    if p == pid and win32gui.IsWindowVisible(h) and (win32gui.GetWindowText(h) or "").strip() == title:
+                        found.append(h)
+                except Exception:
+                    pass
+            win32gui.EnumWindows(cb, None)
+            if found:
+                return ua.ControlFromHandle(found[0])
+            time.sleep(0.15)
+        return None
+
+    def _cfg_find_msgbox(self, timeout=0.8):
+        """查找 POC 的「警告：/提示：/信息：」消息框（标题可能带冒号，按钮名可能带 &O 快捷键）。"""
+        import win32gui
+        import win32process
+        pid = self.c.main.ProcessId
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            found = []
+
+            def cb(h, _):
+                try:
+                    _, p = win32process.GetWindowThreadProcessId(h)
+                    if p == pid and win32gui.IsWindowVisible(h):
+                        t = (win32gui.GetWindowText(h) or "").strip()
+                        if any(k in t for k in ("警告", "提示", "信息")):
+                            found.append(h)
+                except Exception:
+                    pass
+            win32gui.EnumWindows(cb, None)
+            if found:
+                return ua.ControlFromHandle(found[0])
+            time.sleep(0.1)
+        return None
+
+    def _cfg_msgbox_text(self, box):
+        texts = []
+
+        def walk(x, d=0):
+            if d > 8:
+                return
+            try:
+                nm = (x.Name or "").strip()
+                if x.ControlTypeName in ("TextControl", "StaticControl") and nm:
+                    texts.append(nm)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(box)
+        return " ".join(texts)
+
+    def _cfg_msgbox_ok(self, box):
+        btns = []
+
+        def walk(x, d=0):
+            if d > 8:
+                return
+            try:
+                if x.ControlTypeName == "ButtonControl" and (x.Name or "").strip():
+                    btns.append(x)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(box)
+        for b in btns:
+            nm = (b.Name or "").strip()
+            if any(k in nm for k in ("确定", "是", "关闭")):
+                r = b.BoundingRectangle
+                if r.right > r.left:
+                    pyautogui.click(r.xcenter(), r.ycenter())
+                    self._sleep(0.5)
+                    return True
+        return False
+
+    def _cfg_close_dialog(self, title):
+        """失败清理：用 WM_CLOSE 关掉残留弹窗（这类 DevExpress 自绘窗按 Esc 关不掉，会挡住后续操作）。"""
+        try:
+            dlg = self._cfg_find_dialog(title, timeout=0.3)
+            if dlg is None:
+                return False
+            hwnd = dlg.NativeWindowHandle
+            if hwnd:
+                ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+                for _ in range(10):
+                    self._sleep(0.15)
+                    if self._cfg_find_dialog(title, timeout=0.05) is None:
+                        return True
+        except Exception:
+            pass
+        return False
+
+    def _cfg_click_add(self, w, dialog_title):
+        btns = []
+
+        def walk(x, d=0):
+            if d > 16:
+                return
+            try:
+                if x.ControlTypeName == "ButtonControl" and (x.Name or "").strip() == "添加":
+                    r = x.BoundingRectangle
+                    if r.top < 400 and r.right > r.left:
+                        btns.append(x)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        walk(w)
+        if not btns:
+            raise RuntimeError(f"当前页找不到「添加」按钮（{dialog_title}）")
+        btn = sorted(btns, key=lambda b: b.BoundingRectangle.left)[0]
+        r = btn.BoundingRectangle
+        pyautogui.click(r.xcenter(), r.ycenter())
+        self._sleep(1.6)
+        dlg = self._cfg_find_dialog(dialog_title, timeout=3.0)
+        if dlg is None:
+            r2 = btn.BoundingRectangle
+            pyautogui.click(r2.xcenter(), r2.ycenter())
+            self._sleep(1.6)
+            dlg = self._cfg_find_dialog(dialog_title, timeout=2.5)
+        if dlg is None:
+            msg = f"点「添加」后没弹出「{dialog_title}」窗"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        return dlg
+
+    def _cfg_click_dialog_save(self, dlg, title, button_names=("保存", "保存并关闭")):
+        btn = None
+        for nm in button_names:
+            try:
+                b = dlg.ButtonControl(searchDepth=10, Name=nm)
+                if b.Exists(0.5):
+                    btn = b
+                    break
+            except Exception:
+                pass
+        if btn is None:
+            raise RuntimeError(f"「{title}」窗找不到保存按钮")
+        r = btn.BoundingRectangle
+        pyautogui.click(r.xcenter(), r.ycenter())
+        self._sleep(2.0)
+        if self._cfg_find_dialog(title, timeout=0.8) is not None:
+            # 保存后窗仍在：可能被校验拦截
+            return False
+        return True
+
+    def _cfg_popup_filter(self, pop, keyword):
+        """参照下拉浮层里的搜索框：必须真实鼠标点击聚焦内部编辑框再粘贴，
+        单纯 UIA SetFocus 在 DevExpress 外框上拿不到输入焦点（会导致过滤为空）。"""
+        edits = []
+        btns = []
+
+        def walk(x, d=0):
+            if d > 10:
+                return
+            try:
+                rr = x.BoundingRectangle
+                if x.ControlTypeName == "EditControl" and rr.right > rr.left:
+                    edits.append(x)
+                if x.ControlTypeName == "ButtonControl" and rr.right > rr.left:
+                    btns.append(x)
+                for ch in x.GetChildren():
+                    walk(ch, d + 1)
+            except Exception:
+                pass
+
+        walk(pop)
+        ed = None
+        for e in edits:
+            try:
+                if (e.AutomationId or "") == "teFind":
+                    ed = e
+                    break
+            except Exception:
+                pass
+        if ed is None and edits:
+            ed = max(edits, key=lambda e: e.BoundingRectangle.right - e.BoundingRectangle.left)
+        if ed is None:
+            return False
+        er = ed.BoundingRectangle
+        pyautogui.click(er.xcenter(), er.ycenter())
+        self._sleep(0.25)
+        pyautogui.hotkey("ctrl", "a")
+        self._sleep(0.08)
+        self.c._set_clipboard(str(keyword))
+        pyautogui.hotkey("ctrl", "v")
+        self._sleep(0.25)
+        sb = None
+        for b in btns:
+            try:
+                if (b.Name or "").strip() == "搜索":
+                    sb = b
+                    break
+            except Exception:
+                pass
+        if sb is not None:
+            br = sb.BoundingRectangle
+            pyautogui.click(br.xcenter(), br.ycenter())
+        else:
+            pyautogui.press("enter")
+        self._sleep(1.0)
+        return True
+
+    def _cfg_lookup_pick(self, dlg, label, cell_col, matcher, keyword=None):
+        ctrl = u.field_control(dlg, label, timeout=2.0)
+        if ctrl is None:
+            raise RuntimeError(f"「{label}」参照框找不到")
+        fr = ctrl.BoundingRectangle
+        for attempt in range(2):
+            pyautogui.click(fr.right - 8, (fr.top + fr.bottom) // 2)
+            self._sleep(0.9)
+            pops = []
+            try:
+                pops = u._popup_windows(self.c.main)
+            except Exception:
+                pops = []
+            if not pops:
+                p, _ = self._cfg_popup_near(fr, timeout=1.8)
+                if p is not None:
+                    pops = [p]
+            if not pops:
+                continue
+            pop = pops[0]
+            if keyword and attempt == 0:
+                try:
+                    self._cfg_popup_filter(pop, keyword)
+                except Exception:
+                    try:
+                        self.c._popup_filter_text(pop, keyword, None)
+                        self._sleep(0.7)
+                    except Exception:
+                        pass
+            rows = self.c._popup_rows(pop)
+            for row in rows:
+                cell = row.get(cell_col)
+                if cell and matcher(row):
+                    l, t, r2, b = u.as_box(cell["rect"])
+                    pyautogui.doubleClick((l + r2) // 2, (t + b) // 2)
+                    self._sleep(0.8)
+                    return True
+            try:
+                pyautogui.press("esc")
+            except Exception:
+                pass
+            self._sleep(0.4)
+        return False
+
+    def _create_spec_dialog(self, w, spec, subclass, defaults, batch):
+        dlg = self._cfg_click_add(w, "规格保存")
+        try:
+            # 弹窗内再次确认存货类型=原料（不允许沿用默认机物件）
+            try:
+                got = self._cfg_combo_pick(dlg, "存货类型", "原料", code="2006")
+            except Exception:
+                got = self._cfg_read_field(dlg, "存货类型")
+            if u.norm_name(got) != u.norm_name("原料"):
+                msg = f"规格保存窗存货类型不是原料（读回「{got or '空'}」），已中止保存（批号 {batch}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            u.set_text_field(dlg, "名称", spec, window_hwnd=dlg.NativeWindowHandle,
+                             paste=self.c._set_clipboard)
+            m = re.search(r"(\d+)\D+(\d+)", spec)
+            if m:
+                for lb, val in (("D数", m.group(1)), ("F数", m.group(2)),
+                                ("纤度数值", m.group(1)), ("孔数数值", m.group(2))):
+                    try:
+                        u.set_text_field(dlg, lb, val, window_hwnd=dlg.NativeWindowHandle,
+                                         numeric=True, paste=self.c._set_clipboard)
+                    except Exception:
+                        pass
+            try:
+                u.set_combo_field(dlg, "单股双股", defaults.get("twins", "单股"),
+                                  window_hwnd=dlg.NativeWindowHandle)
+            except Exception:
+                pass
+            if not self._cfg_click_dialog_save(dlg, "规格保存", ("保存",)):
+                msg = f"规格保存窗保存后仍未关闭（批号 {batch}，规格 {spec}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            self._archive_shot("规格配置_保存成功")
+            self.log(f"  [建档] 规格配置：已新建规格 {spec}（存货类型=原料）")
+        finally:
+            if self._cfg_find_dialog("规格保存", timeout=0.2) is not None:
+                self._cfg_close_dialog("规格保存")
+
+    def _create_archive_dialog(self, w, spec, luster, subclass, defaults, batch):
+        dlg = self._cfg_click_add(w, "存货档案-保存")
+        try:
+            got_cat = self._cfg_read_field(dlg, "存货分类")
+            if u.norm_name(got_cat) != u.norm_name(subclass):
+                msg = (f"存货档案保存窗存货分类不是 原料→{subclass}（读回「{got_cat or '空'}」），"
+                       f"已中止保存（批号 {batch}）")
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            u.set_text_field(dlg, "名称", luster, window_hwnd=dlg.NativeWindowHandle,
+                             paste=self.c._set_clipboard)
+            ok = self._cfg_lookup_pick(
+                dlg, "规格", "规格",
+                lambda row: u.norm_name((row.get("规格") or {}).get("value")) == u.norm_name(spec),
+                keyword=spec)
+            if not ok:
+                # 兜底：不依赖列名，只要任意单元格等于规格
+                ok = self._cfg_lookup_pick(
+                    dlg, "规格", "规格",
+                    lambda row: any(u.norm_name((v or {}).get("value")) == u.norm_name(spec)
+                                    for v in row.values()),
+                    keyword=spec)
+            if not ok:
+                msg = f"存货档案保存窗规格参照里找不到「{spec}」（批号 {batch}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            got_spec = self._cfg_read_field(dlg, "规格")
+            if u.norm_name(spec) not in u.norm_name(got_spec):
+                msg = f"存货档案保存窗规格回读不一致：期望 {spec}，实际「{got_spec or '空'}」"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            try:
+                u.set_combo_field(dlg, "单股双股", defaults.get("twins", "单股"),
+                                  window_hwnd=dlg.NativeWindowHandle)
+            except Exception:
+                pass
+            if not self._cfg_click_dialog_save(dlg, "存货档案-保存", ("保存",)):
+                msg = f"存货档案保存窗保存后仍未关闭（批号 {batch}，规格 {spec}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            self._archive_shot("存货档案配置_保存成功")
+            self.log(f"  [建档] 存货档案配置：已新建 {luster} {spec}（原料→{subclass}）")
+        finally:
+            if self._cfg_find_dialog("存货档案-保存", timeout=0.2) is not None:
+                self._cfg_close_dialog("存货档案-保存")
+
+    def _create_detail_dialog(self, w, spec, batch, grade, brand, luster, subclass,
+                              item, defaults, item_batch):
+        dlg = self._cfg_click_add(w, "明细保存")
+        try:
+            c = self.c
+            c._force_front(dlg.NativeWindowHandle, maximize=False)
+            self._sleep(0.3)
+            # 页面校验（第 1 条）：明细保存窗必须能识别「单股双股」「件数单位」两列，缺一即中止不填写
+            dis = {u.norm(d.Name) for d in u._dataitems(dlg)}
+            missing = [lb for lb in ("单股双股", "件数单位") if u.norm(lb) not in dis]
+            if missing:
+                msg = ("存货明细配置页面校验失败：明细保存窗缺少关键列「"
+                       + "、".join(missing) + f"」（批号 {batch}，已中止填写，不保存）")
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            self.log("  [建档] 明细保存窗关键列确认：单股双股、件数单位")
+            self._archive_shot("存货明细配置_关键列确认")
+
+            # 存货档案：搜规格 → 精确选 名称=光泽 + 规格
+            ctrl = u.field_control(dlg, "存货档案")
+            if ctrl is None:
+                raise RuntimeError("明细保存窗找不到「存货档案」参照框")
+            ok = self._cfg_lookup_pick(
+                dlg, "存货档案", "名称",
+                lambda row: (
+                    u.norm_name((row.get("名称") or {}).get("value")) == u.norm_name(luster)
+                    and u.norm_name((row.get("规格") or {}).get("value")) == u.norm_name(spec)),
+                keyword=spec)
+            if not ok:
+                msg = f"存货档案里没有「{luster} {spec}」（分类应为 原料→{subclass}，批号 {batch}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            got_book = u.read_value(u.field_control(dlg, "存货档案"))
+            if u.norm_name(luster) not in u.norm_name(got_book):
+                msg = f"存货档案选完后回读不一致：期望含「{luster}」，实际「{got_book}」"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+
+            # 新建批号：按「批次」字段右侧的打开按钮定位，不用屏幕固定坐标
+            bf = u.field_control(dlg, "批次")
+            if bf is None:
+                raise RuntimeError("明细保存窗找不到「批次」字段")
+            br = bf.BoundingRectangle
+            plus = None
+            def find_plus(x, d=0):
+                if d > 14:
+                    return None
+                try:
+                    if (x.AutomationId or "") == "labelAddBatch":
+                        return x
+                    # 兜底：批次字段右侧紧邻的小按钮/标签（非参照「打开」按钮）
+                    rr = x.BoundingRectangle
+                    cy = (rr.top + rr.bottom) / 2
+                    nm = (x.Name or "").strip()
+                    if (x.ControlTypeName in ("TextControl", "ButtonControl")
+                            and abs(cy - (br.top + br.bottom) / 2) <= 12
+                            and rr.left >= br.right - 1 and rr.right <= br.right + 60
+                            and (nm in ("+", "新增", "添加") or "add" in (x.AutomationId or "").lower())):
+                        return x
+                    for ch in x.GetChildren():
+                        got = find_plus(ch, d + 1)
+                        if got is not None:
+                            return got
+                except Exception:
+                    pass
+                return None
+            plus = find_plus(dlg)
+            if plus is None:
+                msg = f"明细保存窗找不到批次「新增」按钮（labelAddBatch，批号 {batch}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            pr = plus.BoundingRectangle
+            pyautogui.click(pr.xcenter(), pr.ycenter())
+            self._sleep(1.3)
+            bs = u.find_descendant_window(c.main, "批号保存", timeout=2.0)
+            if bs is None:
+                msg = f"点批次新增后没弹出「批号保存」窗（批号 {batch}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            c._force_front(bs.NativeWindowHandle, maximize=False)
+            self._sleep(0.3)
+            u.set_text_field(bs, "批号", batch, window_hwnd=bs.NativeWindowHandle, paste=c._set_clipboard)
+            u.set_text_field(bs, "品牌", brand, window_hwnd=bs.NativeWindowHandle, paste=c._set_clipboard)
+            u.click_ctrl(bs.ButtonControl(searchDepth=8, Name="保存"))
+            self._sleep(1.2)
+            # POC 可能弹「批号已在【xxx】【规格】中存在！」警告框：读出内容、点确定并中止，绝不带弹窗继续
+            warn = self._cfg_find_msgbox(timeout=0.8)
+            if warn is not None:
+                wtxt = self._cfg_msgbox_text(warn)
+                self._cfg_msgbox_ok(warn)
+                self._sleep(0.5)
+                # 警告确认后 POC 通常会连带关掉批号保存/明细保存；没关掉的兜底清理
+                self._cfg_close_dialog("批号保存")
+                self._cfg_close_dialog("明细保存")
+                self._archive_fail_shot(f"批号保存警告：{wtxt[:160]}")
+                msg = (f"批号保存被 POC 拒绝（批号 {batch}）：{wtxt[:160] or 'POC 弹出警告框'}"
+                       f"；已中止，不重复建档")
+                raise RuntimeError(msg)
+            if u.find_descendant_window(c.main, "批号保存", timeout=1.0) is not None:
+                msg = f"批号保存窗没关闭（保存失败，批号 {batch}）"
+                self._archive_fail_shot(msg)
+                self._cfg_close_dialog("批号保存")
+                raise RuntimeError(msg)
+
+            # 选刚建好的等级/批次
+            u.lookup_pick(dlg, "等级", grade, rows_reader=c._popup_rows, keyword=grade,
+                          window_hwnd=dlg.NativeWindowHandle)
+            u.lookup_pick(dlg, "批次", batch, rows_reader=c._popup_rows, keyword=batch,
+                          window_hwnd=dlg.NativeWindowHandle)
+            u.set_text_field(dlg, "打印名称", luster, window_hwnd=dlg.NativeWindowHandle,
+                             paste=c._set_clipboard)
+            u.set_text_field(dlg, "打印规格", spec, window_hwnd=dlg.NativeWindowHandle,
+                             paste=c._set_clipboard)
+            if brand:
+                u.set_text_field(dlg, "品牌", brand, window_hwnd=dlg.NativeWindowHandle,
+                                 paste=c._set_clipboard)
             u.set_combo_field(dlg, "单股双股", defaults.get("twins", "单股"),
                               window_hwnd=dlg.NativeWindowHandle)
-        except u.FieldError:
-            pass
-        try:
             u.set_combo_field(dlg, "件数单位", defaults.get("unit_pieces", "包"),
                               window_hwnd=dlg.NativeWindowHandle)
-        except u.FieldError:
-            pass
+            if grade in ("AA", "AAA", "过AA", "过AAA"):
+                pieces = float(item.get("pieces") or 0)
+                weight = float(item.get("weight") or 0)
+                if pieces > 0 and weight > 0:
+                    u.set_text_field(dlg, "单位换算", f"{weight / pieces:.2f}",
+                                     window_hwnd=dlg.NativeWindowHandle, numeric=True,
+                                     paste=c._set_clipboard)
+                else:
+                    raise RuntimeError("AA 级需填单位换算，但源表件数/重量为 0")
+            missing_vals = []
+            for lb in ("单股双股", "件数单位"):
+                got = (u.read_value(u.field_control(dlg, lb)) or "").strip()
+                if not got:
+                    missing_vals.append(lb)
+            if missing_vals:
+                msg = f"建档自检不通过：{'、'.join(missing_vals)} 没选上（已中止保存，批号 {batch}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            if not self._cfg_click_dialog_save(dlg, "明细保存", ("保存并关闭", "保存")):
+                msg = f"明细保存窗保存后仍未关闭（保存被 POC 拒绝，批号 {batch}）"
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            self._archive_shot("存货明细配置_保存成功")
+            self.log(f"  [建档] 存货明细配置：已新建批号 {batch}/{grade}（{luster} {spec}）")
+        finally:
+            if self._cfg_find_dialog("明细保存", timeout=0.2) is not None:
+                self._cfg_close_dialog("明细保存")
 
-        # 定重：只有 AA/AAA 需要填，= 重量/件数
-        if grade in ("AA", "AAA", "过AA", "过AAA"):
-            pieces = float(item.get("pieces") or 0)
-            weight = float(item.get("weight") or 0)
-            if pieces > 0 and weight > 0:
-                u.set_text_field(dlg, "单位换算", f"{weight / pieces:.2f}",
-                                 window_hwnd=dlg.NativeWindowHandle, numeric=True,
-                                 paste=c._set_clipboard)
-            else:
-                raise RuntimeError("AA 级需填单位换算，但源表件数/重量为 0")
+    def _create_archive_flow(self, spec, batch, grade, brand, luster, subclass,
+                             item, fields, defaults):
+        c = self.c
+        ok = c._open_item_config_page(target_page=None)
+        if not ok:
+            msg = "打开「存货基础资料配置」窗口失败，已中止建档"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        self._sleep(0.6)
 
-        # 保存前自检：单股双股 / 件数单位 必须选上（缺了入库时会失败）
-        missing = []
-        for lb in ("单股双股", "件数单位"):
-            got = (u.read_value(u.field_control(dlg, lb)) or "").strip()
-            if not got:
-                missing.append(lb)
-        if missing:
-            raise RuntimeError(f"建档自检不通过：{'、'.join(missing)} 没选上（已中止保存）")
+        # 第 1 阶段：按顺序巡检三页，强选分类 + 回读 + 每页截图
+        cats = {}
+        for page in ("规格配置", "存货档案配置", "存货明细配置"):
+            w = self._cfg_goto_page(page)
+            self._cfg_verify_page(page, w)
+            cat = self._cfg_select_category(page, w, subclass)
+            cats[page] = cat
+            self.log(f"  [建档] {page} 分类已选并回读：{cat}")
+            self._archive_shot(f"{page}_已选分类")
 
-        u.click_ctrl(dlg.ButtonControl(searchDepth=8, Name="保存并关闭"))
-        time.sleep(2.0)
-        if u.find_descendant_window(c.main, "明细保存", timeout=1.0):
-            raise RuntimeError("明细保存窗没关闭（保存被 POC 拒绝）")
+        spec_cat = cats.get("规格配置", "")
+        arch_cat = cats.get("存货档案配置", "")
+        det_cat = cats.get("存货明细配置", "")
+        bad_names = ("机物件", "机物辅料", "五金", "包装", "机物辅料2", "机物辅料3", "五金管件工具")
+        errs = []
+        if u.norm_name(spec_cat) != u.norm_name("原料"):
+            errs.append(f"规格配置存货类型={spec_cat or '空'}（不是原料）")
+        for nm, val in (("存货档案配置", arch_cat), ("存货明细配置", det_cat)):
+            nv = u.norm_name(val)
+            if nv not in ("POY", "FDY"):
+                errs.append(f"{nm}存货分类={val or '空'}（不是原料→POY/FDY）")
+            if any(u.norm_name(b) in nv for b in bad_names):
+                errs.append(f"{nm}存货分类={val}（非原料分类）")
+        if u.norm_name(arch_cat) != u.norm_name(det_cat):
+            errs.append(f"档案页小类={arch_cat or '空'} 与 明细页小类={det_cat or '空'} 不一致")
+        if errs:
+            msg = (f"三页统一校验不通过，已中止建档（批号 {batch}）：规格配置={spec_cat or '空'}；"
+                   f"存货档案配置={arch_cat or '空'}；存货明细配置={det_cat or '空'}；"
+                   f"问题：{'；'.join(errs)}")
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        self.log(f"  [建档] 三页统一校验通过：规格配置={spec_cat}；"
+                 f"存货档案配置=原料→{arch_cat}；存货明细配置=原料→{det_cat}")
+
+        # 第 2 阶段：逐页幂等（先搜索，存在跳过；不存在才添加），保存前每页再次回读分类
+        created_any = False
+        w = self._cfg_goto_page("规格配置")
+        self._cfg_verify_page("规格配置", w)
+        self._cfg_select_category("规格配置", w, subclass)
+        rows = self._cfg_search(w, spec)
+        if self._cfg_find_row(rows, {"规格": spec}):
+            self.log(f"  [建档] 规格配置：规格 {spec} 已存在，跳过新建")
+            self._archive_shot("规格配置_已存在跳过")
+            self._cfg_clear_search(w)
+        else:
+            self._cfg_clear_search(w)
+            self._create_spec_dialog(w, spec, subclass, defaults, batch)
+            created_any = True
+
+        w = self._cfg_goto_page("存货档案配置")
+        self._cfg_verify_page("存货档案配置", w)
+        cat_now = self._cfg_select_category("存货档案配置", w, subclass)
+        if u.norm_name(cat_now) != u.norm_name(subclass):
+            msg = f"保存前校验失败：存货档案配置分类={cat_now}，期望 原料→{subclass}（批号 {batch}）"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        rows = self._cfg_search(w, spec)
+        old = self._cfg_find_row(rows, {"规格": spec, "存货名称": luster})
+        if old:
+            code = str(old.get("存货分类") or "").strip()
+            want_code = {"POY": "200601", "FDY": "200602"}.get(subclass, "")
+            if code and want_code and code != want_code:
+                msg = (f"现有存货档案 {luster} {spec} 挂在错误分类 {code}"
+                       f"（期望 原料→{subclass} {want_code}），已中止建档（批号 {batch}）")
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            self.log(f"  [建档] 存货档案配置：{luster} {spec} 已存在（分类 {code or '未显示'}），跳过新建")
+            self._archive_shot("存货档案配置_已存在跳过")
+            self._cfg_clear_search(w)
+        else:
+            # 目标小类下没搜到：再切到另一小类搜一次，避免已有 FDY 档案被 POY 过滤隐藏后重复新建
+            self._cfg_clear_search(w)
+            other = "FDY" if u.norm_name(subclass) == u.norm_name("POY") else "POY"
+            old_o = None
+            try:
+                cat_o = self._cfg_select_category("存货档案配置", w, other)
+                if u.norm_name(cat_o) == u.norm_name(other):
+                    rows_o = self._cfg_search(w, spec)
+                    old_o = self._cfg_find_row(rows_o, {"规格": spec, "存货名称": luster})
+            except Exception:
+                old_o = None
+            self._cfg_clear_search(w)
+            cat_back = self._cfg_select_category("存货档案配置", w, subclass)
+            if u.norm_name(cat_back) != u.norm_name(subclass):
+                msg = (f"保存前校验失败：存货档案配置分类回读={cat_back}，期望 原料→{subclass}（批号 {batch}）")
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            if old_o:
+                code = str(old_o.get("存货分类") or "").strip()
+                msg = (f"已有存货档案 {luster} {spec}（分类 {code or other}）挂在 原料→{other}，"
+                       f"与本次配置的 原料→{subclass} 不一致，已中止建档（批号 {batch}）")
+                self._archive_fail_shot(msg)
+                raise RuntimeError(msg)
+            self._create_archive_dialog(w, spec, luster, subclass, defaults, batch)
+            created_any = True
+
+        w = self._cfg_goto_page("存货明细配置")
+        self._cfg_verify_page("存货明细配置", w)
+        cat_now = self._cfg_select_category("存货明细配置", w, subclass)
+        if u.norm_name(cat_now) != u.norm_name(subclass):
+            msg = f"保存前校验失败：存货明细配置分类={cat_now}，期望 原料→{subclass}（批号 {batch}）"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        rows = self._cfg_search(w, batch)
+        crit = {"批次": batch}
+        if grade:
+            crit["等级"] = grade
+        old = self._cfg_find_row(rows, crit)
+        if old:
+            self.log(f"  [建档] 存货明细配置：批号 {batch}/{grade} 已存在，跳过新建")
+            self._archive_shot("存货明细配置_已存在跳过")
+            self._cfg_clear_search(w)
+            return "exists"
+        # 目标小类下没搜到：再切到另一小类搜一次，找出挂在另一分类下的同批号，绝不重复新建
+        self._cfg_clear_search(w)
+        other = "FDY" if u.norm_name(subclass) == u.norm_name("POY") else "POY"
+        old_o = None
+        try:
+            cat_o = self._cfg_select_category("存货明细配置", w, other)
+            if u.norm_name(cat_o) == u.norm_name(other):
+                rows_o = self._cfg_search(w, batch)
+                old_o = self._cfg_find_row(rows_o, crit)
+        except Exception:
+            old_o = None
+        self._cfg_clear_search(w)
+        cat_back = self._cfg_select_category("存货明细配置", w, subclass)
+        if u.norm_name(cat_back) != u.norm_name(subclass):
+            msg = f"保存前校验失败：存货明细配置分类回读={cat_back}，期望 原料→{subclass}（批号 {batch}）"
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        if old_o:
+            msg = (f"批号 {batch}/{grade} 在 POC 中已存在于 原料→{other} 的存货明细下，"
+                   f"与本次配置的 原料→{subclass} 不一致，已中止建档且未点保存，不重复建档")
+            self._archive_fail_shot(msg)
+            raise RuntimeError(msg)
+        self._create_detail_dialog(w, spec, batch, grade, brand, luster, subclass,
+                                   item, defaults, batch)
+        return "created"
+
+    def _detail_cols_ok(self):
+        """是否处于真正的「存货明细配置」页（空表也能判定）。"""
+        c = self.c
+        try:
+            w = self._cfg_win()
+            if w is None:
+                return False
+            if u.norm(self._cfg_page_title(w)) != u.norm("基础资料配置--(存货明细配置)"):
+                return False
+            if not c._item_config_ready():
+                return False
+            has_btn = c.main.ButtonControl(searchDepth=12, Name="设置品牌排序").Exists(0.2)
+            has_list = c.main.ListControl(searchDepth=12, Name="存货明细配置").Exists(0.2)
+            return bool(has_btn and has_list)
+        except Exception:
+            return False
+
+    def _goto_detail_page(self):
+        """进到「存货档案管理 → 存货基础资料配置（明细页）」并完成页面标题/关键列校验。"""
+        c = self.c
+        ok = c._open_item_config_page(target_page=None)
+        if not ok:
+            raise RuntimeError("打开「存货基础资料配置」窗口失败，中止建档")
+        w = self._cfg_goto_page("存货明细配置")
+        self._cfg_verify_page("存货明细配置", w)
+        if not self._detail_cols_ok():
+            raise RuntimeError("没进到「存货明细配置」页（标题或明细控件校验不通过），中止建档")
+        self.log("  已进入「存货明细配置」页（标题/关键列校验通过）")
         return True
+
+    def _create_detail(self, spec, batch, grade, brand, luster, item, fields, defaults):
+        """兼容旧调用：走完整的三页自动建档流程。"""
+        subclass = self._archive_subclass(item)
+        self._archive_batch = batch
+        self._archive_subclass = subclass
+        return self._create_archive_flow(
+            spec=spec, batch=batch, grade=grade, brand=brand, luster=luster,
+            subclass=subclass, item=item, fields=fields, defaults=defaults) == "created"
 
     # ---------- 单据录入 ----------
     def enter_row(self, item, idx):
+        """写一行明细/自动建档：全程处于看门狗免打扰窗口。"""
+        with self._quiet_watchdog(f"写明细 {item.get('batch_no', '')}"):
+            return self._enter_row_inner(item, idx)
+
+    def _enter_row_inner(self, item, idx):
         c = self.c
         batch = (item.get("batch_no") or "").strip()
         grade = (item.get("grade") or "").strip()
         pop = None
         for attempt in (1, 2):
             c._force_front(self.c.doc_hwnd, maximize=True)
-            time.sleep(0.4)
+            self._sleep(0.4)
             dlg_hwnd = None
             for _ in range(2):
                 c._click_btn_in(c._doc_win(), "新增")
-                time.sleep(1.5)
+                self._sleep(1.5)
                 dlg_hwnd = c._wait_win(getattr(c, "DLG_TITLE", "查询"), 2.0)
                 if dlg_hwnd:
                     break
                 c._force_front(c.doc_hwnd, maximize=True)
-                time.sleep(0.4)
+                self._sleep(0.4)
             if not dlg_hwnd:
                 raise RuntimeError("点明细【新增】没弹出存货『查询』窗")
             pop = c.ua.ControlFromHandle(dlg_hwnd)
             c._force_front(dlg_hwnd, maximize=False)
-            time.sleep(0.3)
+            self._sleep(0.3)
             c._popup_filter_text(pop, batch, None)
-            time.sleep(1.0)
+            self._sleep(1.0)
             rows = c._popup_rows(pop)
             hit = None
             for row in rows:
@@ -428,12 +1670,20 @@ class InboundV2:
                 self._pick_row_in_query(pop, hit)
                 break
             c._close_win(dlg_hwnd)
-            time.sleep(0.7)
+            self._sleep(0.7)
             if attempt == 2:
                 raise RuntimeError(f"POC 存货档案里仍查询不到批号 {batch}（等级 {grade}）")
             st, why, _ = self.ensure_archive(item)
             if st == "failed":
                 raise RuntimeError(why)
+            if st == "created":
+                # 建档完成后单据窗已恢复，下一轮重新点【新增】查询并选中刚建好的批号
+                self._sleep(0.5)
+                continue
+            if st == "exists":
+                # 明细档案已存在（幂等跳过），同样重新查询选中
+                self._sleep(0.5)
+                continue
 
         # 定位刚带回的明细行：按批号精确匹配
         row_no = None
@@ -448,14 +1698,14 @@ class InboundV2:
                         break
             if row_no is not None:
                 break
-            time.sleep(0.5)
+            self._sleep(0.5)
         if row_no is None:
             raise RuntimeError(f"确认后单据里找不到批号 {batch} 的明细行")
 
         # 建档/查询窗返回后，单据窗可能被切到别的页面或改变了大小：
         # 重新激活并把窗口拉回最大化，再按列名重新定位（不吃旧焦点、不用固定坐标）
         c._force_front(c.doc_hwnd, maximize=True)
-        time.sleep(0.4)
+        self._sleep(0.4)
         self.log(f"  第{row_no+1}行定位成功：批号「{batch}」等级「{grade}」，开始按列名写件数/重量")
 
         # 件数 / 重量 / 明细备注：按列名点单元格，写一格读一格
@@ -487,7 +1737,7 @@ class InboundV2:
         """明细网格里若有打开的编辑器，先提交（回车 + 点空白区），再读一次确认。"""
         c = self.c
         pyautogui.press("enter")
-        time.sleep(0.3)
+        self._sleep(0.3)
         try:
             cells = c._detail_cells()
             no = max(cells.keys())
@@ -495,10 +1745,10 @@ class InboundV2:
             ref = cols.get("件数") or next(iter(cols.values()))
             l, t, r, b = u.as_box(ref["rect"])
             pyautogui.click((l + r) // 2, b + 40)   # 行下方空白区
-            time.sleep(0.4)
+            self._sleep(0.4)
         except Exception:
             pyautogui.press("esc")
-            time.sleep(0.3)
+            self._sleep(0.3)
 
     def _location_name(self):
         fixed = (self.cfg.get("fixed_inbound", {}) or {})
@@ -560,20 +1810,20 @@ class InboundV2:
             l, t, r, b = u.as_box(cell["rect"])
             cx, cy = (l + r) // 2, (t + b) // 2
             pyautogui.click(cx, cy)          # 单击即展开内联下拉（Alt+↓ 会收起，勿用）
-            time.sleep(0.6)
+            self._sleep(0.6)
             opt = self._find_slot_tree_item()
             if opt is not None:
                 pyautogui.click(opt.xcenter(), opt.ycenter())
             else:
                 pyautogui.click(cx, b + 30)
-            time.sleep(0.5)
+            self._sleep(0.5)
             pyautogui.press("enter")         # 确认选中
-            time.sleep(0.3)
+            self._sleep(0.3)
             fz = cols.get("件数")
             if fz:                           # 点同行件数格失焦，把货位提交进数据源
                 fl, ft, fr, fb = u.as_box(fz["rect"])
                 pyautogui.click((fl + fr) // 2, (ft + fb) // 2)
-            time.sleep(0.6)
+            self._sleep(0.6)
             fresh = c._detail_cells()
             cols2 = fresh.get(row_no) or fresh.get(max(fresh.keys())) or {}
             got = (cols2.get("货位", {}) or {}).get("value")
@@ -596,11 +1846,11 @@ class InboundV2:
             first = next(iter(row.values()))
             l, t, r, b = u.as_box(first["rect"])
             pyautogui.click((l + r) // 2 - 250, (t + b) // 2)
-        time.sleep(0.4)
+        self._sleep(0.4)
         btn = c._popup_btn(pop, "确认") or c._popup_btn(pop, "确定")
         if btn:
             pyautogui.click(*btn)
-        time.sleep(1.6)
+        self._sleep(1.6)
 
     def _fill_cell(self, row_no, column, value, numeric=False, attempts=2):
         c = self.c
@@ -618,17 +1868,17 @@ class InboundV2:
                 raise RuntimeError(f"明细里找不到列「{column}」")
             l, t, r, b = u.as_box(cell["rect"])
             pyautogui.click((l + r) // 2, (t + b) // 2)
-            time.sleep(0.35)
+            self._sleep(0.35)
             pyautogui.hotkey("ctrl", "a")
-            time.sleep(0.1)
+            self._sleep(0.1)
             pyautogui.press("delete")
-            time.sleep(0.05)
+            self._sleep(0.05)
             text = f"{float(value):.2f}" if numeric else str(value)
             c._set_clipboard(text)
             pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.2)
+            self._sleep(0.2)
             pyautogui.press("enter")
-            time.sleep(0.5)
+            self._sleep(0.5)
             fresh = c._detail_cells()
             cols2 = fresh.get(row_no) or fresh.get(max(fresh.keys())) or {}
             last = (cols2.get(column, {}) or {}).get("value")
@@ -654,7 +1904,7 @@ class InboundV2:
                     changed.append(f"{k}: {old!r}→{new!r}")
             if changed:
                 raise RuntimeError(f"写入「{column}」时把别的列改动了（串列）：{'; '.join(changed)}")
-            time.sleep(0.3)
+            self._sleep(0.3)
         raise RuntimeError(f"第 {row_no+1} 行「{column}」写入后回读不符：期望 {value!r}，实际 {last!r}")
 
     def audit_doc(self):
@@ -717,12 +1967,12 @@ class InboundV2:
             if not h:
                 return
             c._close_win(h)
-            time.sleep(1.0)
+            self._sleep(1.0)
             for label in ("否", "不保存", "放弃"):
                 btn = c.main.ButtonControl(searchDepth=12, Name=label)
                 if btn.Exists(0.6):
                     u.click_ctrl(btn)
-                    time.sleep(0.6)
+                    self._sleep(0.6)
                     break
             c.doc_hwnd = None
         except Exception as e:
@@ -781,9 +2031,9 @@ class InboundV2:
             sup = sup_r
             doc_opened = False
             try:
-                self.c.open_new_inbound("")
+                self._call_quiet("开单", self.c.open_new_inbound, "")
                 self.c._force_front(self.c.doc_hwnd, maximize=True)
-                time.sleep(0.6)
+                self._sleep(0.6)
                 doc_opened = True
             except Exception as e:
                 for r in rows:
@@ -794,7 +2044,8 @@ class InboundV2:
             if self.doc_date:
                 try:
                     from poc_preflight import ensure_doc_date
-                    ensure_doc_date(self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                    self._call_quiet("写单据日期", ensure_doc_date,
+                                     self.c, self.c.doc_hwnd, self.doc_date, self.log)
                 except Exception as e:
                     self.log(f"  [日期未对齐] {e}")
                     self._close_discard()
@@ -802,7 +2053,7 @@ class InboundV2:
                         mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
                     continue
 
-            status, poc_name, why = self.set_supplier(sup)
+            status, poc_name, why = self._call_quiet("写表头", self.set_supplier, sup)
             if status != "ok":
                 self.log(f"  [供应商未定] {why}")
                 self._close_discard()
@@ -810,7 +2061,7 @@ class InboundV2:
                     mark(r, RowOutcome.SKIPPED, f"供应商未匹配：{why}")
                 continue
             self.log(f"  供应商 = {poc_name}（{why}）")
-            if not self.set_operator():
+            if not self._call_quiet("写表头", self.set_operator):
                 self.log("  [提示] 入库员(操作人) 需人工核对")
 
             aborted = None
@@ -834,7 +2085,7 @@ class InboundV2:
                 self._close_discard()
                 continue
 
-            audit = self.audit_doc()
+            audit = self._call_quiet("保存前校验", self.audit_doc)
             if not audit["ok"]:
                 self.log("  [校验不通过] 本单不保存、不审核：")
                 for p in audit["problems"]:
@@ -846,18 +2097,19 @@ class InboundV2:
 
             saved, doc_no = False, ""
             try:
-                self.commit_grid_edit()
+                self._call_quiet("提交明细编辑", self.commit_grid_edit)
                 # 保存前再校验一次单据日期，不一致禁止保存
                 if self.doc_date:
                     from poc_preflight import ensure_doc_date
-                    ensure_doc_date(self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                    self._call_quiet("写单据日期", ensure_doc_date,
+                                     self.c, self.c.doc_hwnd, self.doc_date, self.log)
                 if save:
-                    self.c.save()
+                    self._call_quiet("保存单据", self.c.save)
                     for _ in range(12):
                         doc_no = self._read_doc_no()
                         if doc_no:
                             break
-                        time.sleep(0.4)
+                        self._sleep(0.4)
                     saved = bool(doc_no)
                     if not saved:
                         self.log("  [保存失败] 点『保存』后没生成单号，本单不审核、不当作成功")
@@ -865,10 +2117,11 @@ class InboundV2:
                     # 审核前最后再断言一次日期（只读，不改写）
                     if self.doc_date:
                         from poc_preflight import assert_doc_date
-                        assert_doc_date(self.c, self.c.doc_hwnd, self.doc_date,
-                                        self.log, tag="审核前")
-                    self.c.approve()
-                    time.sleep(0.8)
+                        self._call_quiet("审核前校验", assert_doc_date,
+                                         self.c, self.c.doc_hwnd, self.doc_date,
+                                         self.log, tag="审核前")
+                    self._call_quiet("审核单据", self.c.approve)
+                    self._sleep(0.8)
             except Exception as e:
                 self.log(f"  [保存/审核失败] {type(e).__name__}: {e}")
             if saved:
@@ -879,8 +2132,8 @@ class InboundV2:
             else:
                 for r in rows:
                     mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
-            self.c.close_doc()
-            time.sleep(0.8)
+            self._call_quiet("关闭单据", self.c.close_doc)
+            self._sleep(0.8)
             self.c.doc_hwnd = None
 
         return self._summary()

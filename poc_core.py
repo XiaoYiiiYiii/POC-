@@ -896,7 +896,8 @@ def _load_ws(cfg: dict, sheet_name: str = None):
         prep_err = e
 
     # 严格本地副本解析；只有本地副本无法准备时才回退 COM 直读客户端已打开簿
-    use_com = local_path is None
+    # 自动刷新（_no_com=True）禁止走 COM，避免与 POC 自动化/界面消息泵共用任何 COM 资源
+    use_com = (local_path is None) and (not bool(cfg.get("_no_com")))
     com = _com_match_workbook(cfg) if use_com else None
     if com is not None:
         _app, wb = com

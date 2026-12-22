@@ -397,9 +397,11 @@ class PocClient:
             except Exception:
                 pass
         try:
-            user32.ShowWindow(hwnd, 9)      # SW_RESTORE，先脱离最小化/最大化态
-            if maximize:
-                user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            # 已经最大化时不要再 SW_RESTORE→SW_MAXIMIZE：每次都会让 POC 闪一下窗口化/全屏化
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)      # 仅最小化时恢复
+            if maximize and not user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, 3)      # 仅未最大化时才最大化
             user32.BringWindowToTop(hwnd)
             # 模拟 Alt 轻按可解除 Windows 对后台进程 SetForegroundWindow 的前台锁定
             try:
@@ -424,6 +426,7 @@ class PocClient:
                     user32.AttachThreadInput(cur_tid, tid, False)
                 except Exception:
                     pass
+        self._touch_progress()
         time.sleep(0.4)
         # 按用户要求：不把 POC 固定置顶（不再设 TOPMOST），仅临时提到前台。
 
@@ -566,6 +569,15 @@ class PocClient:
     def _step(self) -> float:
         """基础步骤延迟（秒），取自 runtime.step_delay_ms，默认 0.18。"""
         return (self.cfg.get("step_delay_ms", 180) or 180) / 1000
+
+    def _touch_progress(self):
+        """只刷新看门狗“有进展”心跳，不触发暂停检查（供 V2 盲等/窗口激活时调用）。"""
+        self._last_heartbeat = time.time()
+        try:
+            if self.on_heartbeat is not None:
+                self.on_heartbeat()
+        except Exception:
+            pass
 
     def _heartbeat(self):
         """刷新心跳并执行 POC 健康检查；看门狗判定无响应时抛 PocPauseError 暂停。"""
@@ -871,6 +883,82 @@ class PocClient:
         except Exception:
             pass
 
+    def _ribbon_expanded(self) -> bool:
+        """POC Ribbon 是否处于展开状态。
+        展开时顶层『The Ribbon』Pane 高度约 155（底边约 147）；折叠时约 58（底边约 50）。
+        兼容旧布局：也可能出现一个 0,50,1920,144 的空白 Pane。"""
+        try:
+            for ch in self.main.GetChildren():
+                if ch.ControlTypeName != "PaneControl":
+                    continue
+                nm = (ch.Name or "").strip()
+                r = ch.BoundingRectangle
+                top = r.top if isinstance(getattr(r, "top", None), int) else r.top()
+                bottom = r.bottom if isinstance(getattr(r, "bottom", None), int) else r.bottom()
+                if nm == "The Ribbon":
+                    return bottom > 80
+                if not nm and top <= 60 and 60 <= (bottom - top) <= 180:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _select_ribbon_tab(self, tab_name: str = "原料管理", log=None):
+        """确保切到指定 Ribbon 页签且 Ribbon 展开。
+        注意：点击已选中的页签会折叠/展开 Ribbon，必须先判断选中态+展开态，绝不能盲点。"""
+        try:
+            import pyautogui
+            tab = self.main.TabItemControl(searchDepth=10, Name=tab_name)
+            if not tab.Exists(0.8):
+                return
+            selected = False
+            try:
+                selected = bool(tab.GetSelectionItemPattern().IsSelected)
+            except Exception:
+                selected = False
+            need_click = (not selected) or (not self._ribbon_expanded())
+            if not need_click:
+                return
+            self._force_front(int(self.main.NativeWindowHandle), maximize=True)
+            time.sleep(0.2)
+            r = tab.BoundingRectangle
+            pyautogui.click(r.xcenter(), r.ycenter())
+            time.sleep(0.6)
+            if not self._ribbon_expanded():
+                # 个别状态下第一次点击只切换选中不展开：再点一次把 Ribbon 展开
+                self._force_front(int(self.main.NativeWindowHandle), maximize=True)
+                time.sleep(0.15)
+                pyautogui.click(r.xcenter(), r.ycenter())
+                time.sleep(0.6)
+        except Exception:
+            pass
+
+    def ensure_list_open_reuse(self, list_name: str, log=None):
+        """需要某列表页时：已在工作区打开就直接激活复用（不关闭、不重开）；
+        确实没打开才清理其它入库列表并用三级定位打开一次。返回 MDI 子窗控件或 None。"""
+        log = log or self._ensure_log()
+        existing = self._find_non_main_child(list_name)
+        if existing is not None:
+            try:
+                self._force_front(int(self.main.NativeWindowHandle), maximize=True)
+                time.sleep(0.15)
+                self._force_front(existing.NativeWindowHandle, maximize=False)
+                time.sleep(0.2)
+            except Exception:
+                pass
+            self._trusted_open_list = list_name
+            log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活复用（不关闭、不重开）")
+            return existing
+        if list_name in self.INBOUND_LIST_NAMES:
+            try:
+                self._close_inbound_lists(keep=list_name, log=log)
+            except Exception:
+                pass
+        self._force_front(int(self.main.NativeWindowHandle), maximize=True)
+        self.navigate_to(list_name)
+        time.sleep(0.3)
+        return self._find_non_main_child(list_name) or self._find_mdi_child(list_name)
+
     def navigate_to(self, list_name: str):
         """三级定位点击 POC 顶部入口（图标+文字），不使用固定坐标锚点：
         ① UIA 按控件名找按钮 → ② POC 顶部 OCR 识别入口文字 → ③ OpenCV 多尺度模板匹配
@@ -916,6 +1004,31 @@ class PocClient:
                     run_id=self.run_id or None)
             except Exception:
                 return ""
+
+        # 入口按钮都在『原料管理』Ribbon 页签下；之前切去『存货档案管理』建过档时要先切回来，
+        # 否则 OCR/模板匹配找不到入口按钮（会误报三级定位失败）。
+        try:
+            self._select_ribbon_tab("原料管理", log=log)
+        except Exception:
+            pass
+        # 目标列表已在工作区打开：直接激活复用，禁止关旧/重开
+        try:
+            existing_now = self._find_non_main_child(list_name)
+            if existing_now is not None and list_name in self.INBOUND_LIST_NAMES:
+                docs = [nm for _c, _h, nm in self._all_non_main_children()
+                        if nm and nm != list_name and not self._is_list_window_title(nm)]
+                if not docs:
+                    self._force_front(int(hwnd), maximize=True)
+                    try:
+                        self._force_front(existing_now.NativeWindowHandle, maximize=False)
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
+                    self._trusted_open_list = list_name
+                    log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活复用（不关闭、不重开）")
+                    return {"via": "existing", "score": 1.0, "x": 0, "y": 0, "rect": ()}
+        except Exception:
+            pass
 
         def notify(name, consec, msg):
             if name not in self.entry_template_warnings:
@@ -1178,7 +1291,8 @@ class PocClient:
                     else:
                         stable = 0
                     last_count = cnt
-                    if stable >= 2:
+                    if stable >= 1:
+                        # 连续 2 次行数一致即视为稳定（22 条等有存量单据的列表同样是就绪状态）
                         content_ok = True
                         continue
                     last_reason = f"行数未稳定（当前 {cnt} 条，连续 {stable + 1} 次一致）"
@@ -1201,6 +1315,15 @@ class PocClient:
                 if cs2.get("busy_text") or cs2.get("query_enabled") is False or not cs2.get("content_present"):
                     content_ok = False
                     stable, last_count = 0, None
+                else:
+                    # 内容探测已连续 2 次行数一致：入口外观/状态栏 OCR 只作辅助信息，不再循环重试
+                    cnt2 = pr.get("rows")
+                    return True, "", {"rows": cnt2, "title": pr.get("title", ""),
+                                      "elapsed": round(time.time() - t0, 3),
+                                      "warning": last_reason,
+                                      "entry_pressed": pr.get("entry_pressed") or {},
+                                      "status": pr.get("status") or {},
+                                      "content": cs2}
             elif pr.get("busy_text"):
                 last_reason = f"查询未结束（{pr['busy_text']}）"
                 content_ok = False
@@ -1317,22 +1440,25 @@ class PocClient:
                 retries_done = attempt - 1
             t_att = time.time()
             try:
-                # 重试时先把旧列表窗口关掉（入库会连其它列表窗口一起清掉），再重新导航打开一张干净页面
+                # 重试时：目标列表仍在工作区就直接激活复用；只有确实不在才重新打开
                 if attempt > 1:
-                    if list_name in self.INBOUND_LIST_NAMES:
-                        self.reopen_inbound_list(list_name, log=log)
+                    existing_retry = self._find_non_main_child(list_name)
+                    if existing_retry is None:
+                        if list_name in self.INBOUND_LIST_NAMES:
+                            self.reopen_inbound_list(list_name, log=log)
+                        else:
+                            try:
+                                if self._find_non_main_child(list_name) is not None:
+                                    self._close_mdi_child(list_name)
+                            except Exception:
+                                pass
                     else:
-                        try:
-                            if self._find_non_main_child(list_name) is not None:
-                                self._close_mdi_child(list_name)
-                        except Exception:
-                            pass
+                        log(f"[页面切换] 目标页面={list_name} 仍未就绪但窗口已在工作区，直接激活复用不重开")
                 self._activate_poc_main()
                 time.sleep(0.15)
                 if sync_date and list_name in self.INBOUND_LIST_NAMES:
-                    # 手动录入前先关掉旧入库列表（含目标同名旧页）并重新打开干净页面，
-                    # 避免旧页日期控件不响应/写错页。
-                    self.reopen_inbound_list(list_name, log=log)
+                    # 手动录入前只需确保目标列表存在并激活（已打开就复用，不反复关开）
+                    self.ensure_list_open_reuse(list_name, log=log)
                     self._activate_poc_main()
                     time.sleep(0.15)
                 # 三级视觉定位点击顶部入口（每级先激活 POC；不使用固定坐标/窗口标题）
@@ -3684,7 +3810,7 @@ class PocClient:
         # 保存前闸门：表头必填项校验 + 整单复核通过（若本流程做过复核）
         missing, values = self.validate_outbound_header()
         if missing:
-            detail = "、".join(f"{k}={v or '空'}" if isinstance(k, str) and k in values else str(k)
+            detail = "、".join(f"{k}={values.get(k) or '空'}" if isinstance(k, str) and k in values else str(k)
                                for k in missing)
             raise RuntimeError(f"出库单表头必填项不完整：{detail}；已禁止保存/审核")
         if getattr(self, "_outbound_require_review", False) and not getattr(self, "_outbound_review_ok", False):
@@ -4823,6 +4949,22 @@ class PocInboundClient(PocClient):
         self.doc_anc = anchors.get("in_doc", {})
         self.vendor_ok = False
 
+    def validate_outbound_header(self, win=None):
+        """采购/调拨入库单表头校验：入库单没有领用部门/领用人/出库类型，
+        不能套用出库单的 OUT_META_FIELDS 必填项；只校验单据上真实存在的公共字段，
+        供应商/入库员/存货名称等由 runner 的 audit_doc 在保存前强制校验。"""
+        win = win or self._doc_win()
+        missing, values = [], {}
+        for aid, label in (("tWare", "仓库"), ("tUser", "操作人")):
+            ctrl = self._doc_ctrl(win, aid)
+            if ctrl is None:
+                continue
+            val = self._ctrl_value(ctrl).strip()
+            values[label] = val
+            if not val:
+                missing.append(label)
+        return missing, values
+
     # ---- 找窗（先顶层枚举，再退回主窗子窗） ----
     def _wait_win(self, title: str, timeout: float = 4.0):
         end = time.time() + timeout
@@ -5274,54 +5416,136 @@ class PocInboundClient(PocClient):
             return False
         return r.left < 500 and r.top < 400
 
-    def _open_item_config_page(self) -> bool:
-        """切到『存货明细配置』页；返回是否到达。
+    def _item_detail_ready(self) -> bool:
+        """是否已在『存货明细配置』子页（不是规格配置/存货档案配置）。"""
+        try:
+            if not self._item_config_ready():
+                return False
+            # 『设置品牌排序』按钮 + 『存货明细配置』列表必须同时出现，才认定真正进入明细配置页
+            has_btn = self.main.ButtonControl(searchDepth=12, Name="设置品牌排序").Exists(0.2)
+            has_list = self.main.ListControl(searchDepth=12, Name="存货明细配置").Exists(0.2)
+            return bool(has_btn and has_list)
+        except Exception:
+            return False
 
-        POC 的『存货基础资料配置』是 MDI 子窗，可能被别的列表页盖住：
-        先点 Ribbon『存货档案管理』，再点该页签左侧『存货配置』按钮把它打开。
-        """
+    def _hide_docs_for_config(self):
+        """自动建档前临时隐藏已打开的单据窗：POC 单据窗最大化时会盖住主窗 Ribbon，
+        导致点击『存货基础资料配置』实际落到单据上。隐藏只是窗口层面，不关闭、不丢已录明细。"""
+        hidden = list(getattr(self, "_hidden_docs_for_config", []) or [])
+        user32 = ctypes.windll.user32
+        cands = []
+        h = int(getattr(self, "doc_hwnd", 0) or 0)
+        if h and user32.IsWindow(h):
+            cands.append(h)
+        try:
+            doc_title = str(getattr(self, "DOC_TITLE", "原料入库") or "")
+            for _ctrl, hw, nm in self._all_non_main_children():
+                if hw and nm and nm == doc_title and hw not in cands:
+                    cands.append(int(hw))
+        except Exception:
+            pass
+        for hw in cands:
+            try:
+                if user32.IsWindow(hw) and user32.IsWindowVisible(hw) and hw not in hidden:
+                    user32.ShowWindow(hw, 0)   # SW_HIDE
+                    time.sleep(0.35)
+                    hidden.append(hw)
+            except Exception:
+                pass
+        self._hidden_docs_for_config = hidden
+        return hidden
+
+    def _restore_docs_after_config(self, close_config: bool = False, log=None):
+        """自动建档结束：关闭配置子窗（可选）→ 恢复并激活之前隐藏的单据窗。"""
+        log = log or (lambda *_a, **_k: None)
+        if close_config:
+            try:
+                self._close_mdi_child("存货基础资料配置")
+                time.sleep(0.5)
+            except Exception:
+                pass
+        hidden = list(getattr(self, "_hidden_docs_for_config", []) or [])
+        self._hidden_docs_for_config = []
+        user32 = ctypes.windll.user32
+        for hw in hidden:
+            try:
+                if not user32.IsWindow(hw):
+                    continue
+                user32.ShowWindow(hw, 5)       # SW_SHOW
+                time.sleep(0.35)
+                if user32.IsIconic(hw):
+                    user32.ShowWindow(hw, 9)   # SW_RESTORE
+                user32.ShowWindow(hw, 3)       # SW_MAXIMIZE（同时激活 MDI 子窗）
+                time.sleep(0.35)
+                if int(getattr(self, "doc_hwnd", 0) or 0) == 0:
+                    self.doc_hwnd = hw
+                log(f"[自动建档] 已恢复单据窗（hwnd={hw}）")
+            except Exception:
+                pass
+        return bool(hidden)
+
+    def _open_item_config_page(self, target_page: str = "存货明细配置") -> bool:
+        """打开『存货基础资料配置』并按需切到 target_page（默认『存货明细配置』）；返回是否到达。
+
+        POC 的『存货基础资料配置』是 MDI 子窗：先点 Ribbon『存货档案管理』→
+        『存货基础资料配置』打开它（默认停规格配置页），再点左侧菜单切页。
+        target_page=None 时只打开窗口、不点左侧菜单（自动建档需要按
+        规格配置→存货档案配置→存货明细配置 的顺序逐页校验）。"""
         import pyautogui
         main_h = self.main.NativeWindowHandle
+        # 若单据窗开着且最大化，会遮住 Ribbon：先临时隐藏（不关闭、不丢明细），建完档再恢复
+        try:
+            self._hide_docs_for_config()
+        except Exception:
+            pass
         self._force_front(main_h, maximize=True)
         time.sleep(0.5)
         pyautogui.press("esc")
         time.sleep(0.4)
-        for attempt in range(2):
-            if self._item_config_ready():
+        for _ in range(2):
+            if target_page is None and self._find_non_main_child("存货基础资料配置") is not None:
+                return True
+            if target_page is not None and self._item_detail_ready():
                 break
-            if attempt == 0:
-                tab = self.main.TabItemControl(searchDepth=8, Name="存货档案管理")
-                if tab.Exists(2):
-                    r = tab.BoundingRectangle
-                    pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
-                    time.sleep(1.1)
-                # 先截屏识别「存货配置」按钮/页签再点击，位置变了也能找到；找不到回退锚点
-                self._vision_click(["存货配置", "存货档案配置"], anchor=self.anc.get("item_open_btn", (56, 87)),
-                                   hwnd=main_h, label="存货配置按钮", retries=0, settle=False)
-                time.sleep(1.6)
-            else:
-                for x in self.anc.get("item_mdi_tabs", (68, 610)):
-                    # 截屏识别 MDI 页签文字（存货明细配置优先）再点击，识别不到回退原页签位置
-                    self._vision_click(["存货明细配置", "存货配置", "存货档案配置"], anchor=(x, 161),
-                                       hwnd=main_h, label="存货配置页签", retries=0, prefer="bottom",
-                                       settle=False)
-                    time.sleep(1.2)
-                    if self._item_config_ready():
-                        break
-        if not self._item_config_ready():
-            # 左侧「存货配置选项」菜单：规格配置 / 存货档案配置 / 存货明细配置
-            # 行序固定，逐行往下试，命中即停（页签在后台也能切过来）
-            for y in self.anc.get("item_menu_ys", (208, 258, 283, 233, 244, 218)):
-                self._force_front(main_h, maximize=True, pin=True)
-                mx0 = self.anc.get("item_menu_x", 58)
-                self._vision_click(["存货明细配置", "规格配置", "存货档案配置", "存货配置选项"],
-                                   anchor=(mx0, y), hwnd=main_h, label=f"存货配置菜单_{y}",
-                                   retries=0, settle=False)
-                time.sleep(1.3)
-                if self._item_config_ready():
-                    break
-        self._force_front(main_h, maximize=True, pin=True)
-        return self._item_config_ready()
+            # 1) 基础资料配置子窗没开时，点 Ribbon『存货基础资料配置』按钮打开它
+            menu = self.main.ListItemControl(searchDepth=12, Name=target_page or "规格配置")
+            if not menu.Exists(0.4):
+                tab = self.main.TabItemControl(searchDepth=10, Name="存货档案管理")
+                if tab.Exists(1.0):
+                    self._select_ribbon_tab("存货档案管理")
+                    time.sleep(0.3)
+                # 优先用 UIA：Ribbon『存货档案管理 → 存货配置』工具栏里的按钮（不依赖 OCR/固定坐标）
+                clicked = False
+                try:
+                    tb = self.main.ToolBarControl(searchDepth=12, Name="存货配置")
+                    if tb.Exists(0.5):
+                        for ch in tb.GetChildren():
+                            if ch.ControlTypeName == "ButtonControl":
+                                r = ch.BoundingRectangle
+                                pyautogui.click(r.xcenter(), r.ycenter())
+                                clicked = True
+                                break
+                except Exception:
+                    clicked = False
+                if not clicked:
+                    # 回退：只认完整按钮名『存货基础资料配置』（不能只用『存货配置』，会命中下方分组标题）
+                    self._vision_click(["存货基础资料配置"], anchor=self.anc.get("item_open_btn", (56, 87)),
+                                       hwnd=main_h, label="存货基础资料配置按钮", retries=0, settle=False)
+                time.sleep(1.8)
+                menu = self.main.ListItemControl(searchDepth=12, Name=target_page or "规格配置")
+            if target_page is None:
+                if self._find_non_main_child("存货基础资料配置") is not None:
+                    return True
+                continue
+            # 2) 左菜单点目标页
+            if menu.Exists(0.8):
+                r = menu.BoundingRectangle
+                pyautogui.click(r.xcenter(), r.ycenter())
+                time.sleep(1.5)
+            self._force_front(main_h, maximize=True)
+        if target_page is None:
+            return self._find_non_main_child("存货基础资料配置") is not None
+        return self._item_detail_ready()
 
     # 存货明细窗（667×444）内各字段中心坐标，相对窗口左上角；实测值
     ITEM_DLG_FIELDS = {
