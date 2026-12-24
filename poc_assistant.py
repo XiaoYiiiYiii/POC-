@@ -3554,6 +3554,10 @@ class AssistantApp:
             # 自动刷新：只刷新本地 Excel 清单数据，不连接 POC、不回读、不比对
             self._log(f"[自动刷新] 检测到源文件修改时间/大小变化 → 重新读盘解析全部 {len(all_rows)} 条"
                       f"（耗时 {load_elapsed:.2f}s；未连接 POC、未触发比对）；当前方向 {len(self.rows)} 条")
+            # 用已有内存明细重新核对本地行状态（不碰 POC、不切前台、不 OCR），
+            # 避免报表更新后「已录/新增/多余明细」提示停留在旧快照。
+            if getattr(self, "poc_details", None) and getattr(self, "poc_state", "") == "ok":
+                self._apply_record_marks(self.poc_details)
         elif trigger == "startup":
             if bool(self.cfg.get("auto_connect_poc", False)) and self.auto_connect_var.get():
                 self._log("[启动] 已勾选『启动后自动连接 POC』，开始连接 POC 比对已录明细…")
@@ -3729,7 +3733,9 @@ class AssistantApp:
                 continue
             kb = self._nb(x["batch_no"])
             kg = str(x.get("grade") or "").strip()
-            hits = [d for d in idx.get(kb, []) if self._grade_eq_local(d["grade"], kg)]
+            hits = [d for d in idx.get(kb, [])
+                    if self._grade_eq_local(d["grade"], kg)
+                    and (not d.get("kind") or d.get("kind") == x.get("kind"))]
             if not hits:
                 x["record_state"] = "新增"
                 continue

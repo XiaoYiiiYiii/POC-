@@ -717,6 +717,35 @@ def transfer_wh_for(cfg: dict, remark: str):
     return None, True
 
 
+def transfer_pieces_from_remark(remark: str, total_pieces):
+    """从备注解析实际调拨转入件数。
+    例：备注「T400—新厂转26件（转入）」且当日入库 68 件 → 调拨 26 件、其余 42 件为采购入库。
+    没有写明件数（仅「转入」）时返回 (None, False)，沿用整行都算调拨的旧逻辑。
+    返回 (transfer_pieces, split_explicit)。
+    """
+    text = str(remark or "")
+    if "转入" not in text and "调入" not in text:
+        return None, False
+    m = re.search(r"(?:转入|调入|调拨|(?<!转)转)\s*(\d+(?:\.\d+)?)\s*件", text)
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*件\s*(?:转入|调入)", text)
+    if not m:
+        return None, False
+    try:
+        n = float(m.group(1))
+    except Exception:
+        return None, False
+    try:
+        total = float(total_pieces)
+    except Exception:
+        total = 0.0
+    if n <= 0:
+        return None, False
+    if total > 0 and n > total:
+        n = total
+    return n, True
+
+
 def _pick_ws(wb, name: str):
     if not name:
         return wb.active
@@ -986,14 +1015,42 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
                     "receiver": fixed.get("receiver", ""),
                 })
 
-        # 入库段（采购 / 调拨转入）；备注含“转入”归入其他入（调拨入库）
+        # 入库段（采购 / 调拨转入）；备注含“转入”且写了转入件数时按件数拆分：
+        # 例如当日入库 68 件、备注「转26件（转入）」→ 调拨入库 26 件 + 采购入库 42 件。
         if in_dir:
             pieces = to_number(ws.cell(row=r, column=col["in_qty_pieces"]).value)
             weight = to_number(ws.cell(row=r, column=col["in_weight"]).value)
             if pieces is not None and pieces > 0 and batch:
                 is_transfer = "转入" in remark
-                if direction == "inbound_purchase" and is_transfer:
-                    pass  # 采购入库视图排除转入行
+                transfer_pcs, transfer_split = (transfer_pieces_from_remark(remark, pieces)
+                                                if is_transfer else (None, False))
+                if transfer_split and transfer_pcs is not None and 0 < transfer_pcs < pieces:
+                    rest_pcs = round(float(pieces) - float(transfer_pcs), 4)
+                    if rest_pcs <= 0:
+                        rest_pcs = 0.0
+                    if weight is not None:
+                        transfer_wt = round(float(weight) * float(transfer_pcs) / float(pieces), dec)
+                        rest_wt = round(float(weight) - transfer_wt, dec)
+                    else:
+                        transfer_wt = rest_wt = None
+                    wh, wh_pending = transfer_wh_for(cfg, remark)
+                    sup, pending = supplier_for(cfg, brand)
+                    common = {
+                        "row": r, "brand": brand,
+                        "spec": str(spec).strip() if spec is not None else "",
+                        "grade": str(grade).strip() if grade is not None else "",
+                        "batch_no": batch, "remark": remark,
+                        "split_from_row": True, "split_total_pieces": pieces,
+                        "split_total_weight": round(weight, dec) if weight is not None else None,
+                    }
+                    if direction in ("inbound_purchase", "inbound_mixed", "all") and rest_pcs > 0:
+                        rows.append(dict(common, pieces=rest_pcs, weight=rest_wt, kind="purchase",
+                                         supplier=sup, supplier_pending=pending))
+                    if direction in ("inbound_transfer", "inbound_mixed", "all"):
+                        rows.append(dict(common, pieces=transfer_pcs, weight=transfer_wt, kind="transfer",
+                                         warehouse=wh, warehouse_pending=wh_pending))
+                elif direction == "inbound_purchase" and is_transfer:
+                    pass  # 采购入库视图排除整行转入
                 elif direction == "inbound_transfer" and not is_transfer:
                     pass  # 调拨视图只留转入行
                 elif is_transfer:

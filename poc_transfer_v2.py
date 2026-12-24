@@ -122,48 +122,86 @@ class TransferV2(InboundV2):
         except Exception:
             pass
 
-    def pick_ref(self, aid, matcher, label, required=True):
-        """打开参照 → 按 matcher(名称) 选一行 → 回读断言。返回选中的名称（失败返回 ""）。"""
-        pop = self._open_ref(aid, label)
-        if pop is None:
-            if required:
-                raise RuntimeError(f"「{label}」参照弹窗没打开，无法自动填写")
-            return ""
+    def _popup_alive(self):
+        try:
+            return bool(u._popup_windows(self.c.main))
+        except Exception:
+            return False
+
+    def _wait_popup_closed(self, timeout=1.5):
+        """轮询等参照浮层关闭（确认带回后弹窗消失）；超时返回 False。"""
+        end = time.time() + timeout
+        while time.time() < end:
+            if not self._popup_alive():
+                return True
+            self._sleep(0.1)
+        return not self._popup_alive()
+
+    def _choose_ref_row(self, pop, matcher, label):
+        """在参照弹窗里按 matcher 找名称行，双击单元格中心选中。
+        返回 (picked_name, names)；未命中返回 (None, names)。"""
         rows = self.c._popup_rows(pop)
         names = [str((r.get("名称") or {}).get("value") or "").strip() for r in rows]
         self.c.remember_dropdown_options(self.control_page, label, names)
         self.log(f"    [{label}] 参照 {len(names)} 项：{'、'.join(names[:20])}")
-        picked = None
         for r0 in rows:
-            nm = str((r0.get("名称") or {}).get("value") or "").strip()
+            cell = r0.get("名称") or {}
+            nm = str(cell.get("value") or "").strip()
             if not nm:
                 continue
             if matcher(nm):
-                picked = nm
-                cell = r0["名称"]
                 ctrl = cell.get("control")
+                rr = cell.get("rect")
                 try:
                     if ctrl is not None:
                         ctrl.SetFocus()
-                        pyautogui.press("enter")
-                    else:
-                        raise RuntimeError("no ctrl")
                 except Exception:
-                    rr = cell["rect"]
+                    ctrl = None
+                if rr and rr[2] > rr[0] and rr[3] > rr[1]:
                     pyautogui.doubleClick((rr[0] + rr[2]) // 2, (rr[1] + rr[3]) // 2)
-                self._sleep(1.0)
-                break
-        if picked is None:
+                elif ctrl is not None:
+                    try:
+                        ctrl.DoubleClick()
+                    except Exception:
+                        pyautogui.press("enter")
+                else:
+                    pyautogui.press("enter")
+                return nm, names
+        return None, names
+
+    def pick_ref(self, aid, matcher, label, required=True):
+        """打开参照 → 按 matcher 双击选中一行 → 等弹窗关闭 → 回读断言；失败重试 2 次。
+        返回选中的名称（失败按 required 抛错或返回 ""）。"""
+        picked = None
+        last_got = ""
+        names = []
+        for attempt in range(1, 3):
+            pop = self._open_ref(aid, label)
+            if pop is None:
+                if required:
+                    raise RuntimeError(f"「{label}」参照弹窗没打开，无法自动填写")
+                return ""
+            picked, names = self._choose_ref_row(pop, matcher, label)
+            if picked is None:
+                self._close_popup(pop)
+                if required:
+                    raise RuntimeError(f"「{label}」参照里没有匹配项（可见：{'、'.join(names[:20])}）")
+                return ""
+            # 等浮层关闭；未关闭再补一次回车兜底（个别参照行回车才确认）
+            self._sleep(0.3)
+            if not self._wait_popup_closed(1.5):
+                pyautogui.press("enter")
+                self._wait_popup_closed(1.0)
+            last_got = self.read_id(aid)
+            if u.norm_name(last_got) == u.norm_name(picked):
+                self.log(f"    [{label}] 选中「{picked}」→ 回读「{last_got}」→ 一致")
+                return last_got
+            self.log(f"    [{label}] 选中「{picked}」→ 回读「{last_got}」→ 不一致（第 {attempt}/2 次）")
             self._close_popup(pop)
-            if required:
-                raise RuntimeError(f"「{label}」参照里没有匹配项（可见：{'、'.join(names[:20])}）")
-            return ""
-        got = self.read_id(aid)
-        ok = u.norm_name(got) == u.norm_name(picked)
-        self.log(f"    [{label}] 选中「{picked}」→ 回读「{got}」→ {'一致' if ok else '不一致'}")
-        if not ok:
-            raise RuntimeError(f"「{label}」写入后回读不符：期望 {picked!r}，实际 {got!r}")
-        return got
+            self._sleep(0.4)
+        if required:
+            raise RuntimeError(f"「{label}」写入后回读不符：期望 {picked!r}，实际 {last_got!r}")
+        return ""
 
     # ---------- 头部三字段 ----------
     def set_operator(self):
@@ -569,7 +607,7 @@ class TransferV2(InboundV2):
             except Exception as e:
                 for r in grp:
                     mark(r, RowOutcome.FAILED, f"开单失败：{e}")
-                self._check_stop("开调拨单", e)
+                _check_stop("开调拨单", e)
                 if stop_all:
                     break
                 continue
@@ -585,7 +623,7 @@ class TransferV2(InboundV2):
                     self._close_discard()
                     for r in grp:
                         mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
-                    if self._check_stop("单据日期", e):
+                    if _check_stop("单据日期", e):
                         break
                     continue
             try:
@@ -619,7 +657,7 @@ class TransferV2(InboundV2):
                 for r in entered:
                     mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
-                self._check_stop("录入调拨明细", err)
+                _check_stop("录入调拨明细", err)
                 if stop_all:
                     break
                 continue
@@ -632,7 +670,7 @@ class TransferV2(InboundV2):
                 for r in grp:
                     mark(r, RowOutcome.FAILED, "保存前校验不通过：" + "；".join(audit["problems"]))
                 self._close_discard()
-                if self._check_stop("保存前校验", RuntimeError("；".join(audit["problems"]))):
+                if _check_stop("保存前校验", RuntimeError("；".join(audit["problems"]))):
                     break
                 continue
 
@@ -648,7 +686,7 @@ class TransferV2(InboundV2):
                     audit2 = self._call_quiet("预演回读比对", self.audit_doc)
                     rep = self._finish_preview(grp, audit2, f"调拨入库/调出仓{wh}", mark)
                     if not rep["ok"]:
-                        if self._check_stop("预演比对", RuntimeError("预演逐行/总计比对不一致")):
+                        if _check_stop("预演比对", RuntimeError("预演逐行/总计比对不一致")):
                             break
                     continue
                 if save:
@@ -674,7 +712,7 @@ class TransferV2(InboundV2):
                              f"日期 {self.read_id('tDate')}）")
             except Exception as e:
                 self.log(f"  [保存/审核失败] {type(e).__name__}: {e}")
-                if self._check_stop("保存/审核", e):
+                if _check_stop("保存/审核", e):
                     for r in grp:
                         mark(r, RowOutcome.FAILED, f"保存/审核失败：{type(e).__name__}: {e}")
                     self._close_discard()
@@ -688,7 +726,7 @@ class TransferV2(InboundV2):
             else:
                 for r in grp:
                     mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
-                if self._check_stop("保存单据", RuntimeError("保存未成功：POC 没生成单号")):
+                if _check_stop("保存单据", RuntimeError("保存未成功：POC 没生成单号")):
                     self._close_discard()
                     break
             self._call_quiet("关闭单据", self.c.close_doc)
