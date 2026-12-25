@@ -474,6 +474,15 @@ class PocClient:
             return
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        orig_hwnd = int(hwnd)
+        # 传入的可能是 MDI 子窗：SetForegroundWindow 只认顶层窗，先换到所属顶层主窗，
+        # 否则子窗抢不到前台，后续坐标点击/粘贴会落到别的软件上（甚至误填搜索栏）。
+        try:
+            root = user32.GetAncestor(orig_hwnd, 2)  # GA_ROOT
+            if root:
+                hwnd = int(root)
+        except Exception:
+            pass
         cur_tid = kernel32.GetCurrentThreadId()
         fg = user32.GetForegroundWindow()
         fg_tid = user32.GetWindowThreadProcessId(fg, None)
@@ -509,6 +518,11 @@ class PocClient:
                 user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, SWP)  # HWND_TOPMOST
                 user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, SWP)  # HWND_NOTOPMOST
                 user32.SetForegroundWindow(hwnd)
+            if orig_hwnd and orig_hwnd != int(hwnd):
+                try:
+                    user32.SetFocus(orig_hwnd)
+                except Exception:
+                    pass
         finally:
             for tid in attached:
                 try:
