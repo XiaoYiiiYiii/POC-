@@ -2052,12 +2052,28 @@ class InboundV2:
                 return ""
 
         want = str(text).strip()
+
+        def _same():
+            """回读值是否算写成功：文本完全一致；纯数字允许 POC 省略末尾 .00（如 12474.00→12474）。"""
+            cur = _cur()
+            if cur == want:
+                return True
+            try:
+                a = float(cur.replace(",", ""))
+                b = float(want.replace(",", ""))
+                if not (cur.replace(",", "").replace(".", "", 1).lstrip("-").isdigit()
+                        and want.replace(",", "").replace(".", "", 1).lstrip("-").isdigit()):
+                    return False
+                return abs(a - b) <= max(abs(b) * 0.001, 0.005)
+            except Exception:
+                return False
+
         for pat in ("GetValuePattern", "GetLegacyIAccessiblePattern"):
             try:
                 p = getattr(ctrl, pat)()
                 p.SetValue(str(text))
                 self._sleep(0.05)
-                if _cur() == want:
+                if _same():
                     return "uia_setvalue"
             except Exception:
                 pass
@@ -2075,7 +2091,7 @@ class InboundV2:
                 self._sleep(0.08)
                 pyautogui.press("enter")
                 self._sleep(0.15)
-                if _cur() == want:
+                if _same():
                     return f"uia_{mode}_keyboard"
             except Exception:
                 pass
@@ -2424,7 +2440,7 @@ class InboundV2:
             except Exception as e:
                 for r in rows:
                     mark(r, RowOutcome.FAILED, f"开单失败：{e}")
-                self._check_stop("开单", e)
+                _check_stop("开单", e)
                 if stop_all:
                     break
                 continue
@@ -2440,7 +2456,7 @@ class InboundV2:
                     self._close_discard()
                     for r in rows:
                         mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
-                    self._check_stop("单据日期", e)
+                    _check_stop("单据日期", e)
                     if stop_all:
                         break
                     continue
@@ -2475,7 +2491,7 @@ class InboundV2:
                 for r in entered:
                     mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
-                self._check_stop("录入明细", err)
+                _check_stop("录入明细", err)
                 if stop_all:
                     break
                 continue
@@ -2488,7 +2504,7 @@ class InboundV2:
                 for r in rows:
                     mark(r, RowOutcome.FAILED, "保存前校验不通过：" + "；".join(audit["problems"]))
                 self._close_discard()
-                if self._check_stop("保存前校验", RuntimeError("；".join(audit["problems"]))):
+                if _check_stop("保存前校验", RuntimeError("；".join(audit["problems"]))):
                     break
                 continue
 
@@ -2505,7 +2521,7 @@ class InboundV2:
                     audit2 = self._call_quiet("预演回读比对", self.audit_doc)
                     rep = self._finish_preview(rows, audit2, f"采购入库/{sup}（{poc_name}）", mark)
                     if not rep["ok"]:
-                        if self._check_stop("预演比对", RuntimeError("预演逐行/总计比对不一致")):
+                        if _check_stop("预演比对", RuntimeError("预演逐行/总计比对不一致")):
                             break
                     continue
                 if save:
@@ -2529,7 +2545,7 @@ class InboundV2:
                     self._sleep(0.8)
             except Exception as e:
                 self.log(f"  [保存/审核失败] {type(e).__name__}: {e}")
-                if self._check_stop("保存/审核", e):
+                if _check_stop("保存/审核", e):
                     for r in rows:
                         mark(r, RowOutcome.FAILED, f"保存/审核失败：{type(e).__name__}: {e}")
                     self._close_discard()
@@ -2542,7 +2558,7 @@ class InboundV2:
             else:
                 for r in rows:
                     mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
-                if self._check_stop("保存单据", RuntimeError("保存未成功：POC 没生成单号")):
+                if _check_stop("保存单据", RuntimeError("保存未成功：POC 没生成单号")):
                     self._close_discard()
                     break
             self._call_quiet("关闭单据", self.c.close_doc)

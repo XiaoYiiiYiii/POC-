@@ -5596,8 +5596,24 @@ class AssistantApp:
             timeout_sec = float(timeout_sec) * 2.0
             self._log(f"[POC看门狗·预演放宽] 消息超时={wc['msg_timeout_ms']}ms 忙碌等待上限={wc['busy_wait_sec']:g}s "
                       f"探测间隔={wc['probe_interval_sec']:g}s 总超时={timeout_sec:g}s（正式模式仍用原严格阈值）")
+        def _wd_hwnd():
+            """看门狗线程取 POC 主窗句柄：只用主线程缓存下来的整数，禁止跨线程读 UIA（模态弹窗时会误报句柄失效）。"""
+            h = int(getattr(client, "main_hwnd", 0) or 0)
+            try:
+                import win32gui
+                if h and win32gui.IsWindow(h):
+                    return h
+                title = (self.cfg.get("poc_window_title") or "POC")
+                nh = int(win32gui.FindWindow(None, title) or 0)
+                if nh:
+                    client.main_hwnd = nh
+                    return nh
+            except Exception:
+                pass
+            return h
+
         wd = self._resume_mod.RunWatchdog(
-            lambda: getattr(getattr(client, "main", None), "NativeWindowHandle", 0) or 0,
+            _wd_hwnd,
             timeout_sec=timeout_sec, log=self._log,
             msg_timeout_ms=wc["msg_timeout_ms"], busy_wait_sec=wc["busy_wait_sec"],
             probe_interval_sec=wc["probe_interval_sec"], confirm_count=wc["confirm_count"],

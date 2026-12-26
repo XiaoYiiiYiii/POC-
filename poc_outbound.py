@@ -285,6 +285,7 @@ class PocClient:
         self.full_cfg = full_cfg
         self.ua = None
         self.main = None
+        self.main_hwnd = 0     # 主窗 HWND 整数缓存（供看门狗线程安全读取，不跨线程访问 UIA 对象）
         self.doc_hwnd = None
         self._shot_seq = 0
         self.run_id = ""
@@ -599,6 +600,7 @@ class PocClient:
         # 1) 主窗已在
         self.main = self.ua.WindowControl(searchDepth=1, Name=main_title)
         if self.main.Exists(2):
+            self._cache_main_hwnd()
             self.main.SetActive(); time.sleep(0.4)
             self._maximize_main_window()
             return
@@ -623,8 +625,17 @@ class PocClient:
         self.main = self.ua.WindowControl(searchDepth=1, Name=main_title)
         if not self.main.Exists(15):
             raise RuntimeError("登陆后未进入 POC 主窗")
+        self._cache_main_hwnd()
         self.main.SetActive(); time.sleep(0.5)
         self._maximize_main_window()
+
+    def _cache_main_hwnd(self):
+        """在主线程把 POC 主窗 HWND 存成普通整数，供看门狗线程使用（避免跨线程读 UIA 句柄返回 0）。"""
+        try:
+            self.main_hwnd = int(self.main.NativeWindowHandle or 0)
+        except Exception:
+            pass
+        return self.main_hwnd
 
     def _do_login(self, lg: dict):
         """在登录窗填账号密码并点登陆（坐标点击，不依赖自绘控件 Name）。"""
@@ -699,6 +710,7 @@ class PocClient:
                 h = int(getattr(self.main, "NativeWindowHandle", 0) or 0) or int(wd._hwnd() or 0)
                 if h:
                     self.main = self.ua.ControlFromHandle(h)
+                    self.main_hwnd = int(h)
                     self._force_front(h, maximize=True)
                     time.sleep(0.2)
             except Exception:

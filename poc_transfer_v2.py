@@ -63,11 +63,10 @@ class TransferV2(InboundV2):
         ctl = self._by_id(aid)
         if ctl is None:
             raise RuntimeError(f"单据窗里找不到控件 {aid}")
+        # 明细【新增】会弹出模态『查询』窗：不能用 UIA Invoke（会同步阻塞到弹窗关闭，看门狗/线程卡死），
+        # 改为鼠标点控件中心（非阻塞），失败再退回 SetFocus+空格。
         try:
-            try:
-                ctl.GetInvokePattern().Invoke()
-            except Exception:
-                ctl.Click()
+            ctl.Click()
         except Exception:
             ctl.SetFocus()
             pyautogui.press("space")
@@ -381,9 +380,9 @@ class TransferV2(InboundV2):
         if not ok_btn.Exists(0.5):
             raise RuntimeError("查询窗里找不到『确认』按钮 tAdd")
         try:
-            ok_btn.GetInvokePattern().Invoke()
-        except Exception:
             ok_btn.Click()
+        except Exception:
+            ok_btn.GetInvokePattern().Invoke()
         self._sleep(2.0)
 
         # 建档/切窗返回后：重新激活单据窗，按列名重新定位（不吃旧焦点）
