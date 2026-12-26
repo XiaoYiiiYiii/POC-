@@ -17,6 +17,7 @@ import time
 import pyautogui
 import uiautomation as ua
 
+import poc_core as core
 import poc_ui as u
 from poc_inbound_v2 import InboundV2, RowOutcome, AbortTaskError
 
@@ -403,8 +404,17 @@ class TransferV2(InboundV2):
         self.log(f"  第{row_no + 1}行定位成功：批号「{batch}」等级「{grade}」，开始按列名写件数/重量")
 
         self.verify_auto(row_no, item)
+        fixed_missing = core.is_fixed_missing_weight(item)
         self._fill_cell(row_no, "件数", item.get("pieces"), numeric=True)
-        self._fill_cell(row_no, "重量", item.get("weight"), numeric=True)
+        if fixed_missing:
+            # 调拨明细同为 POC 存货明细网格：AA/AAA 定重行报表漏填重量时只填件数，重量由 POC 自动带出
+            aw = self._wait_auto_weight(row_no, batch)
+            item["_auto_weight"] = round(aw, 2)
+            item["_weight_auto"] = True
+            self.log(f"    第{row_no + 1}行 报表重量未填（等级{grade}定重）：只填件数 {item.get('pieces')}，"
+                     f"POC 自动带出重量 {aw:.2f} kg → 采用")
+        else:
+            self._fill_cell(row_no, "重量", item.get("weight"), numeric=True)
         # 备注：调拨明细没有备注列，按口径一律不填；单据头备注也不写
         self.ensure_location(row_no)
         self.run_step("提交调拨明细编辑", self.commit_grid_edit, attempts=3)
@@ -445,6 +455,14 @@ class TransferV2(InboundV2):
         wgt = self._num((cols.get("重量") or {}).get("value"))
         want_p = float(item.get("pieces") or 0)
         want_w = float(item.get("weight") or 0)
+        if core.is_fixed_missing_weight(item):
+            # 报表漏填重量的 AA/AAA 定重行：只核对件数 + POC 已自动带出重量 >0（不拿 0 去比）
+            ok = (pcs is not None and abs(pcs - want_p) < 0.01 and wgt is not None and wgt > 0)
+            self.log(f"    [复核] 件数 {pcs} / 重量 {wgt}（报表 {want_p:g} / 重量未填，AA定重自动带出）→ "
+                     f"{'一致' if ok else '不一致'}")
+            if not ok:
+                raise RuntimeError(f"提交后件数不符或 POC 未自动带出重量：POC {pcs}/{wgt}，报表 {want_p}/重量未填")
+            return
         ok = (pcs is not None and abs(pcs - want_p) < 0.01
               and wgt is not None and abs(wgt - want_w) <= max(want_w * 0.001, 0.01))
         self.log(f"    [复核] 件数 {pcs} / 重量 {wgt}（报表 {want_p:g} / {want_w:g}）→ {'一致' if ok else '不一致'}")
@@ -529,15 +547,21 @@ class TransferV2(InboundV2):
                 continue
             want_p = float(o.row.get("pieces") or 0)
             want_w = float(o.row.get("weight") or 0)
+            missing_w = core.is_fixed_missing_weight(o.row)
             try:
                 got_p = float(got["pieces"] or 0)
                 got_w = float(got["weight"] or 0)
             except Exception:
                 self.row_checks.append({"outcome": o, "ok": False, "msg": "回读失败：件数/重量不可解析"})
                 continue
-            ok = abs(got_p - want_p) <= 0.01 and abs(got_w - want_w) <= max(want_w * 0.02, 1.0)
-            msg = (f"POC {got_p:g} 件 / {got_w:g} kg（状态 {got['status']}），报表 {want_p:g} 件 / {want_w:g} kg"
-                   + ("，一致" if ok else f"，差 {got_p - want_p:+g} 件 / {got_w - want_w:+g} kg"))
+            if missing_w:
+                ok = abs(got_p - want_p) <= 0.01 and got_w > 0
+                msg = (f"POC {got_p:g} 件 / {got_w:g} kg（AA定重自动带出），报表 {want_p:g} 件 / 重量未填"
+                       + ("，一致" if ok else "，POC 未自动带出重量"))
+            else:
+                ok = abs(got_p - want_p) <= 0.01 and abs(got_w - want_w) <= max(want_w * 0.02, 1.0)
+                msg = (f"POC {got_p:g} 件 / {got_w:g} kg（状态 {got['status']}），报表 {want_p:g} 件 / {want_w:g} kg"
+                       + ("，一致" if ok else f"，差 {got_p - want_p:+g} 件 / {got_w - want_w:+g} kg"))
             self.row_checks.append({"outcome": o, "ok": ok, "msg": msg, "got": got})
             self.log(f"    · {o.batch}：{msg}")
         return self.row_checks, ""

@@ -4334,9 +4334,17 @@ class AssistantApp:
         for i in self.tot_tree.get_children():
             self.tot_tree.delete(i)
 
+        def _nb(v):
+            return re.sub(r"\s+", "", str(v or "")).upper()
+
+        # AA/AAA 定重行报表漏填重量：报表重量记为 0，POC 会自动带出重量；合计重量比对时两边都剔除这些批号，
+        # 避免把“报表漏点重量”误报成总重量不符（件数仍全额参与核对）。
+        missing_batches = {_nb(x.get("batch_no")) for x in getattr(self, "rows", [])
+                           if core.is_fixed_missing_weight(x)}
+
         def agg(rows):
             pcs = round(sum(x["pieces"] or 0 for x in rows), 2)
-            wt = round(sum(x["weight"] or 0 for x in rows), 2)
+            wt = round(sum((x["weight"] or 0) for x in rows if not core.is_fixed_missing_weight(x)), 2)
             return pcs, wt
 
         poc = {}
@@ -4344,7 +4352,8 @@ class AssistantApp:
             k = d.get("kind")
             a = poc.setdefault(k, [0.0, 0.0])
             a[0] += d["pieces"] or 0
-            a[1] += d["weight"] or 0
+            if _nb(d.get("batch")) not in missing_batches:
+                a[1] += d["weight"] or 0
 
         def poc_agg(kinds):
             p = w = 0.0

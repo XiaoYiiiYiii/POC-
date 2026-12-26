@@ -1383,9 +1383,23 @@ def diff_balance(balance_rows, poc_stock: dict, tol_pieces: float = 0.01, tol_we
 
 
 def is_fixed_weight_grade(grade: str) -> bool:
-    """定重档（AA/AAA，含『试AA』写法）：重量按 件数×单件重 定重，补平不按表格结存覆写。"""
-    g = re.sub(r"\s+", "", str(grade or "")).upper().lstrip("试").rstrip("过")
+    """定重档（AA/AAA，含『试AA』『过AA』写法）：重量按 件数×单件重 定重，补平不按表格结存覆写。"""
+    g = re.sub(r"\s+", "", str(grade or "")).upper()
+    g = re.sub(r"^[试过]+|[试过]+$", "", g)
     return g in ("AA", "AAA")
+
+
+def is_fixed_missing_weight(row: dict) -> bool:
+    """定重档（AA/AAA）报表漏填重量（None/空/0）：允许只填件数，由 POC 按定重自动带出重量。"""
+    if not isinstance(row, dict) or not is_fixed_weight_grade(row.get("grade")):
+        return False
+    w = row.get("weight")
+    if w is None or str(w).strip() == "":
+        return True
+    try:
+        return float(str(w).replace(",", "").strip()) <= 0
+    except Exception:
+        return True
 
 
 def check_fixed_weight(balance_rows: list, poc_stock: dict, cfg: dict = None) -> list:
