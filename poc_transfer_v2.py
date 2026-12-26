@@ -407,12 +407,21 @@ class TransferV2(InboundV2):
         fixed_missing = core.is_fixed_missing_weight(item)
         self._fill_cell(row_no, "件数", item.get("pieces"), numeric=True)
         if fixed_missing:
-            # 调拨明细同为 POC 存货明细网格：AA/AAA 定重行报表漏填重量时只填件数，重量由 POC 自动带出
+            # 调拨明细同为 POC 存货明细网格：AA/AAA 定重行报表漏填重量时只填件数，重量由 POC 自动带出；
+            # 带不出来也不中止，继续录入，全部结束后统一提示人工补填。
             aw = self._wait_auto_weight(row_no, batch)
-            item["_auto_weight"] = round(aw, 2)
-            item["_weight_auto"] = True
-            self.log(f"    第{row_no + 1}行 报表重量未填（等级{grade}定重）：只填件数 {item.get('pieces')}，"
-                     f"POC 自动带出重量 {aw:.2f} kg → 采用")
+            if aw and aw > 0:
+                item["_auto_weight"] = round(aw, 2)
+                item["_weight_auto"] = True
+                self.log(f"    第{row_no + 1}行 报表重量未填（等级{grade}定重）：只填件数 {item.get('pieces')}，"
+                         f"POC 自动带出重量 {aw:.2f} kg → 采用")
+            else:
+                item["_weight_manual"] = True
+                self.manual_weight_batches.append({
+                    "row": item.get("row"), "batch": batch, "grade": grade,
+                    "pieces": item.get("pieces")})
+                self.log(f"    第{row_no + 1}行 报表重量未填（等级{grade}定重），POC 未自动带出重量 → "
+                         f"继续录入，记入待人工补填清单")
         else:
             self._fill_cell(row_no, "重量", item.get("weight"), numeric=True)
         # 备注：调拨明细没有备注列，按口径一律不填；单据头备注也不写
@@ -456,12 +465,15 @@ class TransferV2(InboundV2):
         want_p = float(item.get("pieces") or 0)
         want_w = float(item.get("weight") or 0)
         if core.is_fixed_missing_weight(item):
-            # 报表漏填重量的 AA/AAA 定重行：只核对件数 + POC 已自动带出重量 >0（不拿 0 去比）
-            ok = (pcs is not None and abs(pcs - want_p) < 0.01 and wgt is not None and wgt > 0)
-            self.log(f"    [复核] 件数 {pcs} / 重量 {wgt}（报表 {want_p:g} / 重量未填，AA定重自动带出）→ "
-                     f"{'一致' if ok else '不一致'}")
+            # 报表漏填重量的 AA/AAA 定重行：只核对件数；POC 自动带出重量>0 采用，未带出也不中止，收尾提示人工补
+            ok = (pcs is not None and abs(pcs - want_p) < 0.01)
+            if wgt and wgt > 0:
+                tail = "POC 自动带出重量，一致"
+            else:
+                tail = "POC 未自动带出重量，需人工补填（不中止）"
+            self.log(f"    [复核] 件数 {pcs} / 重量 {wgt}（报表 {want_p:g} / 重量未填，AA定重）→ {tail}")
             if not ok:
-                raise RuntimeError(f"提交后件数不符或 POC 未自动带出重量：POC {pcs}/{wgt}，报表 {want_p}/重量未填")
+                raise RuntimeError(f"提交后件数不符：POC {pcs}，报表 {want_p}")
             return
         ok = (pcs is not None and abs(pcs - want_p) < 0.01
               and wgt is not None and abs(wgt - want_w) <= max(want_w * 0.001, 0.01))
@@ -476,6 +488,7 @@ class TransferV2(InboundV2):
         out_wh = self.read_id(HEAD_IDS["outware"])
         ware = self.read_id(HEAD_IDS["ware"])
         problems = []
+        pending_weight = []
         if not user:
             problems.append("操作人为空")
         if not out_wh:
@@ -490,23 +503,29 @@ class TransferV2(InboundV2):
                 continue
             name = str((cols.get("存货名称") or {}).get("value") or "").strip()
             loc = str((cols.get("货位") or {}).get("value") or "").strip()
+            grade = str((cols.get("等级") or {}).get("value") or "").strip()
             pieces = self._num((cols.get("件数") or {}).get("value"))
             weight = self._num((cols.get("重量") or {}).get("value"))
             rows.append({"row": no, "batch": batch, "name": name, "pieces": pieces,
-                         "weight": weight, "location": loc})
+                         "weight": weight, "location": loc, "grade": grade})
             if not loc:
                 problems.append(f"批号 {batch} 货位为空（必须先选货位再保存/审核）")
             if pieces is None or pieces <= 0:
                 problems.append(f"批号 {batch} 件数={pieces}（应>0）")
             if weight is None or weight <= 0:
-                problems.append(f"批号 {batch} 重量={weight}（应>0）")
+                if core.is_fixed_weight_grade(grade):
+                    pending_weight.append({
+                        "row": no, "batch": batch, "grade": grade, "pieces": pieces})
+                else:
+                    problems.append(f"批号 {batch} 重量={weight}（应>0）")
             if not name:
                 problems.append(f"批号 {batch} 存货名称为空")
         if not rows:
             problems.append("单据里没有任何有效明细行")
         self.head.update({"operator": user, "out_warehouse": out_wh, "warehouse": ware})
         return {"ok": not problems, "problems": problems, "rows": rows,
-                "operator": user, "out_warehouse": out_wh, "warehouse": ware}
+                "operator": user, "out_warehouse": out_wh, "warehouse": ware,
+                "pending_weight": pending_weight}
 
     def _read_doc_no(self):
         return self.read_id(HEAD_IDS["code"])
@@ -555,9 +574,11 @@ class TransferV2(InboundV2):
                 self.row_checks.append({"outcome": o, "ok": False, "msg": "回读失败：件数/重量不可解析"})
                 continue
             if missing_w:
-                ok = abs(got_p - want_p) <= 0.01 and got_w > 0
+                ok = abs(got_p - want_p) <= 0.01
                 msg = (f"POC {got_p:g} 件 / {got_w:g} kg（AA定重自动带出），报表 {want_p:g} 件 / 重量未填"
-                       + ("，一致" if ok else "，POC 未自动带出重量"))
+                       + ("，一致" if ok else f"，件数差 {got_p - want_p:+g}"))
+                if ok and got_w <= 0:
+                    msg += "；⚠ POC 未自动带出重量，需人工补填重量"
             else:
                 ok = abs(got_p - want_p) <= 0.01 and abs(got_w - want_w) <= max(want_w * 0.02, 1.0)
                 msg = (f"POC {got_p:g} 件 / {got_w:g} kg（状态 {got['status']}），报表 {want_p:g} 件 / {want_w:g} kg"
@@ -576,6 +597,7 @@ class TransferV2(InboundV2):
             pass
         rows_all = list(rows or [])
         self.outcomes = [RowOutcome(r) for r in rows_all]
+        self.manual_weight_batches = []
         by_row = {id(o.row): o for o in self.outcomes}
         if self.preview_mode:
             self.log("=== 预演模式（只填不保存）：调拨入库完整开单/写表头/写明细/逐行回读，停在保存前；不保存、不审核、不生成单号 ===")
@@ -686,6 +708,7 @@ class TransferV2(InboundV2):
                 continue
 
             audit = self._call_quiet("保存前校验", self.audit_doc)
+            self._merge_pending_weight(audit)
             if not audit["ok"]:
                 self.log("  [校验不通过] 本单不保存、不审核：")
                 for p in audit["problems"]:

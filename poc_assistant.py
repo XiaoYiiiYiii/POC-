@@ -6681,6 +6681,7 @@ class AssistantApp:
                         return
         except Exception:
             pass
+        self._manual_weight_reminders = []
         self._begin_run_tracking(f"{title}")
         self._run_progress = None
         try:
@@ -6918,6 +6919,7 @@ class AssistantApp:
                 self._log("—— 第 2 步：调拨入库(转入) ——")
                 self._run_transfer(transfer_rows, date)
             self._log("—— 采购+调拨合并录入结束 ——")
+            self._notify_manual_weight_reminders()
         except Exception as e:
             import traceback
             self._log(f"合并录入出错: {type(e).__name__}: {e!r}\n{traceback.format_exc()}")
@@ -7007,8 +7009,11 @@ class AssistantApp:
         """预演结束提示：明确通过/不通过与报告路径；完整报告已写日志和 txt 文件。"""
         text = str(report_text or "")
         tail = text[-2500:] if len(text) > 2500 else text
-        body = (f"{'✔ 预演通过（逐行与总计全部一致，未保存、未审核、未生成单号）' if ok else '✘ 预演未通过（存在不一致，未保存、未审核、未生成单号）'}\n\n"
-                + tail + (f"\n\n报告文件：{path}" if path else ""))
+        manual = ("需人工补填重量" in text)
+        head = ("⚠ 预演完成（有 AA/AAA 定重行重量未带出，需人工补填；未保存、未审核、未生成单号）" if (ok and manual)
+                else ("✔ 预演通过（逐行与总计全部一致，未保存、未审核、未生成单号）" if ok
+                      else "✘ 预演未通过（存在不一致，未保存、未审核、未生成单号）"))
+        body = head + "\n\n" + tail + (f"\n\n报告文件：{path}" if path else "")
         def _show():
             if ok:
                 messagebox.showinfo(title, body)
@@ -7016,6 +7021,38 @@ class AssistantApp:
                 messagebox.showwarning(title, body)
         try:
             self._ui(_show)
+        except Exception:
+            pass
+
+    def _collect_manual_weight(self, runner, stage):
+        """收集 AA/AAA 定重报表漏填重量、POC 未自动带出的行；不中止流程，等全部入库结束后统一提示。"""
+        if not hasattr(self, "_manual_weight_reminders") or self._manual_weight_reminders is None:
+            self._manual_weight_reminders = []
+        try:
+            for x in getattr(runner, "manual_weight_batches", []) or []:
+                item = (stage, x.get("row"), str(x.get("batch") or "").strip(), x.get("pieces"))
+                if item not in self._manual_weight_reminders:
+                    self._manual_weight_reminders.append(item)
+        except Exception:
+            pass
+
+    def _notify_manual_weight_reminders(self):
+        """全部入库结束后提示哪些 AA/AAA 定重行 POC 没自动带出重量，需人工补填。"""
+        items = list(getattr(self, "_manual_weight_reminders", []) or [])
+        if not items:
+            return
+        lines = []
+        for stage, row, batch, pieces in items:
+            try:
+                pcs = f"{float(pieces):g} 件"
+            except Exception:
+                pcs = f"{pieces} 件"
+            lines.append(f"· {stage} 行{row if row not in (None, '') else '-'} 批号 {batch}（{pcs}）")
+        msg = ("以下 AA/AAA 定重行报表漏填重量，POC 填件数后没有自动带出重量；已继续录完，请人工补填重量：\n\n"
+               + "\n".join(lines))
+        self._log("  [需人工补填重量] " + "；".join(f"{b}（{p}件）" for _, _, b, p in items))
+        try:
+            self._ui(lambda: messagebox.showwarning("重量待人工补填", msg))
         except Exception:
             pass
 
@@ -7086,6 +7123,7 @@ class AssistantApp:
                                        save=(False if _pv else self.save_var.get()),
                                        approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
                                        doc_date=date)
+            self._collect_manual_weight(runner, "采购入库")
             if _pv:
                 self._log(runner.preview_report or "（预演无报告）")
                 self._log(f"采购入库预演结束：预演通过 {counts.get('预演通过', 0)}、预演不通过 {counts.get('预演不通过', 0)}、"
@@ -7107,6 +7145,8 @@ class AssistantApp:
             self._log(f"采购入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
                       f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
             self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
+            if not getattr(self, "_in_mixed_sub", False):
+                self._notify_manual_weight_reminders()
         except ListPageNotReadyError as e:
             self._log(f"[采购入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")
             self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
@@ -7225,6 +7265,7 @@ class AssistantApp:
                                        save=(False if _pv else self.save_var.get()),
                                        approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
                                        doc_date=date)
+            self._collect_manual_weight(runner, "调拨入库")
             if _pv:
                 self._log(runner.preview_report or "（预演无报告）")
                 self._log(f"调拨入库预演结束：预演通过 {counts.get('预演通过', 0)}、预演不通过 {counts.get('预演不通过', 0)}、"
@@ -7246,6 +7287,8 @@ class AssistantApp:
                 self.root.after(0, lambda: self._apply_record_marks(self.poc_details))
             self._log(f"调拨入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
                       f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
+            if not getattr(self, "_in_mixed_sub", False):
+                self._notify_manual_weight_reminders()
             self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
         except ListPageNotReadyError as e:
             self._log(f"[调拨入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")

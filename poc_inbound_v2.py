@@ -1848,12 +1848,21 @@ class InboundV2:
         fixed_missing = core.is_fixed_missing_weight(item)
         self._fill_cell(row_no, "件数", item.get("pieces"), numeric=True)
         if fixed_missing:
-            # AA/AAA 定重：报表漏填重量时不手填 0，填完件数由 POC 自动带出重量并回读确认
+            # AA/AAA 定重：报表漏填重量时不手填 0，填完件数由 POC 自动带出重量并回读确认；
+            # 带不出来也不中止，继续录入，全部结束后统一提示人工补填。
             aw = self._wait_auto_weight(row_no, item.get("batch_no") or batch)
-            item["_auto_weight"] = round(aw, 2)
-            item["_weight_auto"] = True
-            self.log(f"    第{row_no+1}行 报表重量未填（等级{grade}定重）：只填件数 {item.get('pieces')}，"
-                     f"POC 自动带出重量 {aw:.2f} kg → 采用")
+            if aw and aw > 0:
+                item["_auto_weight"] = round(aw, 2)
+                item["_weight_auto"] = True
+                self.log(f"    第{row_no+1}行 报表重量未填（等级{grade}定重）：只填件数 {item.get('pieces')}，"
+                         f"POC 自动带出重量 {aw:.2f} kg → 采用")
+            else:
+                item["_weight_manual"] = True
+                self.manual_weight_batches.append({
+                    "row": item.get("row"), "batch": batch, "grade": grade,
+                    "pieces": item.get("pieces")})
+                self.log(f"    第{row_no+1}行 报表重量未填（等级{grade}定重），POC 未自动带出重量 → "
+                         f"继续录入，记入待人工补填清单")
         else:
             self._fill_cell(row_no, "重量", item.get("weight"), numeric=True)
         # 明细备注：按当前口径一律不填（要恢复时把配置 fill_detail_remark 改 true）
@@ -1868,7 +1877,8 @@ class InboundV2:
         return True
 
     def _wait_auto_weight(self, row_no, batch=""):
-        """AA/AAA 定重行只填件数后，等 POC 自动带出重量并回读。返回 >0 的重量；超时抛错不落 0。"""
+        """AA/AAA 定重行只填件数后，等 POC 自动带出重量并回读。
+        返回 >0 的重量；超时仍未带出返回 0.0（不中止录入，收尾统一提示人工补填重量）。"""
         last = None
         for i in range(12):
             try:
@@ -1887,9 +1897,9 @@ class InboundV2:
                 except Exception:
                     pass
             self._sleep(0.35)
-        raise RuntimeError(
-            f"批号 {batch} 等级定重：已填件数但 POC 未自动带出重量（重量回读={last!r}），"
-            f"未手填 0，已中止本行请人工核对")
+        self.log(f"    [提示] 批号 {batch} 定重行填了件数但 POC 未自动带出重量（重量回读={last!r}），"
+                 f"不中止，继续录入，全部结束后提示人工补填")
+        return 0.0
 
     def _remark_is_luster(self, remark, item_name=""):
         """备注是不是“光泽”这种已经在存货名称里体现的信息（是则不必写进明细备注）。"""
@@ -2214,7 +2224,8 @@ class InboundV2:
         ]
         all_ok = True
         rep_p = rep_w = act_p = act_w = auto_w = 0.0
-        matched_n = auto_n = 0
+        matched_n = auto_n = manual_n = 0
+        manual_batches = []
         cmp_n = 0
         for i, item in enumerate(report_rows, 1):
             batch = str(item.get("batch_no") or "").strip()
@@ -2246,16 +2257,21 @@ class InboundV2:
             gw = float(got.get("weight") or 0)
             act_p += gp
             if missing_w:
-                # 报表漏填重量的 AA/AAA 定重行：不比对重量数值，只要求 POC 已自动带出 >0 的重量
-                ok = abs(gp - wp) <= 0.011 and gw > 0
+                # 报表漏填重量的 AA/AAA 定重行：只核对件数；POC 自动带出重量最好，带不出来也不中止，记入待人工补填
+                ok = abs(gp - wp) <= 0.011
                 if gw > 0:
                     auto_w += gw
                     auto_n += 1
+                    got_txt = f"{gp:g} 件 / {gw:.2f} kg（POC 自动带出）"
+                else:
+                    manual_n += 1
+                    manual_batches.append(batch)
+                    got_txt = f"{gp:g} 件 / 重量未带出（需人工补填）"
                 if not ok:
                     all_ok = False
                 lines.append(
                     f"第{i}行 批号 {batch}（等级 {grade}）｜报表值：{wp:g} 件 / 重量未填(AA定重) → "
-                    f"实填值：{gp:g} 件 / {gw:.2f} kg（POC 自动带出）→ 是否一致：{'是' if ok else '否'}")
+                    f"实填值：{got_txt} → 是否一致：{'是' if ok else '否'}")
             else:
                 act_w += gw
                 ok = abs(gp - wp) <= 0.011 and abs(gw - ww) <= max(0.011, abs(ww) * 0.001)
@@ -2283,12 +2299,20 @@ class InboundV2:
             lines.append(
                 f"定重自动带出重量：{auto_n} 行 / {auto_w:.2f} kg（报表漏填重量，只填件数，由 POC 自动带出并已回读>0，"
                 f"不计入报表重量合计比对）")
-        lines.append(f"结论：{'通过（逐行与总计全部一致，未保存）' if all_ok else '不通过（存在不一致，未保存）'}")
+        if manual_n:
+            lines.append(
+                f"⚠ 需人工补填重量：{manual_n} 行（{'、'.join(manual_batches)}）——报表漏填重量，POC 也未自动带出，"
+                f"已继续录完，请人工到 POC 补填重量")
+        concl = "通过（逐行与总计全部一致，未保存）" if all_ok else "不通过（存在不一致，未保存）"
+        if all_ok and manual_n:
+            concl = f"通过（件数/总计一致，未保存；另有 {manual_n} 行 AA/AAA 定重重量未带出，需人工补填）"
+        lines.append(f"结论：{concl}")
         return {"ok": bool(all_ok), "lines": lines, "text": "\n".join(lines),
                 "rows": len(report_rows), "actual_rows": len(actual),
                 "report_pieces": rep_p, "actual_pieces": act_p,
                 "report_weight": rep_w, "actual_weight": act_w,
-                "auto_weight": auto_w, "auto_rows": auto_n}
+                "auto_weight": auto_w, "auto_rows": auto_n,
+                "manual_weight_rows": manual_n, "manual_weight_batches": manual_batches}
 
     def _write_preview_report_file(self, label, text):
         try:
@@ -2305,6 +2329,7 @@ class InboundV2:
             return ""
 
     def _finish_preview(self, rows, audit, label, mark):
+        self._merge_pending_weight(audit)
         rep = self._build_preview_report(rows, audit, label)
         path = self._write_preview_report_file(label, rep["text"])
         rep["path"] = path
@@ -2334,6 +2359,7 @@ class InboundV2:
         vendor = u.read_value(self._field("供应商", doc))
         operator = u.read_value(self._field("操作人", doc))
         problems = []
+        pending_weight = []
         if not (vendor or "").strip():
             problems.append("供应商为空")
         if not (operator or "").strip():
@@ -2356,7 +2382,12 @@ class InboundV2:
             if pieces is None or pieces <= 0:
                 problems.append(f"批号 {batch} 件数={pieces}（应>0）")
             if weight is None or weight <= 0:
-                problems.append(f"批号 {batch} 重量={weight}（应>0）")
+                # AA/AAA 定重漏填重量：POC 未自动带出时也不中止/不拦单，记入待人工补填清单，收尾统一提示
+                if core.is_fixed_weight_grade(grade):
+                    pending_weight.append({
+                        "row": no, "batch": batch, "grade": grade, "pieces": pieces})
+                else:
+                    problems.append(f"批号 {batch} 重量={weight}（应>0）")
             if not (name or "").strip():
                 problems.append(f"批号 {batch} 存货名称为空")
             if name and (u.norm_name(name) == u.norm_name(vendor) or u.norm_name(name) == u.norm_name(operator)):
@@ -2364,7 +2395,7 @@ class InboundV2:
         if not rows:
             problems.append("单据里没有任何有效明细行")
         return {"ok": not problems, "problems": problems, "rows": rows,
-                "vendor": vendor, "operator": operator}
+                "vendor": vendor, "operator": operator, "pending_weight": pending_weight}
 
     @staticmethod
     def _num(v):
@@ -2423,6 +2454,7 @@ class InboundV2:
             rows_all.extend(rs)
         rows_all.extend(list(no_sup or []))
         self.outcomes = [RowOutcome(r) for r in rows_all]
+        self.manual_weight_batches = []   # AA/AAA 定重报表漏填重量且 POC 未自动带出：不中止，收尾统一提示人工补
         # 用 id(源行 dict) 做键，便于回填终态
         self._outcome_by_row = {id(o.row): o for o in self.outcomes}
         if self.preview_mode:
@@ -2555,6 +2587,7 @@ class InboundV2:
                 continue
 
             audit = self._call_quiet("保存前校验", self.audit_doc)
+            self._merge_pending_weight(audit)
             if not audit["ok"]:
                 self.log("  [校验不通过] 本单不保存、不审核：")
                 for p in audit["problems"]:
@@ -2653,6 +2686,20 @@ class InboundV2:
             return "品牌为空"
         return None
 
+    def _merge_pending_weight(self, audit):
+        """把保存前校验发现的 AA/AAA 重量未带出行并入待人工补填清单（去重）。"""
+        try:
+            have = {str(x.get("batch") or "").strip() for x in self.manual_weight_batches}
+            for x in (audit or {}).get("pending_weight") or []:
+                key = str(x.get("batch") or "").strip()
+                if key and key not in have:
+                    self.manual_weight_batches.append({
+                        "row": x.get("row"), "batch": x.get("batch"),
+                        "grade": x.get("grade"), "pieces": x.get("pieces")})
+                    have.add(key)
+        except Exception:
+            pass
+
     def _summary(self):
         counts = {RowOutcome.SUCCESS: 0, RowOutcome.DRAFT: 0, RowOutcome.SKIPPED: 0,
                   RowOutcome.FAILED: 0, RowOutcome.PREVIEW_PASS: 0, RowOutcome.PREVIEW_FAIL: 0}
@@ -2668,6 +2715,10 @@ class InboundV2:
             self.log(f"  成功 {counts[RowOutcome.SUCCESS]} / 已存草稿 {counts[RowOutcome.DRAFT]} / "
                      f"跳过 {counts[RowOutcome.SKIPPED]} / 失败 {counts[RowOutcome.FAILED]}，合计 {total} 行")
         self.log(f"  自动建档成功 {self.created_count} 条、失败 {self.create_failed} 条")
+        if getattr(self, "manual_weight_batches", None):
+            _mw = self.manual_weight_batches
+            self.log(f"  ⚠ 重量待人工补填 {len(_mw)} 行（AA/AAA 定重报表漏填重量，POC 未自动带出，已继续录完）："
+                     + "、".join(f"行{x.get('row')} {x.get('batch')}（{x.get('pieces')}件）" for x in _mw))
         for o in self.outcomes:
             self.log(f"    · 行 {o.row.get('row')} {o.batch}：{o.state}"
                      + (f"（{o.reason}）" if o.reason else "")
@@ -2761,9 +2812,11 @@ class InboundV2:
                 self.row_checks.append({"outcome": o, "ok": False, "msg": "回读失败：件数/重量不可解析"})
                 continue
             if missing_w:
-                ok = abs(got_p - want_p) <= 0.01 and got_w > 0
+                ok = abs(got_p - want_p) <= 0.01
                 msg = (f"POC {got_p:g} 件 / {got_w:g} kg（AA定重自动带出），报表 {want_p:g} 件 / 重量未填"
-                       + ("，一致" if ok else "，POC 未自动带出重量"))
+                       + ("，一致" if ok else f"，件数差 {got_p - want_p:+g}"))
+                if ok and got_w <= 0:
+                    msg += "；⚠ POC 未自动带出重量，需人工补填重量"
             else:
                 ok = abs(got_p - want_p) <= 0.01 and abs(got_w - want_w) <= max(want_w * 0.02, 1.0)
                 msg = (f"POC {got_p:g} 件 / {got_w:g} kg，报表 {want_p:g} 件 / {want_w:g} kg"
