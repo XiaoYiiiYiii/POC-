@@ -27,6 +27,15 @@ try:
 except Exception:
     _tb = None
 
+try:
+    from poc_runcontrol import StopTaskError
+except Exception:
+    class StopTaskError(BaseException):
+        """占位：poc_runcontrol 未加载时永不抛出，仅保证 except 子句合法。"""
+        def __init__(self, reason="用户急停（Esc）"):
+            super().__init__(reason)
+            self.reason = reason
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # 真实配置统一放 data/（git 忽略），缺失时从 config.example/ 自动生成
@@ -179,7 +188,9 @@ class AssistantApp:
         self.balance_rows = []
         self.poc_stock = {}
         # POC 已有单据明细缓存：优先复用当天本地落盘，启动不必重连 POC 逐条读取
-        self.poc_details = self._cached_details_for(__import__("datetime").date.today().isoformat())
+        _today_iso = __import__("datetime").date.today().isoformat()
+        self.poc_details = self._cached_details_for(_today_iso)
+        self._poc_details_date = _today_iso if self.poc_details else ""
         self.poc_read_ok = bool(self.poc_details)   # 是否已从 POC / 缓存拿到可信明细
         self.poc_read_error = ""
         self.poc_state = "unknown"      # unknown / ok / fail（fail 时禁止录入）
@@ -275,6 +286,24 @@ class AssistantApp:
         self._last_run_progress_text = ""
         self._watchdog_busy_text = ""
         self._last_wd_busy_log = ""
+        # ---- 运行控制（系统级全局热键 + 可恢复暂停/急停/单步）----
+        _hkcfg = dict(self.cfg.get("hotkeys") or {})
+        self.hk_pause_var = tk.StringVar(value=str(_hkcfg.get("pause") or "F9"))
+        self.hk_step_var = tk.StringVar(value=str(_hkcfg.get("step") or "F10"))
+        self.hk_stop_var = tk.StringVar(value=str(_hkcfg.get("stop") or "Escape"))
+        try:
+            import poc_runcontrol as _rc_mod
+            self._runcontrol_mod = _rc_mod
+            self.run_control = _rc_mod.RunControl(
+                log=self._log, ui=self._ui,
+                state_cb=self._on_runcontrol_state,
+                keys={"pause": self.hk_pause_var.get(),
+                      "step": self.hk_step_var.get(),
+                      "stop": self.hk_stop_var.get()})
+        except Exception as _e:
+            self._runcontrol_mod = None
+            self.run_control = None
+            self._log(f"[运行控制] 初始化失败：{_e}")
         self.log_retention_var = tk.StringVar(value=str(int(self.cfg.get("log_retention_days") or 30)))
         self.log_auto_clean_var = tk.BooleanVar(value=bool(self.cfg.get("log_auto_clean", True)))
         self.shot_retention_var = tk.StringVar(value=str(int(self.cfg.get("shot_retention_days") or 7)))
@@ -291,6 +320,11 @@ class AssistantApp:
         self._archive_rules_init = str(
             _ac.get("rules_text") or "规格=FDY -> FDY\n备注=FDY -> FDY")
         self.archive_rules_text = None
+        # ---- 品牌白名单 / 备注词库（可在设置页维护）----
+        self._brand_wl_init = "\n".join(self.cfg.get("brand_whitelist") or [])
+        self._brand_remark_init = "\n".join(self.cfg.get("brand_remark_keywords") or [])
+        self.brand_whitelist_text = None
+        self.brand_remark_text = None
         self.cache_usage_var = tk.StringVar(value="缓存占用：计算中…")
         self.cache_usage_lbl = None
         self._run_id = ""
@@ -834,10 +868,22 @@ class AssistantApp:
         tk.Label(r_auto, text="自动处理模态弹窗（保存确认/错误/审核警告）", bg=uik.CARD,
                  fg=uik.MUTED, font=uik.F(9)).pack(side="left")
         uik.Toggle(r_auto, self.wd_auto_dismiss_var).pack(side="right")
+        r_hk = tk.Frame(body4, bg=uik.CARD)
+        r_hk.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        tk.Label(r_hk, text="全局热键（F9 暂停/继续 · F10 单步 · Esc 急停，均可改）",
+                 bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(side="left", padx=(0, 8))
+        for lab, var in [("暂停/继续", self.hk_pause_var), ("单步", self.hk_step_var),
+                         ("急停", self.hk_stop_var)]:
+            _fr = tk.Frame(r_hk, bg=uik.CARD)
+            _fr.pack(side="left", padx=(0, 12))
+            tk.Label(_fr, text=lab, bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(
+                side="left", padx=(0, 4))
+            uik.make_entry(_fr, textvariable=var, width=10).pack(side="left")
         tk.Label(c4.inner,
                  text="默认 消息超时5000ms / 忙碌上限45秒 / 每2秒探测一次 / 连续3次才进入忙碌等待 / 恢复重试2次；"
                       "进程消失或窗口句柄失效才立即暂停，持续超上限仍无响应才判定真异常（暂停前先重新激活窗口并重连接口）。\n"
-                      "预演模式会自动放宽看门狗阈值（消息超时×1.5、忙碌等待×2.5、总超时×2）；正式模式仍按上面严格阈值判定。",
+                      "预演模式会自动放宽看门狗阈值（消息超时×1.5、忙碌等待×2.5、总超时×2）；正式模式仍按上面严格阈值判定。\n"
+                      "热键为系统级全局热键（运行期间任意窗口聚焦均生效）：F9 暂停/继续、F10 单步、Esc 急停（保留断点）。",
                  bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
                  justify="left").pack(anchor="w")
 
@@ -914,6 +960,40 @@ class AssistantApp:
                  bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=1000,
                  justify="left").pack(anchor="w")
 
+        # ⑦ 品牌白名单 / 备注词库
+        c7 = card_at(4, 0, "品牌白名单 / 备注词库",
+                     "品牌格命中备注词会剥离进备注列并推断品牌；白名单=供应商映射+红组+下面列表",
+                     colspan=2)
+        body7 = tk.Frame(c7.inner, bg=uik.CARD)
+        body7.pack(fill="x")
+        body7.grid_columnconfigure(0, weight=1)
+        body7.grid_columnconfigure(1, weight=1)
+        _w7 = tk.Frame(body7, bg=uik.CARD)
+        _w7.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        tk.Label(_w7, text="品牌白名单（每行一个，命中才直接采用；供应商映射/红组自动并入）",
+                 bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(anchor="w", pady=(0, 4))
+        self.brand_whitelist_text = tk.Text(
+            _w7, height=5, font=uik.F(9), bg=uik.INPUT_BG, fg=uik.TEXT,
+            relief="flat", bd=1, highlightthickness=0, insertbackground=uik.TEXT)
+        self.brand_whitelist_text.insert("1.0", self._brand_wl_init)
+        self.brand_whitelist_text.pack(fill="x", ipady=4)
+        _w7r = tk.Frame(body7, bg=uik.CARD)
+        _w7r.grid(row=0, column=1, sticky="ew")
+        tk.Label(_w7r, text="备注词库（每行一个；默认已含 不送了/停送/停供/停/缺货/暂无/取消 等）",
+                 bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(anchor="w", pady=(0, 4))
+        self.brand_remark_text = tk.Text(
+            _w7r, height=5, font=uik.F(9), bg=uik.INPUT_BG, fg=uik.TEXT,
+            relief="flat", bd=1, highlightthickness=0, insertbackground=uik.TEXT)
+        self.brand_remark_text.insert("1.0", self._brand_remark_init)
+        self.brand_remark_text.pack(fill="x", ipady=4)
+        tk.Label(c7.inner,
+                 text="品牌格（A 列）内容只命中白名单才直接采用；命中备注词（不送了/停送/取消等）会剥离到备注列、不当作品牌，"
+                      "并按其优先级推断品牌：①同批号 POC 历史品牌 ②光学特征+规格旦数接近度 ③无法唯一确定时弹候选让你选，绝不猜一个直接录。\n"
+                      "命中停供/取消类的行默认「不入库-待确认」，不自动剔除也不自动开单，等你确认「改品牌照常入库」或「整行取消」；"
+                      "所有剥离/推断/待确认动作都会写日志。",
+                 bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=1000,
+                 justify="left").pack(anchor="w", pady=(8, 0))
+
         self.set_status_var = tk.StringVar(value="")
         tk.Label(parent, textvariable=self.set_status_var, bg=uik.BG, fg=uik.SUCCESS,
                  font=uik.F(9)).pack(anchor="w", padx=4, pady=(0, 12))
@@ -981,6 +1061,18 @@ class AssistantApp:
         except Exception as e:
             messagebox.showwarning("提示", f"自动建档映射规则读取失败：{e}")
             return
+        brand_wl = []
+        brand_remark = []
+        try:
+            if self.brand_whitelist_text is not None:
+                brand_wl = [ln.strip() for ln in self.brand_whitelist_text.get("1.0", "end-1c").splitlines()
+                            if ln.strip()]
+            if self.brand_remark_text is not None:
+                brand_remark = [ln.strip() for ln in self.brand_remark_text.get("1.0", "end-1c").splitlines()
+                                if ln.strip()]
+        except Exception as e:
+            messagebox.showwarning("提示", f"品牌白名单/备注词库读取失败：{e}")
+            return
         try:
             wd_msg = int(float(self.wd_msg_timeout_var.get().strip() or "5000"))
             wd_busy = float(self.wd_busy_wait_var.get().strip() or "45")
@@ -993,6 +1085,17 @@ class AssistantApp:
         except Exception:
             messagebox.showwarning("提示", "看门狗参数不合法：消息超时 500~60000 毫秒；忙碌等待 5~300 秒；"
                                            "探测间隔 0.2~10 秒；连续探测 1~10 次；恢复重试 0~5 次。")
+            return
+        hk_pause = self.hk_pause_var.get().strip() or "F9"
+        hk_step = self.hk_step_var.get().strip() or "F10"
+        hk_stop = self.hk_stop_var.get().strip() or "Escape"
+        try:
+            import poc_runcontrol as _rc
+            for _kn, _ks in (("暂停", hk_pause), ("单步", hk_step), ("急停", hk_stop)):
+                _rc.parse_key(_ks)
+        except Exception as _he:
+            messagebox.showwarning("提示", f"热键设置不合法（{_he}）：支持 F1~F12、Esc、字母/数字，"
+                                          "可加 Ctrl/Alt/Shift/Win 组合。")
             return
         fo = dict(self.cfg.get("fixed_outbound") or {})
         fo.update({"operator": op, "receiver": rc, "max_rows_per_doc": mr})
@@ -1017,8 +1120,16 @@ class AssistantApp:
             "confirm_count": wd_cnt, "recover_retries": wd_retry,
             "auto_dismiss_popup": bool(self.wd_auto_dismiss_var.get()),
         }
+        self.cfg["hotkeys"] = {"pause": hk_pause, "step": hk_step, "stop": hk_stop}
+        self.cfg["brand_whitelist"] = brand_wl
+        self.cfg["brand_remark_keywords"] = brand_remark
         try:
             core.save_config(dict(self.cfg, sheet_name=""))
+            if getattr(self, "run_control", None) is not None:
+                try:
+                    self.run_control.update_keys({"pause": hk_pause, "step": hk_step, "stop": hk_stop})
+                except Exception:
+                    pass
             if self._adaptive_mod is not None:
                 self._adaptive_mod.AdaptiveTuner().set_settings(floor=floor, cap=cap, step=step, up_step=up_step)
             self.set_status_var.set(
@@ -1028,14 +1139,16 @@ class AssistantApp:
                 f"自动处理弹窗={'开' if self.cfg['watchdog']['auto_dismiss_popup'] else '关'}；"
                 f"自动清理={'开' if self.cfg['log_auto_clean'] else '关'}（日志{days}天/成功截图{shot_days}天/"
                 f"失败截图{fail_days}天/最近{keep_runs}次），上限{cache_limit:g}MB；"
-                f"自动建档默认小类={default_sub}，POY/FDY规则{len(archive_rules)}条")
+                f"自动建档默认小类={default_sub}，POY/FDY规则{len(archive_rules)}条；"
+                f"品牌白名单{len(brand_wl)}条/备注词库{len(brand_remark)}条")
             self._log(f"[助手设置] 已保存 操作人={op} 领用人={rc} 单张行数上限={mr}；"
                       f"自适应 下限={floor} 上限={cap} 步长={step} 失败加档={up_step}；"
                       f"看门狗 超时={wd_msg}ms 忙碌等待={wd_busy}s 探测间隔={wd_intv}s 连续探测={wd_cnt}次 "
                       f"恢复重试={wd_retry}次 自动处理弹窗={self.cfg['watchdog']['auto_dismiss_popup']}；"
                       f"自动清理={self.cfg['log_auto_clean']} 日志{days}天 成功截图{shot_days}天 "
                       f"失败截图{fail_days}天 保留最近{keep_runs}次 先归档={self.cfg['auto_archive_before_delete']} "
-                      f"上限={cache_limit}MB 自动建档默认小类={default_sub} 映射规则={len(archive_rules)}条")
+                      f"上限={cache_limit}MB 自动建档默认小类={default_sub} 映射规则={len(archive_rules)}条；"
+                      f"品牌白名单={brand_wl} 备注词库={brand_remark}")
             self._refresh_cache_usage()
         except Exception as e:
             messagebox.showerror("保存失败", f"配置写入失败：{e}")
@@ -1248,6 +1361,8 @@ class AssistantApp:
         self.tree.tag_configure("rec_ok", foreground=uik.MUTED)
         self.tree.tag_configure("rec_warn", foreground=uik.WARNING)
         self.tree.tag_configure("rec_fail", foreground=uik.DANGER)
+        self.tree.tag_configure("rec_afail", foreground="#B91C1C", background="#FEE2E2",
+                                font=uik.F(10, "bold"))
         self.tree.tag_configure("rec_pend", foreground=uik.WARNING)
         ysb = ttk.Scrollbar(listf, orient="vertical", command=self.tree.yview)
         xsb = ttk.Scrollbar(listf, orient="horizontal", command=self.tree.xview)
@@ -1740,7 +1855,8 @@ class AssistantApp:
                 return
         title = self.auto_dir.get()
         _, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
-        use_rows = [x for x in self.rows if x.get("kind") in kinds and x.get("record_state") != "已录"]
+        use_rows = [x for x in self.rows if x.get("kind") in kinds and x.get("record_state") != "已录"
+                    and x.get("brand_state") not in ("品牌待确认", "不入库-待确认", "不入库")]
         if not use_rows:
             messagebox.showinfo("提示", "所选类型没有待录入的明细。")
             return
@@ -3139,6 +3255,10 @@ class AssistantApp:
             self.cfg["_sheet_hit"] = read_cfg.get("_sheet_hit", True)
         self._tag_row_directions(all_rows)
         self._all_rows = list(all_rows or [])
+        try:
+            self._analyze_brands(self._all_rows, interactive=(trigger != "auto"))
+        except Exception as _be:
+            self._log(f"[品牌] 分析异常（已跳过，不影响读盘）：{type(_be).__name__}: {_be}")
         self._data_loaded = True
         meta = core.local_copy_status(self.cfg)
         if meta.get("source_path"):
@@ -3588,6 +3708,33 @@ class AssistantApp:
             return True
         return a.lstrip("试") == b.lstrip("试") or a.rstrip("过") == b.rstrip("过")
 
+    def _ledger_rec_valid(self, date, rec):
+        """台账记录能否用来跳过录入：必须带单号，且单号里的业务日期 == 当前业务日期。
+        跨日污染（例如今天批号指向昨天的单号）或读不出日期的记录一律不认。"""
+        if not isinstance(rec, dict):
+            return False
+        dno = str(rec.get("doc_no") or "").strip()
+        if not dno:
+            return False
+        if not date:
+            return True
+        try:
+            import poc_preflight as _pf
+            dd = _pf.doc_date_of(dno)
+        except Exception:
+            dd = ""
+        return bool(dd) and dd == date
+
+    def _ledger_drop_invalid(self, date, row, rec):
+        """清理跨日污染台账条目（只删该日期+批号+等级+方向的记录），避免下次再被误跳过。"""
+        try:
+            import poc_ledger
+            n = poc_ledger.drop(date, row.get("batch_no"), row.get("grade"), row.get("kind"))
+            self._log(f"[跨日保护] 台账记录单号 {rec.get('doc_no', '')} 与业务日期 {date} 不符"
+                      f"（批号 {row.get('batch_no', '')}），已忽略并清理 {n} 条")
+        except Exception:
+            pass
+
     def _fetch_poc_details(self, date="", keep_list=""):
         """连接 POC 只读遍历采购/调拨已有单据明细，返回明细列表（含 kind 标记）。
         传了 date 就只保留单号日期等于该业务日期的单据，避免把前一天的单据当今天核对；
@@ -3724,9 +3871,52 @@ class AssistantApp:
         if getattr(self, "poc_state", "") == "fail":
             self._log("[跳过标记] POC 未连通，不把任何行标成「新增」")
             return
+        try:
+            import poc_preflight as _pf
+            tdate_local = self._target_date()
+        except Exception:
+            _pf = None
+            tdate_local = ""
+        # 跨日保护 ①：内存里的 poc_details 带日期标记，切了业务日期页签后若仍放着前一天的
+        # 明细，整批丢弃（哪怕某些明细缺单号，也不能拿来标今天「已录」）。
+        pdate = getattr(self, "_poc_details_date", "")
+        if (details is getattr(self, "poc_details", None) and tdate_local and pdate
+                and pdate != tdate_local):
+            self._log(f"[跨日保护] 内存 POC 明细属于 {pdate}，当前业务日期 {tdate_local}；"
+                      f"已整批丢弃，不标已录、不写今日台账")
+            self.poc_details = []
+            details = []
         idx = {}
-        for d in details:
-            idx.setdefault(d["batch"], []).append(d)
+        dropped_other_day = 0
+        dropped_no_doc = 0
+        kept_details = []
+        for d in (details or []):
+            if not isinstance(d, dict):
+                continue
+            b = str(d.get("batch") or "").strip()
+            if not b:
+                continue
+            # 防跨日污染 ②：POC 明细必须带单号，且单号里的业务日期 == 当前业务日期；
+            # 缺单号或非当日的（前一天页签/旧缓存/回读缺字段）一律不认。
+            if tdate_local and _pf is not None:
+                dno = str(d.get("doc_no") or "").strip()
+                dd = _pf.doc_date_of(dno) if dno else ""
+                if not dno or not dd:
+                    dropped_no_doc += 1
+                    continue
+                if dd != tdate_local:
+                    dropped_other_day += 1
+                    continue
+            kept_details.append(d)
+            idx.setdefault(self._nb(b), []).append(d)
+        if dropped_other_day or dropped_no_doc:
+            self._log(f"[跨日保护] 忽略 {dropped_other_day + dropped_no_doc} 条无效/历史明细"
+                      f"（非 {tdate_local} {dropped_other_day} 条、缺单号 {dropped_no_doc} 条；"
+                      f"不写今日台账、不标已录）")
+        details = kept_details
+        if (dropped_other_day or dropped_no_doc) and getattr(self, "poc_details", None) is not None:
+            # 内存里也只保留属于当前业务日期的明细，避免旧明细反复参与核对/写台账
+            self.poc_details = kept_details
         for x in self.rows:
             if x["kind"] not in ("purchase", "transfer"):
                 x["record_state"] = "—"
@@ -3734,7 +3924,7 @@ class AssistantApp:
             kb = self._nb(x["batch_no"])
             kg = str(x.get("grade") or "").strip()
             hits = [d for d in idx.get(kb, [])
-                    if self._grade_eq_local(d["grade"], kg)
+                    if self._grade_eq_local(d.get("grade") or "", kg)
                     and (not d.get("kind") or d.get("kind") == x.get("kind"))]
             if not hits:
                 x["record_state"] = "新增"
@@ -3751,9 +3941,12 @@ class AssistantApp:
                 # 比对确认已录的，顺手写进当日台账，下次开程序不连 POC 也知道这条已入账
                 try:
                     import poc_ledger
-                    hit = next((h for h in hits if str(h.get("doc_no") or "").strip()), None)
+                    hit = next((h for h in hits
+                                if str(h.get("doc_no") or "").strip()
+                                and (_pf is None or not tdate_local
+                                     or _pf.doc_date_of(h.get("doc_no")) == tdate_local)), None)
                     if hit:
-                        poc_ledger.put(self._target_date(), x.get("batch_no"), x.get("grade"),
+                        poc_ledger.put(tdate_local or self._target_date(), x.get("batch_no"), x.get("grade"),
                                        hit.get("doc_no"), x.get("pieces"), x.get("weight"),
                                        x.get("kind"))
                         x["doc_no"] = str(hit.get("doc_no"))
@@ -3767,7 +3960,8 @@ class AssistantApp:
             hit = any(
                 self._nb(x["batch_no"]) == self._nb(d.get("batch"))
                 and self._grade_eq_local(d.get("grade"), str(x.get("grade") or ""))
-                for x in self.rows if x["kind"] == d.get("kind"))
+                and (not d.get("kind") or d.get("kind") == x.get("kind"))
+                for x in self.rows if x["kind"] in ("purchase", "transfer"))
             if not hit:
                 stale.append(d)
         self.stale_details = stale
@@ -3849,6 +4043,7 @@ class AssistantApp:
                     msg += "\n" + "\n".join(f"  · {b}：{m}" for b, m in bad)
                 self._log(msg)
                 self.poc_details = det
+                self._poc_details_date = self._target_date()
                 core.save_details_cache(det, date=self._target_date())
                 self._ui(lambda: self._apply_record_marks(det))
                 self._ui(lambda: messagebox.showinfo("清理完成", msg))
@@ -3884,6 +4079,7 @@ class AssistantApp:
                 date = self._target_date()
                 det = self._fetch_poc_details(date)
                 self.poc_details = det
+                self._poc_details_date = date
                 if not getattr(self, "poc_read_ok", False):
                     self.root.after(0, lambda: self._set_poc_fence(False))
                     if getattr(self, "poc_date_sync_failed", False):
@@ -3925,6 +4121,7 @@ class AssistantApp:
                 self._log(f"比对口径：业务日期 {date}（其余日期的单据不计入）")
                 det = self._fetch_poc_details(date)
                 self.poc_details = det
+                self._poc_details_date = date
                 if not getattr(self, "poc_read_ok", False):
                     self.root.after(0, lambda: self._set_poc_fence(False))
                     if getattr(self, "poc_date_sync_failed", False):
@@ -3955,6 +4152,7 @@ class AssistantApp:
         cur = self._cached_details_for(tdate)
         if cur:
             self.poc_details = cur
+            self._poc_details_date = tdate
             self._apply_record_marks(self.poc_details)
             self._set_poc_fence(True)
             _, saved = core.details_cache_meta()
@@ -4024,6 +4222,166 @@ class AssistantApp:
         except Exception as e:
             self._log(f"读取 POC 导出表失败: {e}")
             return False
+
+    def _analyze_brands(self, rows, interactive=False):
+        """品牌后处理（读取清单后对全量行调用一次）：
+        - 对 brand_unknown 行用 POC 历史推断品牌；
+        - 命中停供/取消词的行标记「不入库-待确认」（不自动剔除、不自动开单）；
+        - 推断唯一则直接采用并写日志；候选多/无法唯一则标「品牌待确认」等人工选。
+        全部动作写日志：原始单元格文字、剥离到哪、推断依据、最终品牌。"""
+        if not rows:
+            return
+        unknown = [x for x in rows if x.get("brand_unknown")]
+        if not unknown:
+            return
+        self._ensure_poc_stock()
+        st = getattr(self, "poc_stock", None) or {}
+        # 完整白名单 = 配置白名单 + POC 历史入库品牌全集（从导出表提取）
+        wl = set(core.brand_whitelist(self.cfg))
+        for v in st.values():
+            br = str(v.get("brand") or "").strip()
+            if br:
+                wl.add(br)
+        stop_kws = core.brand_stop_keywords(self.cfg)
+        for x in unknown:
+            raw = str(x.get("brand_raw") or "")
+            spec = str(x.get("spec") or "")
+            batch = str(x.get("batch_no") or "")
+            remark = str(x.get("remark") or "")
+            # 命中完整白名单（含历史入库品牌）的直接采用，不推断、不弹窗
+            if raw and any(k and k in raw for k in wl):
+                x["brand_unknown"] = False
+                x["brand_state"] = None
+                x["brand"] = raw
+                self._log(f"[品牌] 行{x.get('row')} 品牌「{raw}」命中历史入库品牌白名单，直接采用")
+                continue
+            is_stop = bool(x.get("brand_stop")) or any(k and k in raw for k in stop_kws)
+            infer_b, infer_src, infer_cands = (None, "无历史", [])
+            if st:
+                infer_b, infer_src, infer_cands = core.infer_brand_from_history(st, batch, spec, remark)
+            x["brand_infer_source"] = infer_src
+            x["brand_infer_candidates"] = list(infer_cands or [])
+            parts = [f"行{x.get('row')} 品牌格原文「{raw}」"]
+            if raw:
+                parts.append(f"已剥离进备注（备注=「{remark}」）")
+            if is_stop:
+                x["brand_state"] = "不入库-待确认"
+                x["brand_infer_brand"] = infer_b
+                parts.append(f"命中停供/取消词 → 默认不入库-待确认；推断品牌={infer_b or '待定'}，依据={infer_src}")
+            elif infer_b:
+                old = x.get("brand")
+                x["brand"] = infer_b
+                x["brand_inferred"] = True
+                x["brand_unknown"] = False
+                x["brand_state"] = None
+                sup, pend = core.supplier_for(self.cfg, infer_b)
+                if sup:
+                    x["supplier"] = sup
+                    x["supplier_pending"] = pend
+                    x["supplier_src"] = "品牌推断"
+                parts.append(f"推断依据={infer_src}，最终品牌={infer_b}（原沿用品牌={old or '空'}）")
+            else:
+                x["brand_state"] = "品牌待确认"
+                parts.append(f"无法唯一确定，候选={infer_cands}，待人工确认")
+            self._log("[品牌] " + "；".join(parts))
+        self._brand_pending = [x for x in rows if x.get("brand_state") in ("品牌待确认", "不入库-待确认")]
+        if self._brand_pending and interactive:
+            try:
+                self.root.after(150, self._prompt_brand_decisions)
+            except Exception:
+                pass
+
+    def _prompt_brand_decisions(self):
+        """主线程逐个弹窗处理品牌待确认/停供待确认行。"""
+        pend = [x for x in (getattr(self, "_brand_pending", None) or [])
+                if x.get("brand_state") in ("品牌待确认", "不入库-待确认")]
+        if not pend:
+            return
+        self._brand_pending = pend[1:]
+        self._brand_decide_one(pend[0])
+        try:
+            self._render()
+        except Exception:
+            pass
+        self.root.after(80, self._prompt_brand_decisions)
+
+    def _brand_decide_one(self, x):
+        row = x.get("row")
+        batch = x.get("batch_no")
+        spec = x.get("spec")
+        raw = x.get("brand_raw") or ""
+        infer = x.get("brand_infer_brand")
+        state = x.get("brand_state")
+        if state == "不入库-待确认":
+            msg = (f"行 {row}　批号 {batch}\n规格 {spec}\n"
+                   f"品牌格原文「{raw}」\n推断品牌：{infer or '无法推断'}\n\n"
+                   f"该行命中停供/取消词，默认不入库、不自动开单。请选择处理方式：")
+            ans = self._brand_choose("停供行处理", msg, [
+                ("改品牌照常入库", "inbound"), ("整行取消", "cancel"), ("暂不处理", "skip")])
+        else:  # 品牌待确认
+            cands = list(x.get("brand_infer_candidates") or [])
+            choices = [(b, b) for b in cands] + [("暂不处理", "skip")]
+            if not cands:
+                choices = [("暂不处理", "skip")]
+            msg = (f"行 {row}　批号 {batch}\n规格 {spec}\n"
+                   f"品牌格原文「{raw}」无法唯一确定，请选择品牌：")
+            ans = self._brand_choose("品牌待确认", msg, choices)
+        if ans == "skip" or ans is None:
+            return
+        if ans == "cancel":
+            x["brand_state"] = "不入库"
+            x["brand_cancelled"] = True
+            self._log(f"[品牌] 行{row} 批号 {batch}：用户确认整行取消，不参与录入")
+            return
+        # 采用品牌（停供改品牌 or 候选选择）
+        final = infer if state == "不入库-待确认" else ans
+        if final:
+            old = x.get("brand")
+            x["brand"] = final
+            x["brand_inferred"] = True
+            x["brand_unknown"] = False
+            x["brand_state"] = None
+            sup, pend = core.supplier_for(self.cfg, final)
+            if sup:
+                x["supplier"] = sup
+                x["supplier_pending"] = pend
+                x["supplier_src"] = "品牌人工确认"
+            self._log(f"[品牌] 行{row} 批号 {batch}：确认品牌={final}（原沿用品牌={old or '空'}）")
+
+    def _brand_choose(self, title, msg, choices):
+        """模态选择对话框：choices=[(label, value), ...]，返回 value；关闭窗口返回 None。"""
+        res = {"v": None}
+        top = tk.Toplevel(self.root)
+        top.title(title)
+        top.transient(self.root)
+        top.grab_set()
+        top.resizable(False, False)
+        frm = ttk.Frame(top, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=msg, wraplength=460, justify="left").pack(anchor="w", pady=(0, 12))
+        btns = ttk.Frame(frm)
+        btns.pack(anchor="e")
+
+        def pick(v):
+            res["v"] = v
+            top.destroy()
+
+        for lab, val in choices:
+            ttk.Button(btns, text=lab, command=lambda v=val: pick(v)).pack(side="left", padx=4)
+        top.protocol("WM_DELETE_WINDOW", lambda: pick(None))
+        top.update_idletasks()
+        try:
+            px = self.root.winfo_rootx()
+            py = self.root.winfo_rooty()
+            pw = self.root.winfo_width()
+            ph = self.root.winfo_height()
+            w = top.winfo_reqwidth()
+            h = top.winfo_reqheight()
+            top.geometry(f"+{px + max(0, (pw - w) // 2)}+{py + max(0, (ph - h) // 3)}")
+        except Exception:
+            pass
+        self.root.wait_window(top)
+        return res["v"]
 
     def _backfill_supplier(self):
         """按 POC 库存批号反查历史厂家，回填当前仍待核实的采购入库行；已识别的不覆盖。"""
@@ -4254,14 +4612,24 @@ class AssistantApp:
             "", "end", open=True, tags=("block",),
             text=f"{title}　·　{n} 条")
         for idx, x in enumerate(rows):
-            state = x.get("record_state", "") or ""
+            state = x.get("brand_state") or x.get("record_state", "") or ""
             tag = {"新增": "rec_new", "已录": "rec_ok", "待核对": "rec_warn",
-                   "核对失败": "rec_fail", "录入待确认": "rec_pend"}.get(state, "")
+                   "核对失败": "rec_fail", "录入待确认": "rec_pend",
+                   "建档失败": "rec_afail", "失败": "rec_fail", "暂停待录入": "rec_pend",
+                   "品牌待确认": "rec_warn", "不入库-待确认": "rec_pend",
+                   "不入库": "rec_fail"}.get(state, "")
             ztag = "zebra_odd" if idx % 2 else "zebra_even"
             tags = (tag, ztag) if tag else (ztag,)
+            remark_disp = x.get("remark", "")
+            if state == "建档失败":
+                af = x.get("failure_detail") if isinstance(x.get("failure_detail"), dict) else {}
+                shot = os.path.basename(str(af.get("screenshot") or x.get("failure_screenshot") or ""))
+                remark_disp = (f"建档失败｜步骤：{af.get('step') or '—'}｜实际页面：{af.get('page_title') or '空'}"
+                               f"｜实际分类：{af.get('category') or '空'}｜原因：{af.get('reason') or x.get('failure_reason') or ''}"
+                               f"｜截图：{shot or '无'}")
             self.tree.insert(parent, "end", tags=tags, values=(
                 x["row"], x["brand"], x["spec"], x["grade"], x["batch_no"],
-                x["pieces"], x["weight"], state, x["remark"], self._owner_text(x)))
+                x["pieces"], x["weight"], state, remark_disp, self._owner_text(x)))
 
     def _toggle_order(self):
         self.order_var.set("out_first" if self.order_var.get() == "in_first" else "in_first")
@@ -5633,6 +6001,10 @@ class AssistantApp:
         client.pause_check = wd.check
         client.health_check = client.pause_check
         client._watchdog = wd
+        # 运行控制：client 挂检查点，看门狗挂冻结计时（暂停/急停期间不累计无进展）
+        if getattr(self, "run_control", None) is not None:
+            client.run_control = self.run_control
+            self.run_control.bind_watchdog(wd)
         self._run_watchdog = wd
         self._log(f"[POC看门狗] 已启动：消息超时={wc['msg_timeout_ms']}ms 忙碌等待上限={wc['busy_wait_sec']:g}s "
                   f"探测间隔={wc['probe_interval_sec']:g}s 连续探测={wc['confirm_count']}次 "
@@ -5765,6 +6137,100 @@ class AssistantApp:
             self._run_watchdog = None
         except Exception:
             pass
+
+    # ---------- 运行控制（全局热键 / 可恢复暂停 / 急停 / 单步） ----------
+    def _on_runcontrol_state(self, state, reason, snap):
+        """运行控制状态变化回调（主线程）：更新窗口标题与状态栏（日志由 RunControl 写）。"""
+        base = "POC 出入库助手"
+        next_act = str((snap or {}).get("next_action") or "")
+        try:
+            if state == "paused":
+                self.root.title(f"⏸ 已{reason} — {base}")
+            elif state == "stop_pending":
+                self.root.title(f"⏹ 急停中… — {base}")
+            elif state == "step":
+                self.root.title(f"⏭ 单步 — {base}")
+            elif state == "running":
+                self.root.title(f"▶ 运行中 — {base}")
+            else:
+                self.root.title(base)
+        except Exception:
+            pass
+        try:
+            if state == "paused":
+                txt = f"⏸ 已{reason}；下一步：{next_act or '—'}（F9 继续 / Esc 急停）"
+            elif state == "stop_pending":
+                txt = "⏹ 急停请求中…（断点已保留）"
+            elif state == "step":
+                txt = f"⏭ 单步；下一步：{next_act or '—'}"
+            elif state == "running":
+                txt = self._last_run_progress_text or "▶ 运行中"
+            else:
+                txt = ""
+            self.poc_health_var.set(txt)
+        except Exception:
+            pass
+
+    def _begin_run_session(self):
+        if getattr(self, "run_control", None) is not None:
+            self.run_control.begin_session()
+
+    def _end_run_session(self):
+        if getattr(self, "run_control", None) is not None:
+            self.run_control.end_session()
+        try:
+            self.root.title("POC 出入库助手")
+        except Exception:
+            pass
+
+    def _wrap_run_session(self, fn):
+        def runner(*a, **kw):
+            self._begin_run_session()
+            try:
+                return fn(*a, **kw)
+            finally:
+                self._end_run_session()
+        return runner
+
+    def _handle_stop(self, e, runner, client, flow):
+        """急停收尾：关闭未保存窗体（不半途保存）→ 落盘断点 → 截图留证 → 还原界面。"""
+        self._log(f"[急停] {e.reason}；开始收尾（关闭未保存窗体 + 落盘断点 + 截图）…")
+        closed = False
+        if runner is not None:
+            try:
+                runner._close_discard()
+                closed = True
+            except Exception as ex:
+                self._log(f"[急停] 关闭未保存窗体失败（runner）：{ex}")
+        if not closed and client is not None:
+            try:
+                if getattr(client, "doc_hwnd", None):
+                    if hasattr(client, "discard_doc"):
+                        client.discard_doc()
+                    else:
+                        client._close_win(client.doc_hwnd)
+                    client.doc_hwnd = None
+                    closed = True
+            except Exception as ex:
+                self._log(f"[急停] 关闭未保存窗体失败（client）：{ex}")
+        shot = self._pause_shot(
+            getattr(runner, "_current_batch", "") or "急停", f"急停收尾：{e.reason}")
+        tp = getattr(self, "_run_progress", None)
+        if tp is not None:
+            try:
+                tp.mark_paused(f"用户急停：{e.reason}")
+            except Exception:
+                pass
+        self._last_run_progress_text = f"⏹ 已急停：{e.reason}；断点已保存，重启助手可续跑"
+        self._watchdog_busy_text = ""
+        self._ui(lambda t=self._last_run_progress_text: self.poc_health_var.set(t))
+        msg = (f"已急停并收尾：\n{e.reason}\n\n"
+               f"已关闭未保存窗体；断点进度已保存（已完成条目、当前条目、POC 会话状态）。\n"
+               f"重启助手后可从断点继续。")
+        if not closed:
+            msg += "\n\n⚠ 未保存窗体未能自动关闭，请人工检查 POC 并关闭该窗体。"
+        self._ui(lambda m=msg: messagebox.showwarning("已急停", m))
+        self._log(f"[急停] 收尾完成：关闭未保存窗体={'是' if closed else '否'}，截图={shot or '(无)'}")
 
     def _task_warehouse(self) -> str:
         """任务进度/续跑确认用的目标仓库（优先出库默认仓，其次入库配置仓库）。"""
@@ -6535,6 +7001,8 @@ class AssistantApp:
 
     # ---------- 录入 ----------
     def start_run(self):
+        retry_rows = getattr(self, "_pending_retry_rows", None)
+        self._pending_retry_rows = None
         try:
             self._resume_task_date = ""     # 全新开始录入，不沿用上次断点任务日期
         except Exception:
@@ -6554,8 +7022,20 @@ class AssistantApp:
         except ValueError:
             limit = 0
 
-        # 按下拉选的类型，从已读清单里挑对应行
+        # 按下拉选的类型，从已读清单里挑对应行；『只重跑失败条目』时只保留那几条失败行
         use_rows = [x for x in self.rows if x.get("kind") in kinds]
+        # 品牌待确认/不入库-待确认/整行取消的行：未经确认不得参与查重与录入
+        brand_blocked = [x for x in use_rows if x.get("brand_state") in ("品牌待确认", "不入库-待确认", "不入库")]
+        if brand_blocked:
+            self._log("[品牌] 跳过待确认/不入库行 " + "、".join(
+                f"行{x.get('row')} {x.get('batch_no')}" for x in brand_blocked) + "（先确认品牌或整行处理）")
+            use_rows = [x for x in use_rows if x not in brand_blocked]
+        if retry_rows:
+            _ids = {id(x) for x in retry_rows}
+            use_rows = [x for x in self.rows if id(x) in _ids]
+            if not use_rows:
+                messagebox.showinfo("提示", "失败条目已不在当前清单中（报表可能已刷新），请先重新读取清单。")
+                return
 
         # 入库类：录入前必须先核对 POC 已录明细（防重复建单）。
         # 启动/自动刷新不会自动连 POC，所以点了『开始录入』时如还没比对，先经用户确认后再连接比一次，
@@ -6572,6 +7052,8 @@ class AssistantApp:
                         "比对成功后自动继续本次录入？"):
                     return
                 self._log("[开始录入] 尚未完成 POC 比对，先连接 POC 比对已录明细，完成后自动继续录入…")
+                if retry_rows:
+                    self._pending_retry_rows = retry_rows
                 self.annotate_poc_records(on_done=self.start_run)
                 return
 
@@ -6584,6 +7066,10 @@ class AssistantApp:
                 # 台账必须按方向查：采购入库/调拨入库单不能把同批号的领用出库行误判为“已录”
                 rec = poc_ledger.get(tdate, x.get("batch_no"), x.get("grade"), x.get("kind"))
                 if rec and rec.get("doc_no"):
+                    if not self._ledger_rec_valid(tdate, rec):
+                        # 跨日污染的台账（单号日期不是今天）绝不能用来跳过今天的行，否则会漏录
+                        self._ledger_drop_invalid(tdate, x, rec)
+                        continue
                     x["record_state"] = "已录"
                     x["doc_no"] = rec["doc_no"]
                     booked.append(x)
@@ -6603,6 +7089,16 @@ class AssistantApp:
         if not use_rows:
             messagebox.showinfo("提示", "所选明细都已在 POC 录入，无需重复补录。")
             return
+        if retry_rows:
+            for x in use_rows:
+                x["record_state"] = "新增"
+                x["failure_reason"] = ""
+                x["failure_detail"] = None
+                x["failure_screenshot"] = ""
+            try:
+                self._render()
+            except Exception:
+                pass
 
         # 按类型分派：出库 / 采购入库 / 调拨入库 / 采购+调拨合并 各自一套写单流程
         if key not in ("outbound", "inbound_purchase", "inbound_transfer", "inbound_mixed"):
@@ -6658,11 +7154,17 @@ class AssistantApp:
             tip = (f"即将连接 POC 录入「{title}」{len(use_rows)} 条明细。\n"
                    f"录入模式={'预演模式（只填不保存，不点保存/审核/不生成单号）' if _pv else '正式模式'}，"
                    f"保存草稿={_save_rt}，审核={_approve_rt}。\n是否继续？")
-        if not messagebox.askyesno("确认", tip):
+        if getattr(self, "_auto_retry_confirm", False):
+            self._auto_retry_confirm = False
+            self._log(f"[只重跑失败条目] 自动确认：仅重跑 {len(use_rows)} 条（重跑前已查台账/POC，已入不重复开单）")
+        elif not messagebox.askyesno("确认", tip):
             return
 
         self.run_btn.configure(state="disabled")
         target_date = self._target_date()
+        self._last_run_key = key
+        self._last_run_title = title
+        self._last_run_date = target_date
         self._log(f"本次业务日期（按界面所选页签）：{target_date}")
         self._log(f"[录入模式] {'预演模式（只填不保存）' if _pv else '正式模式（默认保存草稿并勾选审核）'}")
         # 断点续跑：点「开始录入」先把每条拆成独立任务（批号/动作/件数/重量/仓库/日期）原子写入进度文件
@@ -6721,18 +7223,18 @@ class AssistantApp:
             self._log(f"[断点续跑] 写入进度文件失败（不影响本次执行）: {type(e).__name__}: {e}")
             self._run_progress = None
         if key == "inbound_mixed":
-            threading.Thread(target=self._com_thread(self._run_mixed, "合并录入"),
+            threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_mixed), "合并录入"),
                              args=(groups, no_sup, transfer_rows, target_date),
                              daemon=True).start()
         elif key == "inbound_purchase":
-            threading.Thread(target=self._com_thread(self._run_inbound, "采购录入"),
+            threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_inbound), "采购录入"),
                              args=(groups, no_sup, target_date),
                              daemon=True).start()
         elif key == "inbound_transfer":
-            threading.Thread(target=self._com_thread(self._run_transfer, "调拨录入"),
+            threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_transfer), "调拨录入"),
                              args=(use_rows, target_date), daemon=True).start()
         else:
-            threading.Thread(target=self._com_thread(self._run_outbound, "出库录入"),
+            threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_outbound), "出库录入"),
                              args=(use_rows,), daemon=True).start()
 
     # ---------- 业务日期 / 录入前复位 ----------
@@ -6808,6 +7310,7 @@ class AssistantApp:
                     self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
                 return
             self.poc_details = det
+            self._poc_details_date = date
             core.save_details_cache(det, date=date)
             self._apply_record_marks(det)
             self._log(f"POC 已录明细重新读取完成：{len(det)} 条")
@@ -6822,14 +7325,26 @@ class AssistantApp:
         for x in rows or []:
             rec = poc_ledger.get(date, x.get("batch_no"), x.get("grade"), x.get("kind"))
             if rec and rec.get("doc_no"):
-                x["record_state"] = "已录"
-                x["doc_no"] = rec["doc_no"]
-                self._log(f"  · 批号 {x.get('batch_no')}：台账已存在，跳过（单号 {rec['doc_no']}）")
-                continue
+                if not self._ledger_rec_valid(date, rec):
+                    self._ledger_drop_invalid(date, x, rec)
+                else:
+                    x["record_state"] = "已录"
+                    x["doc_no"] = rec["doc_no"]
+                    self._log(f"  · 批号 {x.get('batch_no')}：台账已存在，跳过（单号 {rec['doc_no']}）")
+                    continue
             hit = None
+            try:
+                import poc_preflight as _pf
+            except Exception:
+                _pf = None
             for d in getattr(self, "poc_details", []) or []:
                 if d.get("kind") != x.get("kind"):
                     continue
+                if date and _pf is not None:
+                    dd = _pf.doc_date_of(d.get("doc_no"))
+                    # 缺单号或非本业务日期的明细一律不认（前一天的数据不能用来跳过今天的行）
+                    if (not dd) or dd != date:
+                        continue
                 if self._nb(d.get("batch")) != self._nb(x.get("batch_no")):
                     continue
                 if not self._grade_eq_local(d.get("grade"), str(x.get("grade") or "")):
@@ -6854,10 +7369,26 @@ class AssistantApp:
                 st = getattr(o, "state", "")
                 dno = getattr(o, "doc_no", "") or ""
                 reason = getattr(o, "reason", "") or ""
-                if st == "失败":
+                if st == "建档失败":
+                    af = row.get("archive_failure") or {}
+                    shot = str(af.get("screenshot") or "").strip()
+                    row["record_state"] = "建档失败"
+                    row["failure_reason"] = reason or "建档失败"
+                    row["failure_screenshot"] = shot
+                    row["failure_detail"] = af
+                    self._log(f"  [建档失败] {row.get('batch_no', getattr(o, 'batch', ''))}：{reason}")
+                elif st == "暂停待录入":
+                    row["record_state"] = "暂停待录入"
+                    row["failure_reason"] = reason or "建档预检未通过，整批暂停"
+                elif st == "失败":
                     _shot = self._failure_shot(row.get("batch_no", getattr(o, "batch", "")), reason or "录入失败")
+                    if not _shot and row.get("failure_screenshot"):
+                        _shot = row.get("failure_screenshot")
                     if _shot:
                         reason = reason + (f"｜截图={os.path.basename(_shot)}" if reason else f"截图={os.path.basename(_shot)}")
+                    row["record_state"] = "失败"
+                    row["failure_reason"] = reason or "录入失败"
+                    row["failure_screenshot"] = _shot or ""
                     self._log(f"  [录入失败] {row.get('batch_no', getattr(o, 'batch', ''))}：{reason}")
                 if tp is None or tid is None:
                     continue
@@ -6868,10 +7399,14 @@ class AssistantApp:
                         tp.mark_existing(tid, dno)
                     else:
                         tp.mark_done(tid, doc_no=dno, note=f"跳过：{reason}")
-                elif st == "失败":
+                elif st in ("失败", "建档失败"):
                     tp.mark_failed(tid, reason or "录入失败")
         except Exception as e:
             self._log(f"[断点续跑] 回写采购/调拨任务状态失败: {type(e).__name__}: {e}")
+        try:
+            self._ui(lambda: self._render())
+        except Exception:
+            pass
 
     def _mark_dedupe_rows_done(self, rows):
         """去重阶段被标『已录』的行（台账/POC 已存在）写回进度：已完成（已存在单号）。"""
@@ -6896,9 +7431,20 @@ class AssistantApp:
             if chk.get("ok"):
                 row["record_state"] = "已录"
                 row["doc_no"] = getattr(o, "doc_no", "") or ""
-                poc_ledger.put(date, row.get("batch_no"), row.get("grade"),
-                               getattr(o, "doc_no", ""), row.get("pieces"),
-                               row.get("weight"), kind)
+                dno = str(getattr(o, "doc_no", "") or "").strip()
+                try:
+                    import poc_preflight as _pf
+                    dd = _pf.doc_date_of(dno) if dno else ""
+                except Exception:
+                    dd = ""
+                if date and (not dd or dd != date):
+                    # 单号日期与业务日期不符（或读不出）不写台账，避免把脏单号带进防重台账
+                    self._log(f"[跨日保护] 回读单号 {dno or '空'} 日期 {dd or '未知'} ≠ 业务日期 {date}，"
+                              f"批号 {row.get('batch_no', '')} 未写入台账")
+                else:
+                    poc_ledger.put(date, row.get("batch_no"), row.get("grade"),
+                                   dno, row.get("pieces"),
+                                   row.get("weight"), kind)
                 ok_n += 1
             else:
                 row["record_state"] = "录入待确认"
@@ -6910,16 +7456,37 @@ class AssistantApp:
     def _run_mixed(self, groups, no_sup, transfer_rows, date=""):
         """一张清单里既有采购入库又有调拨转入：先按供应商录采购单，再录调拨单。"""
         self._in_mixed_sub = True
+        self._stage_runner_inbound = None
+        self._stage_runner_transfer = None
         try:
             date = date or self._target_date()
+            _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+            res_in = None
+            res_tr = None
             if groups or no_sup:
                 self._log("—— 第 1 步：采购入库 ——")
-                self._run_inbound(groups, no_sup, date)
+                res_in = self._run_inbound(groups, no_sup, date)
+            if res_in == "stopped":
+                self._log("—— 采购+调拨合并录入：采购入库已急停，不继续调拨入库 ——")
+                return
+            if res_in == "blocked":
+                self._log("—— 采购+调拨合并录入：建档预检未通过，已暂停，不继续调拨入库 ——")
+                self._notify_manual_weight_reminders()
+                if not _pv:
+                    self._schedule_task_summary([getattr(self, "_stage_runner_inbound", None)],
+                                                getattr(self, "_last_run_key", "inbound_mixed"),
+                                                getattr(self, "_last_run_title", "采购+调拨入库（合并·默认）"), date)
+                return
             if transfer_rows:
                 self._log("—— 第 2 步：调拨入库(转入) ——")
-                self._run_transfer(transfer_rows, date)
+                res_tr = self._run_transfer(transfer_rows, date)
             self._log("—— 采购+调拨合并录入结束 ——")
             self._notify_manual_weight_reminders()
+            if not _pv:
+                self._schedule_task_summary(
+                    [getattr(self, "_stage_runner_inbound", None), getattr(self, "_stage_runner_transfer", None)],
+                    getattr(self, "_last_run_key", "inbound_mixed"),
+                    getattr(self, "_last_run_title", "采购+调拨入库（合并·默认）"), date)
         except Exception as e:
             import traceback
             self._log(f"合并录入出错: {type(e).__name__}: {e!r}\n{traceback.format_exc()}")
@@ -7056,9 +7623,159 @@ class AssistantApp:
         except Exception:
             pass
 
+    @staticmethod
+    def _outcome_totals(outcomes):
+        def agg(states):
+            n = 0
+            pcs = 0.0
+            wt = 0.0
+            for o in outcomes:
+                if o.state in states:
+                    n += 1
+                    pcs += float((o.row or {}).get("pieces") or 0)
+                    wt += float((o.row or {}).get("weight") or 0)
+            return n, pcs, wt
+        return agg
+
+    def _schedule_task_summary(self, runners, key, title, date):
+        """线程安全：任务结束回主线程弹结果汇总（成功/失败同样醒目，失败可一键只重跑失败条目）。"""
+        try:
+            runners = [r for r in (runners or []) if r is not None]
+            outcomes = []
+            for r in runners:
+                outcomes.extend(list(getattr(r, "outcomes", []) or []))
+            if not outcomes:
+                return
+            self.root.after(0, lambda: self._open_task_summary_window(outcomes, key, title, date))
+        except Exception as e:
+            self._log(f"[结果弹窗] 调度失败：{type(e).__name__}: {e}")
+
+    def _open_task_summary_window(self, outcomes, key, title, date):
+        """任务结束弹窗：大号同字号展示成功/失败条数、件数、重量；失败列明步骤/页面标题/分类/原因/截图；支持只重跑失败条目。"""
+        agg = self._outcome_totals(outcomes)
+        ok_n, ok_p, ok_w = agg(("成功", "已存草稿"))
+        fail_n, fail_p, fail_w = agg(("建档失败", "失败"))
+        pause_n, pause_p, pause_w = agg(("暂停待录入",))
+        skip_n, skip_p, skip_w = agg(("跳过",))
+        fail_items = []
+        for o in outcomes:
+            if o.state in ("建档失败", "失败", "暂停待录入"):
+                r = o.row or {}
+                af = r.get("archive_failure") if isinstance(r.get("archive_failure"), dict) else {}
+                fail_items.append({
+                    "row": o.row, "line": r.get("row"), "batch": o.batch,
+                    "grade": r.get("grade") or "", "pieces": r.get("pieces"), "weight": r.get("weight"),
+                    "state": o.state, "reason": o.reason or af.get("reason") or "",
+                    "step": af.get("step") or "", "page_title": af.get("page_title") or "",
+                    "category": af.get("category") or "",
+                    "screenshot": af.get("screenshot") or r.get("failure_screenshot") or "",
+                    "kind": r.get("kind") or "",
+                })
+        retry_rows = [it["row"] for it in fail_items if it.get("row") is not None]
+        # 日志同步写一份汇总，便于导出错误包对照
+        self._log("—— 任务结束汇总 ——")
+        self._log(f"  成功 {ok_n} 条 / {ok_p:.2f} 件 / {ok_w:.2f} kg；"
+                  f"失败 {fail_n} 条 / {fail_p:.2f} 件 / {fail_w:.2f} kg"
+                  + (f"；暂停待重试 {pause_n} 条 / {pause_p:.2f} 件 / {pause_w:.2f} kg" if pause_n else "")
+                  + (f"；跳过 {skip_n} 条 / {skip_p:.2f} 件 / {skip_w:.2f} kg" if skip_n else ""))
+        for it in fail_items:
+            self._log(f"    · 行{it['line']} {it['batch']} {it['state']}：{it['reason']}")
+        try:
+            win = tk.Toplevel(self.root)
+            win.title(f"录入结果 · {title}")
+            win.configure(bg="#FFFFFF")
+            win.geometry("860x620")
+            try:
+                win.transient(self.root)
+            except Exception:
+                pass
+            tk.Label(win, text=f"{date} · {title} · 录入完成", bg="#FFFFFF", fg=uik.TEXT,
+                     font=uik.F(14, "bold")).pack(anchor="w", padx=16, pady=(14, 8))
+            cards = tk.Frame(win, bg="#FFFFFF")
+            cards.pack(fill="x", padx=16, pady=(0, 10))
+            cards.grid_columnconfigure(0, weight=1, uniform="rescard")
+            cards.grid_columnconfigure(1, weight=1, uniform="rescard")
+
+            def _card(col, bg, border, head, fg, n, pcs, wt):
+                f = tk.Frame(cards, bg=bg, highlightthickness=2, highlightbackground=border)
+                f.grid(row=0, column=col, sticky="nsew", padx=(0, 8) if col == 0 else (8, 0))
+                tk.Label(f, text=head, bg=bg, fg=fg, font=uik.F(12, "bold")).pack(anchor="w", padx=14, pady=(10, 0))
+                tk.Label(f, text=f"{n} 条", bg=bg, fg=fg, font=("Microsoft YaHei UI", 24, "bold")).pack(anchor="w", padx=14)
+                tk.Label(f, text=f"{pcs:.2f} 件　/　{wt:.2f} kg", bg=bg, fg=fg,
+                         font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w", padx=14, pady=(0, 10))
+            _card(0, "#ECFDF5", "#10B981", "✔ 成功", "#047857", ok_n, ok_p, ok_w)
+            _card(1, "#FEF2F2", "#EF4444", "✘ 失败", "#B91C1C", fail_n, fail_p, fail_w)
+            if pause_n:
+                tk.Label(win, text=f"另有 {pause_n} 条因建档预检失败已暂停（{pause_p:.2f} 件 / {pause_w:.2f} kg），未开单，已列入下方重跑清单。",
+                         bg="#FFFBEB", fg="#B45309", font=uik.F(10, "bold"), anchor="w", padx=10, pady=4).pack(fill="x", padx=16, pady=(0, 8))
+            if skip_n:
+                tk.Label(win, text=f"跳过 {skip_n} 条（{skip_p:.2f} 件 / {skip_w:.2f} kg）：已存在/待补录等，不计入成功或失败。",
+                         bg="#F8FAFC", fg=uik.MUTED, font=uik.F(9), anchor="w").pack(fill="x", padx=16, pady=(0, 6))
+            tk.Label(win, text="失败条目及原因：", bg="#FFFFFF", fg=uik.TEXT,
+                     font=uik.F(11, "bold")).pack(anchor="w", padx=16)
+            box = tk.Frame(win, bg="#FFFFFF")
+            box.pack(fill="both", expand=True, padx=16, pady=(4, 8))
+            txt = tk.Text(box, height=8, wrap="word", font=uik.F(9), bg="#FFF7F7",
+                          fg="#7F1D1D", relief="flat", highlightthickness=1, highlightbackground="#FCA5A5")
+            sc = ttk.Scrollbar(box, orient="vertical", command=txt.yview)
+            txt.configure(yscrollcommand=sc.set)
+            txt.pack(side="left", fill="both", expand=True)
+            sc.pack(side="right", fill="y")
+            if not fail_items:
+                txt.insert("end", "无失败条目。\n")
+            for i, it in enumerate(fail_items, 1):
+                txt.insert("end", f"{i}. 行{it['line']} · {it['batch']}（{it['grade']}）· {it['state']} · "
+                                  f"{float(it['pieces'] or 0):g} 件 / {float(it['weight'] or 0):g} kg\n")
+                if it.get("step") or it.get("page_title") or it.get("category"):
+                    txt.insert("end", f"   失败步骤：{it.get('step') or '—'}｜实际页面标题：{it.get('page_title') or '空'}"
+                                      f"｜实际分类：{it.get('category') or '空'}\n")
+                txt.insert("end", f"   原因：{it.get('reason') or '未填写'}\n")
+                if it.get("screenshot"):
+                    txt.insert("end", f"   截图：{it['screenshot']}\n")
+                txt.insert("end", "\n")
+            txt.configure(state="disabled")
+            btns = tk.Frame(win, bg="#FFFFFF")
+            btns.pack(fill="x", padx=16, pady=(0, 14))
+            def _do_retry():
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                self._retry_failed_entries(retry_rows, key, title, date)
+            if retry_rows:
+                rb = uik.make_button(btns, f"只重跑失败条目（{len(retry_rows)} 条）", "primary", _do_retry)
+                rb.pack(side="left")
+            uik.make_button(btns, "关闭", "secondary.Outline", win.destroy).pack(side="right")
+        except Exception as e:
+            self._log(f"[结果弹窗] 打开失败：{type(e).__name__}: {e}")
+
+    def _retry_failed_entries(self, rows, key, title, date=""):
+        """结束报告一键补录：只重跑失败/暂停条目；start_run 会先查台账、再查 POC 已录，已入的不重复开单。"""
+        rows = [r for r in (rows or []) if r is not None]
+        if not rows:
+            messagebox.showinfo("提示", "没有失败条目需要重跑。")
+            return
+        self._log(f"[只重跑失败条目] 准备重跑 {len(rows)} 条（{title} {date}）：先查重，已入的不重复开单")
+        # 若当前录入类型与失败任务不一致，自动切回对应类型
+        try:
+            want_title = title
+            if want_title not in RECORD_TYPES:
+                for _t, (_k, _kinds) in RECORD_TYPES.items():
+                    if _k == key:
+                        want_title = _t
+                        break
+            if want_title in RECORD_TYPES and self.record_dir.get() != want_title:
+                self.record_dir.set(want_title)
+        except Exception:
+            pass
+        self._pending_retry_rows = list(rows)
+        self._auto_retry_confirm = True
+        self.start_run()
+
     # ---------- 采购入库 ----------
     def _run_inbound(self, groups, no_sup, date=""):
         runner = None
+        client = None
         _wd = None
         if not getattr(self, "_in_mixed_sub", False):
             self._begin_run_tracking("采购入库")
@@ -7119,6 +7836,7 @@ class AssistantApp:
 
             runner = InboundV2(client, self.cfg, self._log)
             runner.fail_shot_hook = self._failure_shot
+            self._stage_runner_inbound = runner
             counts, total = runner.run(groups, no_sup,
                                        save=(False if _pv else self.save_var.get()),
                                        approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
@@ -7133,6 +7851,15 @@ class AssistantApp:
                                     "采购入库 · 预演比对报告")
                 return
             self._mark_rows_from_outcomes(runner)
+            blocked = bool(getattr(runner, "preflight_result", None)
+                           and not runner.preflight_result.get("ok"))
+            if blocked:
+                self._log(f"采购入库已暂停：建档预检失败 {len(runner.preflight_result.get('failures') or [])} 个批号，"
+                          "未开单；请先确认失败清单，再点『只重跑失败条目』")
+                if not getattr(self, "_in_mixed_sub", False):
+                    self._schedule_task_summary([runner], getattr(self, "_last_run_key", "inbound_purchase"),
+                                                getattr(self, "_last_run_title", "采购入库"), date)
+                return "blocked"
             ok_rows = [o.row for o in runner.outcomes
                        if o.state in ("成功", "已存草稿")]
             self.root.after(0, lambda: self.promote_recorded(ok_rows, "purchase"))
@@ -7143,13 +7870,18 @@ class AssistantApp:
             self.root.after(0, lambda: self._apply_inbound_readback(runner, rr))
             self.root.after(0, lambda: self._apply_record_marks(self.poc_details))
             self._log(f"采购入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
-                      f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
+                      f"跳过 {counts['跳过']}、失败 {counts['失败']}、建档失败 {counts.get('建档失败', 0)}，共 {total} 行（与清单行数一致）")
             self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
             if not getattr(self, "_in_mixed_sub", False):
                 self._notify_manual_weight_reminders()
+                self._schedule_task_summary([runner], getattr(self, "_last_run_key", "inbound_purchase"),
+                                            getattr(self, "_last_run_title", "采购入库"), date)
         except ListPageNotReadyError as e:
             self._log(f"[采购入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")
             self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
+        except StopTaskError as e:
+            self._handle_stop(e, runner, client, "采购入库")
+            return "stopped"
         except Exception as e:
             import traceback
             _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
@@ -7172,6 +7904,9 @@ class AssistantApp:
             if x.get("pieces") is None or x.get("weight") is None:
                 continue
             rows.append({"kind": "purchase",
+                         "batch": x.get("batch") or "",
+                         "grade": x.get("grade") or "",
+                         "doc_no": x.get("doc_no") or "",
                          "pieces": float(x.get("pieces") or 0),
                          "weight": float(x.get("weight") or 0)})
         self.poc_details = [r for r in getattr(self, "poc_details", []) if r.get("kind") != "purchase"] + rows
@@ -7184,6 +7919,9 @@ class AssistantApp:
             if x.get("pieces") is None or x.get("weight") is None:
                 continue
             rows.append({"kind": "transfer",
+                         "batch": x.get("batch") or "",
+                         "grade": x.get("grade") or "",
+                         "doc_no": x.get("doc_no") or "",
                          "pieces": float(x.get("pieces") or 0),
                          "weight": float(x.get("weight") or 0)})
         self.poc_details = [r for r in getattr(self, "poc_details", []) if r.get("kind") != "transfer"] + rows
@@ -7196,6 +7934,9 @@ class AssistantApp:
             if d.get("pieces") is None or d.get("weight") is None:
                 continue
             rows.append({"kind": "transfer",
+                         "batch": d.get("batch") or "",
+                         "grade": d.get("grade") or "",
+                         "doc_no": d.get("doc_no") or "",
                          "pieces": float(d.get("pieces") or 0),
                          "weight": float(d.get("weight") or 0)})
         self.poc_details = [r for r in getattr(self, "poc_details", []) if r.get("kind") != "transfer"] + rows
@@ -7208,6 +7949,8 @@ class AssistantApp:
         保存前强校验（操作人/出库仓/目的仓/货位非空、件数>0、重量>0），保存审核后按单号回查。"""
         if not getattr(self, "_in_mixed_sub", False):
             self._begin_run_tracking("调拨入库")
+        runner = None
+        client = None
         _wd = None
         try:
             from poc_outbound import PocTransferClient, ANCHORS, ListPageNotReadyError
@@ -7261,6 +8004,7 @@ class AssistantApp:
 
             runner = TransferV2(client, self.cfg, self._log)
             runner.fail_shot_hook = self._failure_shot
+            self._stage_runner_transfer = runner
             counts, total = runner.run(rows,
                                        save=(False if _pv else self.save_var.get()),
                                        approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
@@ -7275,6 +8019,15 @@ class AssistantApp:
                                     "调拨入库 · 预演比对报告")
                 return
             self._mark_rows_from_outcomes(runner)
+            blocked = bool(getattr(runner, "preflight_result", None)
+                           and not runner.preflight_result.get("ok"))
+            if blocked:
+                self._log(f"调拨入库已暂停：建档预检失败 {len(runner.preflight_result.get('failures') or [])} 个批号，"
+                          "未开单；请先确认失败清单，再点『只重跑失败条目』")
+                if not getattr(self, "_in_mixed_sub", False):
+                    self._schedule_task_summary([runner], getattr(self, "_last_run_key", "inbound_transfer"),
+                                                getattr(self, "_last_run_title", "调拨入库(转入)"), date)
+                return "blocked"
             ok_rows = [o.row for o in runner.outcomes
                        if o.state in ("成功", "已存草稿")]
             self.root.after(0, lambda: self.promote_recorded(ok_rows, "transfer"))
@@ -7286,13 +8039,18 @@ class AssistantApp:
                 self.root.after(0, lambda: self._apply_transfer_readback_rows(rr))
                 self.root.after(0, lambda: self._apply_record_marks(self.poc_details))
             self._log(f"调拨入库结束：成功 {counts['成功']}、草稿 {counts['已存草稿']}、"
-                      f"跳过 {counts['跳过']}、失败 {counts['失败']}，共 {total} 行（与清单行数一致）")
+                      f"跳过 {counts['跳过']}、失败 {counts['失败']}、建档失败 {counts.get('建档失败', 0)}，共 {total} 行（与清单行数一致）")
             if not getattr(self, "_in_mixed_sub", False):
                 self._notify_manual_weight_reminders()
+                self._schedule_task_summary([runner], getattr(self, "_last_run_key", "inbound_transfer"),
+                                            getattr(self, "_last_run_title", "调拨入库(转入)"), date)
             self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
         except ListPageNotReadyError as e:
             self._log(f"[调拨入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")
             self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
+        except StopTaskError as e:
+            self._handle_stop(e, runner, client, "调拨入库")
+            return "stopped"
         except Exception as e:
             import traceback
             _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
@@ -7842,6 +8600,8 @@ class AssistantApp:
         except ListPageNotReadyError as e:
             self._log(f"[出库已中止] {e}；本次方向任务不再继续，不保存任何单据")
             self._ui(lambda m=str(e): messagebox.showwarning("出库列表页未就绪，已中止本次方向任务", m))
+        except StopTaskError as e:
+            self._handle_stop(e, None, client, "领用出库")
         except Exception as e:
             _pc = getattr(self._resume_mod, "PocPauseError", None) if self._resume_mod is not None else None
             if _pc is not None and isinstance(e, _pc):

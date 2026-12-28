@@ -120,6 +120,33 @@ def put(date: str, batch: str, grade: str, doc_no: str, pieces=0.0, weight=0.0,
     _save(data)
 
 
+def drop(date: str, batch: str, grade: str = "", kind: str = "") -> int:
+    """删除某业务日期+批号+等级+方向的一条台账记录（清理跨日污染），返回删除条数。"""
+    data = load()
+    rows = data.get("rows") or {}
+    nk = _norm_kind(kind)
+    base = _base_key(date, batch, grade)
+    removed = 0
+    for k in list(rows.keys()):
+        rec = rows[k]
+        if not isinstance(rec, dict):
+            continue
+        same_base = (k == base or k.startswith(base + "|"))
+        if not same_base:
+            # 键里日期/批号不同但记录字段一致（兼容旧写法）也清理
+            same_base = (_base_key(rec.get("date", ""), rec.get("batch", ""), rec.get("grade", "")) == base)
+        if not same_base:
+            continue
+        if nk and _norm_kind(rec.get("kind")) != nk:
+            continue
+        rows.pop(k, None)
+        removed += 1
+    if removed:
+        data["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _save(data)
+    return removed
+
+
 def put_many(date: str, items) -> int:
     """批量写入：items = [{batch, grade, doc_no, pieces, weight, kind}]。返回写入条数。"""
     n = 0

@@ -82,11 +82,17 @@ class AbortTaskError(RuntimeError):
     """同一原因连续失败 2 次：止损中止本次任务，不再盲试。"""
 
 
+class ArchiveNotReadyError(RuntimeError):
+    """建档预检/回读未通过：硬阻断，禁止带着档案缺口进入开单。"""
+
+
 class RowOutcome:
     SUCCESS = "成功"
     DRAFT = "已存草稿"
     SKIPPED = "跳过"
     FAILED = "失败"
+    ARCHIVE_FAILED = "建档失败"
+    PAUSED = "暂停待录入"
     PREVIEW_PASS = "预演通过"
     PREVIEW_FAIL = "预演不通过"
 
@@ -113,6 +119,13 @@ class InboundV2:
         self.archive_map = _load_json(ARCHIVE_FIELD_MAP_FILE, {})
         self.supplier_map = _load_json(SUPPLIER_MAP_FILE, {})
         self._archive_cache = {}
+        self._archive_verified = {}
+        self._archive_failure_by_key = {}
+        self.archive_failures = []
+        self._archive_failed_keys = set()
+        self._archive_ctx = {"step": "", "page_title": "", "category": ""}
+        self._last_archive_fail_shot = ""
+        self.preflight_result = None
         self.outcomes = []
         self.docnos = []
         self.readback = None
@@ -139,7 +152,8 @@ class InboundV2:
         self._current_batch = ""
 
     def _sleep(self, seconds):
-        """等待期间刷新看门狗心跳；预演模式使用 0.10~0.30s 自适应最小档。"""
+        """等待期间刷新看门狗心跳；预演模式使用 0.10~0.30s 自适应最小档。
+        分段 sleep 并在每小段检查暂停/急停/单步，保证从按键到停止 ≤1 秒（含盲等）。"""
         c = self.c
         touch = getattr(c, "_touch_progress", None)
         if callable(touch):
@@ -154,7 +168,16 @@ class InboundV2:
             except Exception:
                 d = 0.15
             d = max(0.10, min(0.30, d))
-        time.sleep(d)
+        rc = getattr(c, "run_control", None)
+        step = 0.08
+        end = time.time() + max(0.0, d)
+        while True:
+            if rc is not None:
+                rc.checkpoint()
+            remain = end - time.time()
+            if remain <= 0:
+                break
+            time.sleep(min(step, remain))
         hb = getattr(c, "_heartbeat", None)
         if callable(hb):
             try:
@@ -162,6 +185,16 @@ class InboundV2:
             except Exception as e:
                 if type(e).__name__ == "PocPauseError":
                     raise
+
+    def _rc_next(self, label):
+        """给运行控制设置「下一步将执行的动作名称」，暂停/单步时界面据此提示。"""
+        rc = getattr(self.c, "run_control", None)
+        if rc is not None:
+            try:
+                rc.set_next_action(label)
+            except Exception:
+                pass
+        return self
 
     @staticmethod
     def _fail_signature(text):
@@ -413,19 +446,111 @@ class InboundV2:
             return False
 
     # ---------- 批号/规格 自动建档（三页强制分类 + 统一校验 + 幂等）----------
-    def ensure_archive(self, item):
-        """POC 档案里没有该 规格+批号 时自动建档。返回 (状态, 说明, 命中行)。
+    @staticmethod
+    def _archive_key(item):
+        return (u.norm_name((item.get("spec") or "").strip()),
+                u.norm_name((item.get("batch_no") or "").strip()),
+                u.norm_name((item.get("grade") or "").strip()))
 
-        新流程强制走「规格配置 → 存货档案配置 → 存货明细配置」三页：
-        每页先校验标题与关键列，显式选择原料分类并回读；三页统一校验通过后才允许保存；
-        每页点添加前先按编号/名称搜索，已存在就跳过。"""
+    def is_archive_verified(self, item):
+        """只有建档/复用成功且三页回读校验通过的批号才允许进入开单。"""
+        key = self._archive_key(item)
+        v = self._archive_verified.get(key)
+        return bool(v and v.get("ok"))
+
+    def _record_archive_failure(self, item, exc):
+        key = self._archive_key(item)
+        self._archive_ctx_set()
+        rec = self._archive_failure_record(item, exc)
+        rec["key"] = key
+        if key not in self._archive_failed_keys:
+            self._archive_failed_keys.add(key)
+            self.archive_failures.append(rec)
+            self.create_failed += 1
+        self._archive_failure_by_key[key] = rec
+        return rec
+
+    def _verify_archive_readback(self, item, subclass):
+        """保存/复用后回读三页：分类均为原料（或原料→同一 POY/FDY 小类），且规格/档案/批次都可搜索到。"""
+        spec = (item.get("spec") or "").strip()
+        batch = (item.get("batch_no") or "").strip()
+        grade = (item.get("grade") or "").strip()
+        luster = self._luster_of((item.get("remark") or "").strip())
+        c = self.c
+        self._archive_ctx_set(step="建档后回读：打开存货基础资料配置", page_title="")
+        self._sleep(0.6)
+        cats = {}
+        for page in ("规格配置", "存货档案配置", "存货明细配置"):
+            self._archive_ctx_set(step=f"建档后回读：进入「{page}」")
+            w = self._cfg_goto_page(page)
+            self._cfg_verify_page(page, w)
+            cat = self._cfg_select_category(page, w, subclass)
+            cats[page] = cat
+            if page == "规格配置":
+                self._archive_ctx_set(step="建档后回读：规格配置搜索规格")
+                rows = self._cfg_search(w, spec)
+                hit = self._cfg_find_row(rows, {"规格": spec})
+                self._cfg_clear_search(w)
+                if not hit:
+                    raise RuntimeError(f"建档回读失败：规格配置搜索「{spec}」无结果")
+            elif page == "存货档案配置":
+                self._archive_ctx_set(step="建档后回读：存货档案配置搜索规格/档案")
+                rows = self._cfg_search(w, spec)
+                old = self._cfg_find_row(rows, {"规格": spec, "存货名称": luster})
+                self._cfg_clear_search(w)
+                if not old:
+                    raise RuntimeError(f"建档回读失败：存货档案配置搜索「{luster} {spec}」无结果")
+                code = str(old.get("存货分类") or old.get("分类") or "").strip()
+                want_code = {"POY": "200601", "FDY": "200602"}.get(subclass, "")
+                if code and want_code and not (code == want_code or code.startswith(want_code)
+                                               or u.norm_name(code) == u.norm_name(subclass)):
+                    raise RuntimeError(
+                        f"建档回读失败：存货档案分类为「{code}」，期望原料→{subclass}（{want_code}）")
+            else:
+                self._archive_ctx_set(step="建档后回读：存货明细配置搜索批号")
+                rows = self._cfg_search(w, batch)
+                crit = {"批次": batch}
+                if grade:
+                    crit["等级"] = grade
+                det = self._cfg_find_row(rows, crit)
+                self._cfg_clear_search(w)
+                if not det:
+                    raise RuntimeError(f"建档回读失败：存货明细配置搜索批号「{batch}/{grade}」无结果")
+        c1 = cats.get("规格配置", "")
+        c2 = cats.get("存货档案配置", "")
+        c3 = cats.get("存货明细配置", "")
+        if u.norm_name(c1) != u.norm_name("原料"):
+            raise RuntimeError(f"建档回读失败：规格配置分类「{c1 or '空'}」不是原料")
+        if u.norm_name(c2) != u.norm_name(subclass) or u.norm_name(c3) != u.norm_name(subclass):
+            raise RuntimeError(
+                f"建档回读失败：三页分类不一致（规格配置={c1 or '空'}，存货档案配置={c2 or '空'}，"
+                f"存货明细配置={c3 or '空'}，期望小类 {subclass}）")
+        ev = {"ok": True, "spec_category": c1, "archive_category": f"原料→{c2}",
+              "detail_category": f"原料→{c3}",
+              "spec_found": True, "archive_found": True, "detail_found": True}
+        self.log(f"  [建档回读通过] 批号 {batch}/{grade}：规格配置={c1}，存货档案配置=原料→{c2}，"
+                 f"存货明细配置=原料→{c3}；三页搜索均命中")
+        return ev
+
+    def ensure_archive(self, item):
+        """POC 档案里没有该 规格+批号 时自动建档，并在建档/复用后回读三页校验。
+        返回 (状态, 说明, 命中行)。只有状态 created/exists 且三页回读通过，才允许进入开单。"""
         spec = (item.get("spec") or "").strip()
         batch = (item.get("batch_no") or "").strip()
         grade = (item.get("grade") or "").strip().upper()
         brand = (item.get("brand") or "").strip()
         remark = (item.get("remark") or "").strip()
-        cache_key = (u.norm_name(spec), u.norm_name(batch))
+        cache_key = self._archive_key(item)
         if cache_key in self._archive_cache:
+            st0, why0, hit0 = self._archive_cache[cache_key]
+            if st0 in ("created", "exists") and not self.is_archive_verified(item):
+                # 缓存状态但尚未完成回读校验：补做回读校验
+                try:
+                    self._archive_verified[cache_key] = self._verify_archive_readback(item, self._archive_subclass(item))
+                except Exception as e:
+                    rec = self._record_archive_failure(item, e)
+                    self._archive_cache[cache_key] = ("failed", rec["summary"], None)
+                    return self._archive_cache[cache_key]
             return self._archive_cache[cache_key]
 
         luster = self._luster_of(remark)
@@ -441,19 +566,42 @@ class InboundV2:
             self.log(f"  [预演] {msg}")
             return self._archive_cache[cache_key]
 
-        self.log(f"  批号 {batch} 未在档案里，开始自动建档（存货档案 {luster} {spec}，分类 原料→{subclass}）…")
+        self.log(f"  批号 {batch} 检查/自动建档（存货档案 {luster} {spec}，分类 原料→{subclass}）…")
         self._archive_batch = batch
-        self._archive_subclass = subclass
+        self._archive_subclass_name = subclass
+        self._last_archive_fail_shot = ""
+        self._archive_ctx_set(step="准备自动建档", page_title="", category="")
+        # 建档期间临时关闭 PyAutoGUI 的“鼠标到屏幕角落即中断”保险：用户中途挪鼠标/碰角落
+        # 只是把当前这一批误判成建档失败，并不会停止后续批次；统一在 finally 恢复。
+        _pg = None
+        _failsafe_prev = True
+        try:
+            import pyautogui as _pg
+            _failsafe_prev = bool(getattr(_pg, "FAILSAFE", True))
+            _pg.FAILSAFE = False
+        except Exception:
+            _pg = None
         try:
             st = self._create_archive_flow(
                 spec=spec, batch=batch, grade=grade, brand=brand, luster=luster,
                 subclass=subclass, item=item, fields=fields, defaults=defaults)
+            if st not in ("exists", "created"):
+                raise RuntimeError(f"自动建档未返回有效结果({st})")
+            # 回读三页：分类均为原料/同一小类，且规格/档案/批次均搜索得到
+            self._archive_ctx_set(step="建档后三页回读校验")
+            ev = self._verify_archive_readback(item, subclass)
+            self._archive_verified[cache_key] = ev
         except Exception as e:
-            self._archive_cache[cache_key] = ("failed", f"建档失败：{type(e).__name__}: {e}", None)
-            self.create_failed += 1
-            self.log(f"  [建档失败] {batch}：{type(e).__name__}: {e}")
+            rec = self._record_archive_failure(item, e)
+            self._archive_cache[cache_key] = ("failed", rec["summary"], None)
+            self.log(f"  [建档失败] {batch}：{rec['summary']}")
             return self._archive_cache[cache_key]
         finally:
+            if _pg is not None:
+                try:
+                    _pg.FAILSAFE = _failsafe_prev
+                except Exception:
+                    pass
             # 关闭档案配置页并恢复被临时隐藏的单据窗，保证后续明细录入继续在同一张单据上
             try:
                 self.c._restore_docs_after_config(close_config=False, log=self.log)
@@ -461,16 +609,40 @@ class InboundV2:
                 self.log(f"  [提示] 恢复单据窗失败：{e}")
 
         if st == "exists":
-            self._archive_cache[cache_key] = ("exists", "档案已存在，跳过重复建档", None)
-            self.log(f"  建档幂等：批号 {batch} 的存货明细档案已存在，跳过新建")
-        elif st == "created":
-            self._archive_cache[cache_key] = ("created", "自动建档成功", None)
-            self.created_count += 1
-            self.log(f"  新建档案：规格 {spec} / 批号 {batch}，等级 {grade}，品牌 {brand}（已保存）")
+            self._archive_cache[cache_key] = ("exists", "档案已存在且回读校验通过，跳过重复建档", None)
+            self.log(f"  建档幂等：批号 {batch} 的存货明细档案已存在且回读通过，跳过新建")
         else:
-            self._archive_cache[cache_key] = ("failed", f"建档失败：未返回有效结果({st})", None)
-            self.create_failed += 1
+            self._archive_cache[cache_key] = ("created", "自动建档成功且三页回读校验通过", None)
+            self.created_count += 1
+            self.log(f"  新建档案：规格 {spec} / 批号 {batch}，等级 {grade}，品牌 {brand}（已保存并回读通过）")
         return self._archive_cache[cache_key]
+
+    def archive_preflight(self, rows):
+        """正式录入前预检：把全部待录行的新增批号集中起来统一建档并三页回读。
+        返回 {'ok': bool, 'failures': [...], 'checked': n, 'verified': n}。"""
+        uniq = []
+        seen = set()
+        for item in rows or []:
+            if not (item.get("batch_no") or "").strip():
+                continue
+            key = self._archive_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(item)
+        self.log(f"—— 录入前建档预检：待录 {len(rows or [])} 条，去重后 {len(uniq)} 个规格+批号+等级 ——")
+        for item in uniq:
+            self.ensure_archive(item)
+        failures = list(self.archive_failures)
+        verified = sum(1 for item in uniq if self.is_archive_verified(item))
+        res = {"ok": not failures, "failures": failures, "checked": len(uniq), "verified": verified}
+        self.preflight_result = res
+        if failures:
+            self.log(f"  [建档预检未通过] 失败 {len(failures)} 个批号，暂停开单："
+                     + "；".join(f"{f.get('batch')}（{f.get('step')}）" for f in failures))
+        else:
+            self.log(f"  [建档预检通过] {verified}/{len(uniq)} 个批号已完成建档/复用并通过三页回读")
+        return res
 
     def _luster_of(self, remark):
         m = self.archive_map.get("luster_by_remark", {})
@@ -507,6 +679,7 @@ class InboundV2:
         return default
 
     def _archive_shot(self, tag):
+        """截建档过程/失败截图，返回实际路径（供失败清单/报告引用）。"""
         batch = getattr(self, "_archive_batch", "")
         day = datetime.date.today().isoformat()
         d = os.path.join(HERE, "_poc_data", "screenshots", "archive", day)
@@ -524,13 +697,65 @@ class InboundV2:
             return ""
 
     def _archive_fail_shot(self, reason):
-        self._archive_shot("失败")
+        shot = self._archive_shot("失败")
         hook = getattr(self, "fail_shot_hook", None)
         if callable(hook):
             try:
-                hook(getattr(self, "_archive_batch", ""), reason)
+                hp = hook(getattr(self, "_archive_batch", ""), reason)
+                if hp:
+                    shot = hp
             except Exception:
                 pass
+        if shot:
+            self._last_archive_fail_shot = shot
+        return shot
+
+    def _archive_ctx_set(self, step=None, page_title=None, category=None):
+        ctx = self._archive_ctx
+        if step is not None:
+            ctx["step"] = str(step or "")
+        if page_title is not None:
+            ctx["page_title"] = str(page_title or "")
+        if category is not None:
+            ctx["category"] = str(category or "")
+        return ctx
+
+    def _archive_ctx_actual(self):
+        """尽量读取当前实际页面标题与当前实际分类，失败时保留流程中已回读到的值。"""
+        title, cat = "", ""
+        try:
+            w = self._cfg_win()
+            if w is not None:
+                title = self._cfg_page_title(w) or ""
+                if not cat:
+                    lbl = "存货类型" if "规格配置" in title else "存货分类"
+                    try:
+                        cat = (self._cfg_read_field(w, lbl) or "").strip()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return title, cat
+
+    def _archive_failure_record(self, item, exc):
+        batch = (item.get("batch_no") or "").strip()
+        grade = (item.get("grade") or "").strip()
+        ctx = self._archive_ctx
+        title, cat = self._archive_ctx_actual()
+        title = title or ctx.get("page_title") or ""
+        cat = cat or ctx.get("category") or ""
+        step = ctx.get("step") or "自动建档"
+        reason = str(exc) or type(exc).__name__
+        shot = self._last_archive_fail_shot or self._archive_fail_shot(f"建档失败：{reason}")
+        summary = (f"建档失败（步骤：{step}）｜原因：{reason}｜实际页面标题：{title or '空'}"
+                   f"｜实际分类：{cat or '空'}｜截图：{shot or '无'}")
+        return {
+            "row": item.get("row"), "batch": batch, "grade": grade,
+            "spec": item.get("spec"), "brand": item.get("brand"),
+            "pieces": item.get("pieces"), "weight": item.get("weight"),
+            "step": step, "page_title": title, "category": cat,
+            "reason": reason, "screenshot": shot, "summary": summary,
+        }
 
     def _cfg_win(self):
         w = self.c._find_non_main_child("存货基础资料配置")
@@ -566,12 +791,80 @@ class InboundV2:
         walk(w)
         return vals[0] if vals else ""
 
+    def _cfg_dismiss_unexpected_box(self):
+        """POC 偶发自绘错误提示框（如『未将对象引用设置到对象的实例。』，只有『确定』）：
+        读出文字并点掉，避免它挡住页面切换；返回文字（无弹框返回空串）。"""
+        try:
+            import win32gui
+            import win32process
+            pid = self.c.main.ProcessId
+            main_h = self.c.main.NativeWindowHandle
+            cands = []
+
+            def cb(h, _):
+                try:
+                    _, p = win32process.GetWindowThreadProcessId(h)
+                    if p != pid or h == main_h or not win32gui.IsWindowVisible(h):
+                        return
+                    r = win32gui.GetWindowRect(h)
+                    if r[2] - r[0] < 120 or r[3] - r[1] < 60 or r[2] - r[0] > 1000 or r[3] - r[1] > 600:
+                        return
+                    cands.append(h)
+                except Exception:
+                    pass
+            win32gui.EnumWindows(cb, None)
+            for h in cands:
+                w = ua.ControlFromHandle(h)
+                try:
+                    btn = w.ButtonControl(searchDepth=8, Name="确定")
+                    if not btn.Exists(0.2):
+                        continue
+                    texts = []
+
+                    def walk(x, d=0):
+                        if d > 8:
+                            return
+                        try:
+                            if x.ControlTypeName in ("TextControl", "StaticControl") and (x.Name or "").strip():
+                                texts.append((x.Name or "").strip())
+                            for ch in x.GetChildren():
+                                walk(ch, d + 1)
+                        except Exception:
+                            pass
+                    walk(w)
+                    msg = " ".join(t for t in texts if t not in ("确定", "取消"))[:200]
+                    r = btn.BoundingRectangle
+                    if r.right > r.left:
+                        pyautogui.click(r.xcenter(), r.ycenter())
+                        self._sleep(0.5)
+                        self.log(f"  [建档] 已关闭 POC 意外提示框：{msg or '（无文字）'}")
+                        return msg or "（无文字）"
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return ""
+
     def _cfg_goto_page(self, page):
+        self._archive_ctx_set(step=f"进入「{page}」页", page_title="")
+        # 用户中途点开日志/缓存目录/其他软件会抢走前台；每次切页前先把 POC 主窗拉回前台，
+        # 否则下面按坐标点左侧菜单会落到别的窗口上（表现为“标题没切过去/一直是存货档案页”）
+        try:
+            self.c._force_front(self.c.main.NativeWindowHandle, maximize=True)
+        except Exception:
+            pass
         w = self._cfg_win()
         if w is None:
             msg = "「存货基础资料配置」窗口未打开，无法进入「%s」" % page
             self._archive_fail_shot(msg)
             raise RuntimeError(msg)
+        # 配置窗可能被列表/单据页签盖住：先切回配置页签，保证接下来点击左侧菜单落在配置页上
+        try:
+            self.c._activate_mdi_child(w)
+        except Exception:
+            pass
+        self._sleep(0.3)
+        box_msg = self._cfg_dismiss_unexpected_box()
         item = None
         try:
             item = w.ListItemControl(searchDepth=12, Name=page)
@@ -584,21 +877,40 @@ class InboundV2:
             self._archive_fail_shot(msg)
             raise RuntimeError(msg)
         r = item.BoundingRectangle
-        self.log(f"  [建档] 切换左侧菜单 → {page}")
-        pyautogui.click(r.xcenter(), r.ycenter())
-        self._sleep(1.2)
-        w = self._cfg_win()
-        title = self._cfg_page_title(w)
         expect = f"基础资料配置--({page})"
-        if u.norm(title) != u.norm(expect):
-            self._sleep(0.8)
+        title = ""
+        for attempt in (1, 2):
+            if attempt == 2:
+                # 首次点击没切过去，多半是 POC 又被用户其它窗口（豆包/浏览器等）抢走前台；
+                # 重试前重新把 POC 主窗拉到前台，并按当前窗口重新取左侧菜单坐标，避免点到别窗。
+                try:
+                    self.c._force_front(self.c.main.NativeWindowHandle, maximize=True)
+                    self._sleep(0.5)
+                    w = self._cfg_win() or w
+                    self.c._activate_mdi_child(w)
+                    item2 = w.ListItemControl(searchDepth=12, Name=page)
+                    if item2 is not None and item2.Exists(1.0):
+                        item = item2
+                        r = item.BoundingRectangle
+                except Exception:
+                    pass
+            self.log(f"  [建档] 切换左侧菜单 → {page}" + ("（重试）" if attempt == 2 else ""))
+            pyautogui.click(r.xcenter(), r.ycenter())
+            self._sleep(1.4)
+            w = self._cfg_win() or w
             title = self._cfg_page_title(w)
-        if u.norm(title) != u.norm(expect):
-            msg = f"页面标题校验失败：期望「{expect}」，实际读到的标题「{title or '空'}」"
-            self._archive_fail_shot(msg)
-            raise RuntimeError(msg)
-        self.log(f"  [建档] 页面标题确认：{title}")
-        return w
+            self._archive_ctx_set(page_title=title)
+            if u.norm(title) == u.norm(expect):
+                self.log(f"  [建档] 页面标题确认：{title}")
+                return w
+            # 标题没切过去：可能被 POC 意外提示框挡住，先读出来关掉再试一次
+            box_msg = self._cfg_dismiss_unexpected_box() or box_msg
+            self._sleep(0.5)
+        self._archive_ctx_set(page_title=title)
+        extra = f"；POC 弹出提示：{box_msg}" if box_msg else ""
+        msg = f"页面标题校验失败：期望「{expect}」，实际读到的标题「{title or '空'}」{extra}"
+        self._archive_fail_shot(msg)
+        raise RuntimeError(msg)
 
     def _cfg_headers(self, w):
         cols = set()
@@ -668,6 +980,15 @@ class InboundV2:
         return texts
 
     def _cfg_verify_page(self, page, w):
+        done = getattr(self, "_archive_page_verified", None)
+        if done is None:
+            done = set()
+            self._archive_page_verified = done
+        if page in done:
+            # 同一次运行内页面结构不会变；每批都重扫整棵 UIA 树要 15 秒，改为只校验一次
+            self.log(f"  [建档] 页面关键列已校验过（{page}），本次运行跳过重复扫描")
+            return
+        self._archive_ctx_set(step=f"「{page}」校验页面关键列", page_title=self._cfg_page_title(w))
         headers = self._cfg_headers(w)
         texts = self._cfg_texts(w)
         problems = []
@@ -698,6 +1019,7 @@ class InboundV2:
             msg = f"页面校验失败（{page}）：" + "；".join(problems)
             self._archive_fail_shot(msg)
             raise RuntimeError(msg)
+        done.add(page)
         self.log(f"  [建档] 页面关键列校验通过（{page}）：" + "、".join(sorted(list(headers))[:14]))
 
     def _cfg_read_field(self, w, label):
@@ -774,12 +1096,17 @@ class InboundV2:
             self._sleep(0.35)
         return ok
 
-    def _cfg_combo_pick(self, root, label, target, parent=None, code=None):
+    def _cfg_combo_pick(self, root, label, target, parent=None, code=None, quiet=False):
         import pyautogui as pg
+        try:
+            self.c._force_front(self.c.main.NativeWindowHandle, maximize=True)
+        except Exception:
+            pass
         field = u.field_control(root, label, timeout=2.0)
         if field is None:
             msg = f"页面找不到分类字段「{label}」"
-            self._archive_fail_shot(msg)
+            if not quiet:
+                self._archive_fail_shot(msg)
             raise RuntimeError(msg)
         fr = field.BoundingRectangle
         # 可编辑树形下拉：直接按节点名称键入并回车，再打开下拉复核上级节点与缩进
@@ -811,6 +1138,19 @@ class InboundV2:
             except Exception as e:
                 self.log(f"  [建档提示] 字段「{label}」键入选择失败，改用下拉查找：{type(e).__name__}: {e}")
         for attempt in range(2):
+            if attempt == 1:
+                # 下拉没弹出来，多半是 POC 前台又被别的窗口抢走；重试前重新拉回前台并重取字段坐标
+                try:
+                    self.c._force_front(self.c.main.NativeWindowHandle, maximize=True)
+                    self._sleep(0.5)
+                    field = u.field_control(root, label, timeout=2.0)
+                    if field is None:
+                        raise RuntimeError(f"页面找不到分类字段「{label}」")
+                    fr = field.BoundingRectangle
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
             pg.click(fr.right - 6, (fr.top + fr.bottom) // 2)
             self._sleep(0.8)
             pop, _pr = self._cfg_popup_near(fr, timeout=1.6)
@@ -881,8 +1221,9 @@ class InboundV2:
                     got = self._cfg_read_field(root, label)
                     if u.norm_name(got) == u.norm_name(target):
                         return got
-                    self._archive_fail_shot(
-                        f"分类字段「{label}」选中 {target} 后回读为「{got or '空'}」")
+                    if not quiet:
+                        self._archive_fail_shot(
+                            f"分类字段「{label}」选中 {target} 后回读为「{got or '空'}」")
                     raise RuntimeError(
                         f"分类字段「{label}」回读不一致：期望 {target}，实际 {got or '空'}")
                 try:
@@ -891,7 +1232,8 @@ class InboundV2:
                     pass
                 self._sleep(0.4)
         msg = f"分类字段「{label}」未能选择「{target}」" + (f"（上级 {parent}）" if parent else "")
-        self._archive_fail_shot(msg)
+        if not quiet:
+            self._archive_fail_shot(msg)
         raise RuntimeError(msg)
 
     def _cfg_tree_pick(self, w, target, parent="原料"):
@@ -952,7 +1294,13 @@ class InboundV2:
         return ""
 
     def _cfg_select_category(self, page, w, subclass):
+        self._archive_ctx_set(step=f"「{page}」选择分类「{subclass if page != '规格配置' else '原料'}」",
+                              page_title=self._cfg_page_title(w))
         if page == "规格配置":
+            cur = self._cfg_read_field(w, "存货类型")
+            if u.norm_name(cur) == u.norm_name("原料"):
+                self.log("  [建档] 规格配置 存货类型已是 原料，无需切换")
+                return "原料"
             self._cfg_combo_pick(w, "存货类型", "原料", code="2006")
             got = self._cfg_read_field(w, "存货类型")
             if u.norm_name(got) != u.norm_name("原料"):
@@ -970,6 +1318,10 @@ class InboundV2:
                 raise RuntimeError(msg)
             return subclass
         # 存货明细配置
+        cur = self._cfg_read_field(w, "存货分类")
+        if u.norm_name(cur) == u.norm_name(subclass):
+            self.log(f"  [建档] 存货明细配置 存货分类已是 {subclass}，无需切换")
+            return subclass
         got = self._cfg_combo_pick(w, "存货分类", subclass, parent="原料")
         if u.norm_name(got) != u.norm_name(subclass):
             msg = f"存货明细配置存货分类回读失败：期望 原料→{subclass}，实际「{got or '空'}」"
@@ -1024,6 +1376,11 @@ class InboundV2:
 
     def _cfg_search(self, w, keyword):
         import pyautogui as pg
+        try:
+            self.c._force_front(self.c.main.NativeWindowHandle, maximize=True)
+        except Exception:
+            pass
+        self._archive_ctx_set(step=f"在「{self._cfg_page_title(w) or '配置页'}」搜索「{keyword}」")
         btn, edit = self._cfg_search_controls(w)
         if btn is None or edit is None:
             msg = "配置页找不到搜索框或「搜索」按钮"
@@ -1178,6 +1535,12 @@ class InboundV2:
         return False
 
     def _cfg_click_add(self, w, dialog_title):
+        try:
+            self.c._force_front(self.c.main.NativeWindowHandle, maximize=True)
+        except Exception:
+            pass
+        self._archive_ctx_set(step=f"点「添加」打开「{dialog_title}」窗",
+                              page_title=self._cfg_page_title(w))
         btns = []
 
         def walk(x, d=0):
@@ -1213,6 +1576,7 @@ class InboundV2:
         return dlg
 
     def _cfg_click_dialog_save(self, dlg, title, button_names=("保存", "保存并关闭")):
+        self._archive_ctx_set(step=f"「{title}」窗点保存", page_title=title)
         btn = None
         for nm in button_names:
             try:
@@ -1224,6 +1588,10 @@ class InboundV2:
                 pass
         if btn is None:
             raise RuntimeError(f"「{title}」窗找不到保存按钮")
+        try:
+            self.c._force_front(dlg.NativeWindowHandle, maximize=True)
+        except Exception:
+            pass
         r = btn.BoundingRectangle
         pyautogui.click(r.xcenter(), r.ycenter())
         self._sleep(2.0)
@@ -1295,6 +1663,10 @@ class InboundV2:
             raise RuntimeError(f"「{label}」参照框找不到")
         fr = ctrl.BoundingRectangle
         for attempt in range(2):
+            try:
+                self.c._force_front(dlg.NativeWindowHandle, maximize=True)
+            except Exception:
+                pass
             pyautogui.click(fr.right - 8, (fr.top + fr.bottom) // 2)
             self._sleep(0.9)
             pops = []
@@ -1650,7 +2022,7 @@ class InboundV2:
             other = "FDY" if u.norm_name(subclass) == u.norm_name("POY") else "POY"
             old_o = None
             try:
-                cat_o = self._cfg_select_category("存货档案配置", w, other)
+                cat_o = self._cfg_combo_pick(w, "存货分类", other, parent="原料", quiet=True)
                 if u.norm_name(cat_o) == u.norm_name(other):
                     rows_o = self._cfg_search(w, spec)
                     old_o = self._cfg_find_row(rows_o, {"规格": spec, "存货名称": luster})
@@ -1693,7 +2065,7 @@ class InboundV2:
         other = "FDY" if u.norm_name(subclass) == u.norm_name("POY") else "POY"
         old_o = None
         try:
-            cat_o = self._cfg_select_category("存货明细配置", w, other)
+            cat_o = self._cfg_combo_pick(w, "存货分类", other, parent="原料", quiet=True)
             if u.norm_name(cat_o) == u.norm_name(other):
                 rows_o = self._cfg_search(w, batch)
                 old_o = self._cfg_find_row(rows_o, crit)
@@ -1748,7 +2120,7 @@ class InboundV2:
         """兼容旧调用：走完整的三页自动建档流程。"""
         subclass = self._archive_subclass(item)
         self._archive_batch = batch
-        self._archive_subclass = subclass
+        self._archive_subclass_name = subclass
         return self._create_archive_flow(
             spec=spec, batch=batch, grade=grade, brand=brand, luster=luster,
             subclass=subclass, item=item, fields=fields, defaults=defaults) == "created"
@@ -1811,7 +2183,8 @@ class InboundV2:
                 raise RuntimeError(f"POC 存货档案里仍查询不到批号 {batch}（等级 {grade}）")
             st, why, _ = self.ensure_archive(item)
             if st == "failed":
-                raise RuntimeError(why)
+                # 入库时发现档案里没有该规格/批号才建档；建档失败必须硬阻断该行并标红“建档失败”
+                raise ArchiveNotReadyError(why)
             if st == "created":
                 # 建档完成后单据窗已恢复，下一轮重新点【新增】查询并选中刚建好的批号
                 self._sleep(0.5)
@@ -2473,6 +2846,8 @@ class InboundV2:
         for row in (no_sup or []):
             mark(row, RowOutcome.SKIPPED, "供应商待核实，未录入")
 
+        # 按需建档：不再在开单前把整张清单的“新增”批号集中去存货基础资料里扫一遍。
+        # 只有逐行录入时 POC 存货查询窗查不到该批号，才由 enter_row 调 ensure_archive 现场建档。
         stop_all = False
 
         def _check_stop(label, err):
@@ -2516,6 +2891,7 @@ class InboundV2:
             sup = sup_r
             doc_opened = False
             try:
+                self._rc_next(f"开单 {sup}")
                 self._call_quiet("开单", self.c.open_new_inbound, "")
                 self.c._force_front(self.c.doc_hwnd, maximize=True)
                 self._sleep(0.6)
@@ -2568,19 +2944,34 @@ class InboundV2:
                 self.log(f"  录入 {i}/{len(rows)}：{item['batch_no']} 等级{item['grade']} "
                          f"{item['pieces']} 件 / {item['weight']} kg")
                 try:
+                    # 不再要求预先“建档回读通过”才能开单：正常行直接进 POC 存货查询窗选中，
+                    # 只有查询窗查不到该批号时，enter_row 内部才现场建档并重新查询。
+                    self._rc_next(f"写明细 {item['batch_no']}")
                     self.enter_row(item, i)
                     entered.append(item)
+                except ArchiveNotReadyError as e:
+                    aborted = (item, e, RowOutcome.ARCHIVE_FAILED)
+                    self.log(f"  [建档硬阻断] {item['batch_no']}：{e}")
+                    break
                 except Exception as e:
-                    aborted = (item, e)
+                    aborted = (item, e, RowOutcome.FAILED)
                     self.log(f"  [中止] {item['batch_no']}：{type(e).__name__}: {e}")
                     break
 
             if aborted:
-                item, err = aborted
-                mark(item, RowOutcome.FAILED, str(err))
+                item, err, fail_state = aborted
+                mark(item, fail_state, str(err))
                 for r in entered:
                     mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
+                if fail_state == RowOutcome.ARCHIVE_FAILED:
+                    # 建档失败硬阻断：暂停本次剩余行，不再带着档案缺口继续开单
+                    for o in self.outcomes:
+                        if o.state is None:
+                            mark(o.row, RowOutcome.PAUSED,
+                                 f"前序批号 {item.get('batch_no')} 建档失败，已暂停未开单")
+                    stop_all = True
+                    break
                 _check_stop("录入明细", err)
                 if stop_all:
                     break
@@ -2616,6 +3007,7 @@ class InboundV2:
                             break
                     continue
                 if save:
+                    self._rc_next("保存单据")
                     self._call_quiet("保存单据", self.c.save)
                     for _ in range(12):
                         doc_no = self._read_doc_no()
@@ -2632,6 +3024,7 @@ class InboundV2:
                         self._call_quiet("审核前校验", assert_doc_date,
                                          self.c, self.c.doc_hwnd, self.doc_date,
                                          self.log, tag="审核前")
+                    self._rc_next("审核单据")
                     self._call_quiet("审核单据", self.c.approve)
                     self._sleep(0.8)
             except Exception as e:
@@ -2702,7 +3095,8 @@ class InboundV2:
 
     def _summary(self):
         counts = {RowOutcome.SUCCESS: 0, RowOutcome.DRAFT: 0, RowOutcome.SKIPPED: 0,
-                  RowOutcome.FAILED: 0, RowOutcome.PREVIEW_PASS: 0, RowOutcome.PREVIEW_FAIL: 0}
+                  RowOutcome.FAILED: 0, RowOutcome.ARCHIVE_FAILED: 0, RowOutcome.PAUSED: 0,
+                  RowOutcome.PREVIEW_PASS: 0, RowOutcome.PREVIEW_FAIL: 0}
         for o in self.outcomes:
             if o.state in counts:
                 counts[o.state] += 1
@@ -2713,7 +3107,8 @@ class InboundV2:
                      f"跳过 {counts[RowOutcome.SKIPPED]} / 失败 {counts[RowOutcome.FAILED]}，合计 {total} 行（未保存、未审核）")
         else:
             self.log(f"  成功 {counts[RowOutcome.SUCCESS]} / 已存草稿 {counts[RowOutcome.DRAFT]} / "
-                     f"跳过 {counts[RowOutcome.SKIPPED]} / 失败 {counts[RowOutcome.FAILED]}，合计 {total} 行")
+                     f"跳过 {counts[RowOutcome.SKIPPED]} / 失败 {counts[RowOutcome.FAILED]} / "
+                     f"建档失败 {counts[RowOutcome.ARCHIVE_FAILED]} / 暂停待录入 {counts[RowOutcome.PAUSED]}，合计 {total} 行")
         self.log(f"  自动建档成功 {self.created_count} 条、失败 {self.create_failed} 条")
         if getattr(self, "manual_weight_batches", None):
             _mw = self.manual_weight_batches
@@ -2753,22 +3148,26 @@ class InboundV2:
             with open(ledger, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
                 w.writerow(["表格行", "供应商", "品牌", "批号", "规格", "等级", "件数", "重量",
-                            "终态", "单号", "原因"])
+                            "终态", "单号", "原因", "截图"])
                 for o in self.outcomes:
                     r = o.row
+                    af = r.get("archive_failure") if isinstance(r.get("archive_failure"), dict) else {}
                     w.writerow([r.get("row"), r.get("supplier") or r.get("brand"), r.get("brand"),
                                 o.batch, r.get("spec"), r.get("grade"), r.get("pieces"),
-                                r.get("weight"), o.state, o.doc_no, o.reason])
-            todo = [o for o in self.outcomes if o.state != RowOutcome.SUCCESS]
+                                r.get("weight"), o.state, o.doc_no, o.reason,
+                                af.get("screenshot") or r.get("failure_screenshot") or ""])
+            todo = [o for o in self.outcomes if o.state not in (RowOutcome.SUCCESS, RowOutcome.DRAFT)]
             with open(manual, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
                 w.writerow(["表格行", "供应商", "品牌", "批号", "规格", "等级", "件数", "重量",
-                            "终态", "原因"])
+                            "终态", "原因", "截图"])
                 for o in todo:
                     r = o.row
+                    af = r.get("archive_failure") if isinstance(r.get("archive_failure"), dict) else {}
                     w.writerow([r.get("row"), r.get("supplier") or r.get("brand"), r.get("brand"),
                                 o.batch, r.get("spec"), r.get("grade"), r.get("pieces"),
-                                r.get("weight"), o.state, o.reason])
+                                r.get("weight"), o.state, o.reason,
+                                af.get("screenshot") or r.get("failure_screenshot") or ""])
             self.log(f"  终态清单已写入：{os.path.basename(ledger)}；待人工补录：{os.path.basename(manual)}")
         except Exception as e:
             self.log(f"  [提示] 清单写入失败：{e}")
@@ -2834,6 +3233,7 @@ class InboundV2:
             out.append({
                 "doc_no": o.doc_no,
                 "batch": o.batch,
+                "grade": (o.row.get("grade") or "").strip(),
                 "pieces": (got or {}).get("pieces"),
                 "weight": (got or {}).get("weight"),
                 "ok": chk["ok"],

@@ -300,6 +300,7 @@ class PocClient:
         self.pause_check = None   # 可调用：POC 看门狗检查（异常/返回字符串即暂停）；由助手注入
         self.health_check = None  # 兼容别名
         self.on_heartbeat = None  # 可调用：每次心跳通知看门狗（防止“长时间无进展”误判）
+        self.run_control = None   # RunControl：检查点（暂停/急停/单步）注入点，由助手注入
         self._last_heartbeat = time.time()
         self.doc_date = ""      # 单据日期强校验口径（助手选定的业务日期），空表示不校验
         # 库存读取结果诊断（read_stock 写入；界面据此展示完整性信息）
@@ -724,6 +725,10 @@ class PocClient:
                     raise PocPauseError(str(r))
                 except ImportError:
                     raise RuntimeError(str(r))
+        # 运行控制检查点：暂停/急停/单步（必须在健康检查之后，避免暂停期间被误判）
+        rc = self.run_control
+        if rc is not None:
+            rc.checkpoint()
 
     def _wait(self, predicate, timeout: float = 3.0, interval: float = 0.15) -> bool:
         """轮询 predicate() 为真立即返回 True；超时返回 False。
@@ -2165,6 +2170,28 @@ class PocClient:
         except Exception:
             pass
         return exact or partial
+
+    def _activate_mdi_child(self, child) -> bool:
+        """把已打开的 MDI 子窗切到前台（WM_MDIACTIVATE）。自绘页签栏 UIA 不暴露，
+        子窗被别的列表盖住时点击会落到别的页签上，必须先激活再操作。"""
+        try:
+            hwnd = int(getattr(child, "NativeWindowHandle", 0) or 0)
+            if not hwnd:
+                return False
+            import win32gui
+            main_h = int(self.main.NativeWindowHandle or 0)
+            mdi = []
+            win32gui.EnumChildWindows(
+                main_h,
+                lambda h, _: mdi.append(h) if "MDICLIENT" in (win32gui.GetClassName(h) or "").upper() else None,
+                None)
+            if not mdi:
+                return False
+            ctypes.windll.user32.SendMessageW(mdi[0], 0x0222, hwnd, 0)  # WM_MDIACTIVATE
+            time.sleep(0.6)
+            return True
+        except Exception:
+            return False
 
     def _close_mdi_child(self, name_contains: str) -> bool:
         """关闭已打开的同名 MDI 子窗（WM_CLOSE），并等待它真正从 UIA 树消失。
@@ -5707,8 +5734,14 @@ class PocInboundClient(PocClient):
         pyautogui.press("esc")
         time.sleep(0.4)
         for _ in range(2):
-            if target_page is None and self._find_non_main_child("存货基础资料配置") is not None:
-                return True
+            if target_page is None:
+                cfg_child = self._find_non_main_child("存货基础资料配置")
+                if cfg_child is not None:
+                    if target_page is None:
+                        # 配置窗可能被列表/单据页签盖住：先切回配置页签，否则下面点左侧菜单会落空
+                        self._activate_mdi_child(cfg_child)
+                        time.sleep(0.4)
+                    return True
             if target_page is not None and self._item_detail_ready():
                 break
             # 1) 基础资料配置子窗没开时，点 Ribbon『存货基础资料配置』按钮打开它
@@ -5748,7 +5781,12 @@ class PocInboundClient(PocClient):
                 time.sleep(1.5)
             self._force_front(main_h, maximize=True)
         if target_page is None:
-            return self._find_non_main_child("存货基础资料配置") is not None
+            cfg_child = self._find_non_main_child("存货基础资料配置")
+            if cfg_child is not None:
+                self._activate_mdi_child(cfg_child)
+                time.sleep(0.4)
+                return True
+            return False
         return self._item_detail_ready()
 
     # 存货明细窗（667×444）内各字段中心坐标，相对窗口左上角；实测值

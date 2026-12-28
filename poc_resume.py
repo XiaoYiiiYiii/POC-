@@ -653,6 +653,26 @@ class RunWatchdog:
         self._quiet_depth = 0
         self._quiet_label = ""
         self._quiet_since = 0.0
+        # 暂停/急停期间冻结「无进展」计时：冻结时只做进程/句柄存活检查，不累计忙碌等待
+        self._clock_frozen = False
+
+    def freeze_clock(self):
+        """暂停/急停期间冻结忙碌计时：不累计 busy_wait，恢复后重新计时。"""
+        self._clock_frozen = True
+        self.busy_since = 0.0
+        self.busy_elapsed = 0.0
+        if self.state == "busy":
+            self.state = "ok"
+            self._emit_status("")
+        self._say("[POC看门狗] 暂停/急停期间冻结无进展计时")
+
+    def unfreeze_clock(self):
+        """恢复执行：重置忙碌计时，从头累计。"""
+        self._clock_frozen = False
+        self.busy_since = 0.0
+        self.busy_elapsed = 0.0
+        self.touch()
+        self._say("[POC看门狗] 恢复执行，重新计时")
 
     def touch(self, *_a, **_k):
         # 兼容旧接口：仅记录时间，不再作为存活判据（存活只看进程/句柄/窗口消息）
@@ -763,6 +783,13 @@ class RunWatchdog:
 
     def _tick(self):
         if self.reason:
+            return
+        if self._clock_frozen:
+            # 暂停/急停期间：只保留进程/句柄存活检查，不探测消息、不累计忙碌等待
+            hwnd = self._hwnd()
+            alive, why = _poc_process_alive(hwnd)
+            if not alive:
+                self._finalize(why)
             return
         hwnd = self._hwnd()
         alive, why = _poc_process_alive(hwnd)
@@ -899,6 +926,8 @@ class RunWatchdog:
     def check(self):
         """主线程心跳调用：若看门狗处于忙碌等待，则在此阻塞等待恢复（期间主线程不点击）；
         真异常返回原因字符串（_heartbeat 会抛 PocPauseError）；恢复后返回空串继续当前步骤。"""
+        if self._clock_frozen:
+            return ""
         while not self._stop.is_set() and not self.reason:
             if self.in_quiet:
                 break

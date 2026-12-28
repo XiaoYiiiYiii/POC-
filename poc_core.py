@@ -52,6 +52,36 @@ ORAL_BRAND_KEYWORDS = [
     "待定", "外仓", "看看", "再定",
 ]
 
+# 备注词库：品牌格命中这些词的文字要剥离到备注列，不作为品牌。
+# 命中「停供/取消」类词的，行标记为「不入库-待确认」，不自动剔除也不自动开单。
+BRAND_REMARK_KEYWORDS = [
+    "不送了", "不送", "停送", "停供", "停", "缺货", "暂无", "待定", "取消", "暂不",
+]
+BRAND_STOP_KEYWORDS = ["不送", "停送", "停供", "停", "取消", "缺货", "暂无"]
+
+
+def brand_whitelist(cfg: dict = None) -> list:
+    """品牌白名单：supplier_map 键 + red_group 关键词 + 配置里可维护的 brand_whitelist。
+    品牌格内容只有命中白名单才直接采用为品牌。"""
+    cfg = cfg or {}
+    wl = set()
+    wl.update((cfg.get("supplier_map") or {}).keys())
+    wl.update((cfg.get("red_group") or {}).get("keywords") or [])
+    wl.update(cfg.get("brand_whitelist") or [])
+    return sorted({str(w).strip() for w in wl if w and str(w).strip()}, key=len, reverse=True)
+
+
+def brand_remark_keywords(cfg: dict = None) -> list:
+    """备注词库：默认 + 配置可扩充。命中即剥离到备注列。"""
+    kws = list(BRAND_REMARK_KEYWORDS) + list((cfg or {}).get("brand_remark_keywords") or [])
+    return [str(k).strip() for k in kws if k and str(k).strip()]
+
+
+def brand_stop_keywords(cfg: dict = None) -> list:
+    """停供/取消类词：命中标记「不入库-待确认」。"""
+    kws = list(BRAND_STOP_KEYWORDS) + list((cfg or {}).get("brand_stop_keywords") or [])
+    return [str(k).strip() for k in kws if k and str(k).strip()]
+
 
 def is_oral_brand(text: str, cfg: dict = None) -> bool:
     """判断 A 列内容是不是口语备忘而非厂家名。"""
@@ -975,18 +1005,31 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
 
     rows = []
     last_brand = ""
+    wl = brand_whitelist(cfg)
+    remark_kws = brand_remark_keywords(cfg)
+    stop_kws = brand_stop_keywords(cfg)
     for r in range(cfg["data_start_row"], ws.max_row + 1):
         raw = ws.cell(row=r, column=col.get("brand", 1)).value
         raw = str(raw).strip() if raw is not None else ""
         oral = ""
+        brand_unknown = False
+        brand_stop = False
         if raw:
             if is_oral_brand(raw, cfg):
                 oral = raw  # 口语备忘，不是厂家，沿用上一有效厂家
+            elif any(k and k in raw for k in remark_kws):
+                oral = raw  # 备注词（不送了/停送/取消等）：剥离到备注，品牌待推断（不沿用上一品牌）
+                brand_unknown = True
+                brand_stop = any(k and k in raw for k in stop_kws)
+            elif any(k and k in raw for k in wl):
+                last_brand = raw  # 命中品牌白名单，直接采用
             else:
+                brand_unknown = True  # 未命中白名单的未知品牌，待推断/确认
                 last_brand = raw
         brand = last_brand
         if brand in SKIP_BRANDS:
             continue
+        bmeta = {"brand_raw": raw, "brand_unknown": brand_unknown, "brand_stop": brand_stop}
 
         spec = ws.cell(row=r, column=col.get("spec", 2)).value
         grade = ws.cell(row=r, column=col.get("grade", 3)).value
@@ -1013,6 +1056,7 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
                     "remark": remark, "kind": "转出" if is_transfer_out else "领用",
                     "dept": fixed.get("dept", ""), "operator": fixed.get("operator", ""),
                     "receiver": fixed.get("receiver", ""),
+                    **bmeta,
                 })
 
         # 入库段（采购 / 调拨转入）；备注含“转入”且写了转入件数时按件数拆分：
@@ -1042,6 +1086,7 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
                         "batch_no": batch, "remark": remark,
                         "split_from_row": True, "split_total_pieces": pieces,
                         "split_total_weight": round(weight, dec) if weight is not None else None,
+                        **bmeta,
                     }
                     if direction in ("inbound_purchase", "inbound_mixed", "all") and rest_pcs > 0:
                         rows.append(dict(common, pieces=rest_pcs, weight=rest_wt, kind="purchase",
@@ -1062,6 +1107,7 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
                         "batch_no": batch, "pieces": pieces, "weight": round(weight, dec) if weight is not None else None,
                         "remark": remark, "kind": "transfer",
                         "warehouse": wh, "warehouse_pending": wh_pending,
+                        **bmeta,
                     })
                 else:
                     sup, pending = supplier_for(cfg, brand)
@@ -1072,6 +1118,7 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
                         "batch_no": batch, "pieces": pieces, "weight": round(weight, dec) if weight is not None else None,
                         "remark": remark, "kind": "purchase",
                         "supplier": sup, "supplier_pending": pending,
+                        **bmeta,
                     })
     return rows
 
@@ -1305,6 +1352,59 @@ def lookup_poc_brand(poc_stock: dict, batch: str):
         if pb.startswith(b) or b.startswith(pb):
             return v["brand"]
     return None
+
+
+def _norm_s(s):
+    return re.sub(r"\s+", "", str(s or "")).lower()
+
+
+def _optical_feature_match(remark, spec, name):
+    """报表行的光学特征（备注/规格）与 POC 存货名称是否同属一个特征。
+    例：备注「大有光阳离子」能命中存货名称「大有光阳离子」。"""
+    for seg in (remark, spec):
+        ns = _norm_s(seg)
+        if not ns:
+            continue
+        nn = _norm_s(name)
+        if ns and nn and (ns in nn or nn in ns):
+            return True
+    return False
+
+
+def _spec_dan(spec):
+    """解析规格的旦数（dt 前数字），用于同特征多品牌时按旦数接近度选。"""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*dt", str(spec or "").lower())
+    return float(m.group(1)) if m else None
+
+
+def infer_brand_from_history(poc_stock: dict, batch: str, spec: str = "", remark: str = ""):
+    """品牌被剥离后按优先级推断：
+    ① 同一批号在历史库存里最近一次的品牌；
+    ② 光学特征（存货名称）映射，多品牌时按规格旦数接近度选；
+    ③ 仍无法唯一确定 → 返回 (None, source, candidates)，由界面弹候选品牌让用户选。
+    返回 (brand 或 None, source, candidates)。"""
+    if not poc_stock:
+        return None, "无历史", []
+    b = lookup_poc_brand(poc_stock, batch)
+    if b:
+        return b, "批号历史", [b]
+    cands = []  # [(brand, spec, batch)]
+    for pb, v in poc_stock.items():
+        br = str(v.get("brand") or "").strip()
+        if not br:
+            continue
+        if _optical_feature_match(remark, spec, v.get("name") or ""):
+            cands.append((br, v.get("spec") or "", pb))
+    if not cands:
+        return None, "无历史", []
+    brands = sorted({c[0] for c in cands})
+    if len(brands) == 1:
+        return brands[0], "光学特征映射", brands
+    my_dan = _spec_dan(spec)
+    if my_dan:
+        best = min(cands, key=lambda c: (abs((_spec_dan(c[1]) or 9999) - my_dan), c[0]))
+        return best[0], "规格+光学特征映射", brands
+    return None, "特征多品牌待确认", brands
 
 
 def diff_balance(balance_rows, poc_stock: dict, tol_pieces: float = 0.01, tol_weight: float = 0.02):

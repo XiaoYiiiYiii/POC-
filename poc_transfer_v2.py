@@ -332,36 +332,50 @@ class TransferV2(InboundV2):
         c._force_front(c.doc_hwnd, maximize=True)
         self._sleep(0.4)
 
+        # 逐行查询批号；只有查询窗查不到时才现场建档（按需建档），建档后重新查询一次
+        from poc_inbound_v2 import ArchiveNotReadyError
         dlg = None
-        for _ in range(2):
-            self.click_id("tAdd")
-            self._sleep(1.5)
-            dlg = u.find_descendant_window(c.main, "查询", timeout=2.5)
-            if dlg is not None:
-                break
-            c._force_front(c.doc_hwnd, maximize=True)
-            self._sleep(0.4)
-        if dlg is None:
-            raise RuntimeError("点明细【新增】(tAdd) 没弹出存货『查询』窗")
-
-        c._force_front(dlg.NativeWindowHandle, maximize=False)
-        self._sleep(0.4)
-        self.run_step("筛选调拨查询", lambda: self._filter_query(dlg, batch), attempts=3)
-        rows = c._popup_rows(dlg)
-        self.log(f"    查询「{batch}」命中 {len(rows)} 行")
         hit = None
-        for r0 in rows:
-            b = str((r0.get("批次") or {}).get("value") or "").strip()
-            g = str((r0.get("等级") or {}).get("value") or "").strip()
-            if u.norm_name(b) == u.norm_name(batch) and (not grade or u.norm_name(g) == u.norm_name(grade)):
-                hit = r0
+        for attempt in (1, 2):
+            dlg = None
+            for _ in range(2):
+                self.click_id("tAdd")
+                self._sleep(1.5)
+                dlg = u.find_descendant_window(c.main, "查询", timeout=2.5)
+                if dlg is not None:
+                    break
+                c._force_front(c.doc_hwnd, maximize=True)
+                self._sleep(0.4)
+            if dlg is None:
+                raise RuntimeError("点明细【新增】(tAdd) 没弹出存货『查询』窗")
+
+            c._force_front(dlg.NativeWindowHandle, maximize=False)
+            self._sleep(0.4)
+            self.run_step("筛选调拨查询", lambda: self._filter_query(dlg, batch), attempts=3)
+            rows = c._popup_rows(dlg)
+            self.log(f"    查询「{batch}」命中 {len(rows)} 行")
+            hit = None
+            for r0 in rows:
+                b = str((r0.get("批次") or {}).get("value") or "").strip()
+                g = str((r0.get("等级") or {}).get("value") or "").strip()
+                if u.norm_name(b) == u.norm_name(batch) and (not grade or u.norm_name(g) == u.norm_name(grade)):
+                    hit = r0
+                    break
+            if hit is not None:
                 break
-        if hit is None:
             try:
                 self._close_popup(dlg)
             except Exception:
                 pass
-            raise RuntimeError(f"POC 存货档案里查不到批号 {batch}（等级 {grade}），本行挂起为「待建档/待人工」")
+            self._sleep(0.7)
+            if attempt == 2:
+                raise RuntimeError(f"POC 存货档案里仍查询不到批号 {batch}（等级 {grade}）")
+            st, why, _ = self.ensure_archive(item)
+            if st == "failed":
+                raise ArchiveNotReadyError(why)
+            self._sleep(0.5)
+        if hit is None:
+            raise RuntimeError(f"POC 存货档案里查询不到批号 {batch}（等级 {grade}）")
 
         self.log("    勾选行：" + "、".join(
             f"{k}={v.get('value')}" for k, v in hit.items() if k in ("存货名称", "批次", "规格", "等级", "品牌")))
@@ -637,11 +651,13 @@ class TransferV2(InboundV2):
                 continue
             groups.setdefault(wh, []).append(r)
 
+        # 按需建档：不再预先集中扫描整张清单；只有调拨录入时查询窗查不到批号才现场建档
         for wh, grp in groups.items():
             if stop_all:
                 break
             self.log(f"=== 调拨入库单：调出仓「{wh}」，{len(grp)} 条 ===")
             try:
+                self._rc_next(f"开调拨单 {wh}")
                 self._call_quiet("开调拨单", self.open_doc)
                 if not getattr(self, "memory_scanned", False):
                     try:
@@ -689,19 +705,29 @@ class TransferV2(InboundV2):
                 self.log(f"  录入 {i}/{len(grp)}：{item.get('batch_no')} 等级{item.get('grade')} "
                          f"{item.get('pieces')} 件 / {item.get('weight')} kg")
                 try:
+                    # 正常行直接进存货查询窗选中；查不到批号时 enter_row 内部现场建档后重查
+                    self._rc_next(f"写明细 {item.get('batch_no')}")
                     self.enter_row(item, i)
                     entered.append(item)
                 except Exception as e:
-                    aborted = (item, e)
+                    from poc_inbound_v2 import ArchiveNotReadyError
+                    aborted = (item, e, RowOutcome.ARCHIVE_FAILED if isinstance(e, ArchiveNotReadyError) else RowOutcome.FAILED)
                     self.log(f"  [中止] {item.get('batch_no')}：{type(e).__name__}: {e}")
                     break
 
             if aborted:
-                item, err = aborted
-                mark(item, RowOutcome.FAILED, str(err))
+                item, err, fail_state = aborted
+                mark(item, fail_state, str(err))
                 for r in entered:
                     mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
+                if fail_state == RowOutcome.ARCHIVE_FAILED:
+                    for o in self.outcomes:
+                        if o.state is None:
+                            mark(o.row, RowOutcome.PAUSED,
+                                 f"前序批号 {item.get('batch_no')} 建档失败，已暂停未开单")
+                    stop_all = True
+                    break
                 _check_stop("录入调拨明细", err)
                 if stop_all:
                     break
@@ -736,6 +762,7 @@ class TransferV2(InboundV2):
                             break
                     continue
                 if save:
+                    self._rc_next("保存单据")
                     self._call_quiet("保存单据", self.c.save)
                     for _ in range(12):
                         doc_no = self._read_doc_no()
@@ -751,6 +778,7 @@ class TransferV2(InboundV2):
                         self._call_quiet("审核前校验", assert_doc_date,
                                          self.c, self.c.doc_hwnd, self.doc_date,
                                          self.log, tag="审核前")
+                    self._rc_next("审核单据")
                     self._call_quiet("审核单据", self.c.approve)
                     self._sleep(0.8)
                     status = self.read_id("tBusType")
