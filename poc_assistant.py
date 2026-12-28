@@ -1130,6 +1130,9 @@ class AssistantApp:
                     self.run_control.update_keys({"pause": hk_pause, "step": hk_step, "stop": hk_stop})
                 except Exception:
                     pass
+            self._refresh_hotkey_hint()
+            self._set_rc_buttons(running=bool(getattr(self, "run_control", None)
+                                              and self.run_control.is_active()))
             if self._adaptive_mod is not None:
                 self._adaptive_mod.AdaptiveTuner().set_settings(floor=floor, cap=cap, step=step, up_step=up_step)
             self.set_status_var.set(
@@ -1205,6 +1208,24 @@ class AssistantApp:
         # 预演模式开关：紧跟『开始录入』按钮下方，页面顶部一眼可见
         pv_bar = tk.Frame(parent, bg=uik.BG)
         pv_bar.pack(fill="x", pady=(0, 8))
+        # 运行控制条：暂停/继续、单步、急停（与系统级全局热键同一入口；只在本次任务运行期间可读可点）
+        rc_bar = tk.Frame(pv_bar, bg=uik.BG)
+        rc_bar.pack(side="left")
+        tk.Label(rc_bar, text="运行控制：", bg=uik.BG, fg=uik.MUTED,
+                 font=uik.F(9, "bold")).pack(side="left", padx=(0, 6))
+        self.rc_pause_btn = uik.make_button(rc_bar, "⏸ 暂停 (F9)", "secondary.Outline",
+                                            lambda: self._rc_click("pause"))
+        self.rc_pause_btn.pack(side="left", padx=(0, 6))
+        self.rc_step_btn = uik.make_button(rc_bar, "⏭ 单步 (F10)", "secondary.Outline",
+                                           lambda: self._rc_click("step"))
+        self.rc_step_btn.pack(side="left", padx=(0, 6))
+        self.rc_stop_btn = uik.make_button(rc_bar, "■ 急停 (Esc)", "danger",
+                                           lambda: self._rc_click("stop"))
+        self.rc_stop_btn.pack(side="left", padx=(0, 10))
+        self.rc_hint_lbl = tk.Label(rc_bar, text="", bg=uik.BG, fg=uik.SUBTLE, font=uik.F(8))
+        self.rc_hint_lbl.pack(side="left")
+        self._set_rc_buttons(running=False)
+        self._refresh_hotkey_hint()
         self.pv_chk = tk.Checkbutton(
             pv_bar, text="预演模式（只填不保存）", variable=self.preview_var,
             command=self._on_preview_toggle, bg=uik.BG, fg="#B45309",
@@ -6139,10 +6160,68 @@ class AssistantApp:
             pass
 
     # ---------- 运行控制（全局热键 / 可恢复暂停 / 急停 / 单步） ----------
+    def _hotkey_labels(self):
+        """当前生效的三个键位（界面显示用，Esc 简写）。"""
+        kp = str(self.hk_pause_var.get() or "F9").strip() or "F9"
+        ks = str(self.hk_step_var.get() or "F10").strip() or "F10"
+        ke = str(self.hk_stop_var.get() or "Escape").strip() or "Escape"
+        if ke.lower() == "escape":
+            ke = "Esc"
+        return kp, ks, ke
+
+    def _refresh_hotkey_hint(self):
+        """刷新页面顶部运行控制条的键位提示文字。"""
+        try:
+            kp, ks, ke = self._hotkey_labels()
+            if getattr(self, "rc_hint_lbl", None) is not None:
+                self.rc_hint_lbl.configure(
+                    text=f"键位：{kp} 暂停/继续 · {ks} 单步 · {ke} 急停"
+                         "（运行中任意窗口生效，可改）")
+        except Exception:
+            pass
+
+    def _set_rc_buttons(self, running=False, state=""):
+        """运行控制按钮可用状态：仅任务运行期间可点；暂停时暂停键变『继续』。"""
+        try:
+            kp, ks, ke = self._hotkey_labels()
+            active = bool(running)
+            st = "normal" if active else "disabled"
+            for b in (getattr(self, "rc_pause_btn", None), getattr(self, "rc_step_btn", None),
+                      getattr(self, "rc_stop_btn", None)):
+                if b is not None:
+                    b.configure(state=st)
+            if getattr(self, "rc_step_btn", None) is not None:
+                self.rc_step_btn.configure(text=f"⏭ 单步 ({ks})")
+            if getattr(self, "rc_stop_btn", None) is not None:
+                self.rc_stop_btn.configure(text=f"■ 急停 ({ke})")
+            if getattr(self, "rc_pause_btn", None) is not None:
+                paused = state in ("paused", "pause_pending")
+                self.rc_pause_btn.configure(text=(f"▶ 继续 ({kp})" if paused else f"⏸ 暂停 ({kp})"))
+        except Exception:
+            pass
+
+    def _rc_click(self, name):
+        """页面按钮触发运行控制（与全局热键走同一入口，带 0.5 秒防误触）。"""
+        rc = getattr(self, "run_control", None)
+        if rc is None:
+            return
+        try:
+            if not rc.is_active():
+                return
+            rc.trigger(name)
+        except Exception as e:
+            self._log(f"[运行控制] 按钮 {name} 触发失败：{e}")
+
     def _on_runcontrol_state(self, state, reason, snap):
-        """运行控制状态变化回调（主线程）：更新窗口标题与状态栏（日志由 RunControl 写）。"""
+        """运行控制状态变化回调（主线程）：更新窗口标题、状态栏与运行控制按钮（日志由 RunControl 写）。"""
         base = "POC 出入库助手"
         next_act = str((snap or {}).get("next_action") or "")
+        kp, ks, ke = self._hotkey_labels()
+        try:
+            self._set_rc_buttons(running=state in ("running", "pause_pending", "paused", "step", "stop_pending"),
+                                 state=state)
+        except Exception:
+            pass
         try:
             if state == "paused":
                 self.root.title(f"⏸ 已{reason} — {base}")
@@ -6158,7 +6237,7 @@ class AssistantApp:
             pass
         try:
             if state == "paused":
-                txt = f"⏸ 已{reason}；下一步：{next_act or '—'}（F9 继续 / Esc 急停）"
+                txt = f"⏸ 已{reason}；下一步：{next_act or '—'}（{kp} 继续 / {ke} 急停）"
             elif state == "stop_pending":
                 txt = "⏹ 急停请求中…（断点已保留）"
             elif state == "step":

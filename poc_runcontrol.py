@@ -221,12 +221,21 @@ class RunControl:
                 pass
 
     def _on_key(self, name):
-        # 防误触：同一键两次有效触发至少间隔 0.5 秒
+        return self.trigger(name)
+
+    def trigger(self, name):
+        """热键与界面按钮的统一入口：'pause' | 'step' | 'stop'。
+
+        防误触：同一动作两次有效触发至少间隔 0.5 秒（Esc / F10 生效前的 0.5 秒延迟由此保证）。
+        返回 True 表示本次触发被接受。
+        """
+        if name not in ("pause", "step", "stop"):
+            return False
         now = time.time()
         with self._key_lock:
             last = self._last_key_time.get(name, 0.0)
             if now - last < 0.5:
-                return
+                return False
             self._last_key_time[name] = now
         if name == "pause":
             self._on_pause_key()
@@ -234,6 +243,7 @@ class RunControl:
             self._on_stop_key()
         elif name == "step":
             self._on_step_key()
+        return True
 
     def _on_pause_key(self):
         with self._lock:
