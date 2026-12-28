@@ -304,6 +304,22 @@ class AssistantApp:
             self._runcontrol_mod = None
             self.run_control = None
             self._log(f"[运行控制] 初始化失败：{_e}")
+        # ---- 日志控制浮窗（独立进程，_poc_data/float 文件 IPC）----
+        try:
+            import poc_float_ipc as _fipc
+            self._float_ipc = _fipc
+        except Exception as _e:
+            self._float_ipc = None
+            self._log(f"[浮窗] IPC 模块加载失败：{_e}")
+        self._float_bridge = None
+        self._float_proc = None
+        self._today_lock = threading.Lock()
+        self._today_stats = None
+        self._float_ctx = {"warehouse": "", "direction": "", "biz_date": ""}
+        self._float_run_started = 0.0
+        self._float_stage = ""
+        self._cache_mb = 0.0
+        self._cache_limit_mb = 500.0
         self.log_retention_var = tk.StringVar(value=str(int(self.cfg.get("log_retention_days") or 30)))
         self.log_auto_clean_var = tk.BooleanVar(value=bool(self.cfg.get("log_auto_clean", True)))
         self.shot_retention_var = tk.StringVar(value=str(int(self.cfg.get("shot_retention_days") or 7)))
@@ -354,6 +370,18 @@ class AssistantApp:
         self.root.after(2600, self._check_resume_tasks)
         self.root.after(1200, self._refresh_cache_usage)
         self.root.after(1500, self._cache_tick)
+        # 日志控制浮窗（独立进程）+ 桥接线程；关闭主窗口时自动关闭浮窗
+        try:
+            self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
+        except Exception:
+            pass
+        try:
+            self._init_float_window()
+        except Exception as _e:
+            try:
+                self._log(f"[浮窗] 初始化失败（不影响主程序）：{type(_e).__name__}: {_e}")
+            except Exception:
+                pass
 
     def _unpin_self(self):
         """确保助手窗口不被置顶：正常叠放，可以被 POC/WPS 等其他窗口盖住。"""
@@ -649,6 +677,16 @@ class AssistantApp:
                 self.status_date_var.set("业务日期：" + self._target_date())
             except Exception:
                 self.status_date_var.set("业务日期：—")
+            # 浮窗状态区：仓库 / 单据方向 / 业务日期（主线程读 tk 变量后缓存成纯字典给桥接线程）
+            try:
+                _dir_raw = self.direction.get()
+                self._float_ctx = {
+                    "warehouse": self._task_warehouse(),
+                    "direction": core.DIRECTIONS.get(_dir_raw, _dir_raw),
+                    "biz_date": self._target_date(),
+                }
+            except Exception:
+                pass
             try:
                 if hasattr(self, "status_sync_lbl"):
                     ov = None
@@ -1260,6 +1298,8 @@ class AssistantApp:
             side="left", padx=(0, 6))
         uik.make_button(r2, "清理缓存", "secondary.Outline",
                         self._open_clean_cache_dialog).pack(side="left", padx=(0, 6))
+        uik.make_button(r2, "打开日志浮窗", "secondary.Outline",
+                        self._on_open_float_window).pack(side="left", padx=(0, 6))
 
         # ① 单据方向（分段按钮组，不是一排圆形单选框）
         c1 = uik.Card(parent, padx=16, pady=12)
@@ -5568,6 +5608,7 @@ class AssistantApp:
             self._run_log_lines = []
             self._run_fail_shots = []
             self._run_tag = tag or ""
+            self._float_stage = str(tag or "")
             self._run_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             if self._log_manager is not None:
@@ -5685,6 +5726,10 @@ class AssistantApp:
             ov = self._log_manager.cache_overview(run_id=self._run_id or None)
             limit = float(self._cache_settings().get("cache_limit_mb") or 500)
             cur = float(ov.get("cache_mb", 0))
+            try:
+                self._cache_mb, self._cache_limit_mb = cur, limit   # 浮窗底部显示缓存占用
+            except Exception:
+                pass
             # 截图+日志（不含归档）与上限比较
             ratio = cur / limit if limit > 0 else 0
             color = "#c00000" if ratio > 1 else ("#b8860b" if ratio >= 0.8 else "#1f6f3f")
@@ -6026,6 +6071,12 @@ class AssistantApp:
         if getattr(self, "run_control", None) is not None:
             client.run_control = self.run_control
             self.run_control.bind_watchdog(wd)
+            # 自适应调速器的盲等/轮询也走检查点：等待期间按 Esc / 浮窗急停 1 秒内生效
+            try:
+                if getattr(client, "tuner", None) is not None:
+                    client.tuner.interrupt_cb = self.run_control.checkpoint
+            except Exception:
+                pass
         self._run_watchdog = wd
         self._log(f"[POC看门狗] 已启动：消息超时={wc['msg_timeout_ms']}ms 忙碌等待上限={wc['busy_wait_sec']:g}s "
                   f"探测间隔={wc['probe_interval_sec']:g}s 连续探测={wc['confirm_count']}次 "
@@ -6218,8 +6269,8 @@ class AssistantApp:
         next_act = str((snap or {}).get("next_action") or "")
         kp, ks, ke = self._hotkey_labels()
         try:
-            self._set_rc_buttons(running=state in ("running", "pause_pending", "paused", "step", "stop_pending"),
-                                 state=state)
+            self._set_rc_buttons(running=state in ("running", "pause_pending", "paused", "step", "stop_pending",
+                                                   "after_current_pending"), state=state)
         except Exception:
             pass
         try:
@@ -6229,6 +6280,10 @@ class AssistantApp:
                 self.root.title(f"⏹ 急停中… — {base}")
             elif state == "step":
                 self.root.title(f"⏭ 单步 — {base}")
+            elif state == "after_current_pending":
+                self.root.title(f"⏹ 本单录完后停止 — {base}")
+            elif state == "after_current_done":
+                self.root.title(f"⏹ 本单已录完，停止 — {base}")
             elif state == "running":
                 self.root.title(f"▶ 运行中 — {base}")
             else:
@@ -6242,6 +6297,10 @@ class AssistantApp:
                 txt = "⏹ 急停请求中…（断点已保留）"
             elif state == "step":
                 txt = f"⏭ 单步；下一步：{next_act or '—'}"
+            elif state == "after_current_pending":
+                txt = "⏹ 已请求『本单录完后停止』：当前单据录完保存后停止（不打断本单）"
+            elif state == "after_current_done":
+                txt = "⏹ 本单已录完，按要求停止后续开单（断点已保留）"
             elif state == "running":
                 txt = self._last_run_progress_text or "▶ 运行中"
             else:
@@ -6251,12 +6310,15 @@ class AssistantApp:
             pass
 
     def _begin_run_session(self):
+        self._float_run_started = time.time()
         if getattr(self, "run_control", None) is not None:
             self.run_control.begin_session()
 
     def _end_run_session(self):
         if getattr(self, "run_control", None) is not None:
             self.run_control.end_session()
+        self._float_run_started = 0.0
+        self._float_stage = ""
         try:
             self.root.title("POC 出入库助手")
         except Exception:
@@ -7556,9 +7618,19 @@ class AssistantApp:
                                                 getattr(self, "_last_run_key", "inbound_mixed"),
                                                 getattr(self, "_last_run_title", "采购+调拨入库（合并·默认）"), date)
                 return
+            if res_in == "after_current":
+                self._log("—— 采购+调拨合并录入：已按『本单录完后停止』在采购入库完成后停止，不继续调拨入库 ——")
+                self._notify_manual_weight_reminders()
+                if not _pv:
+                    self._schedule_task_summary([getattr(self, "_stage_runner_inbound", None)],
+                                                getattr(self, "_last_run_key", "inbound_mixed"),
+                                                getattr(self, "_last_run_title", "采购+调拨入库（合并·默认）"), date)
+                return
             if transfer_rows:
                 self._log("—— 第 2 步：调拨入库(转入) ——")
                 res_tr = self._run_transfer(transfer_rows, date)
+                if res_tr == "stopped":
+                    self._log("—— 采购+调拨合并录入：调拨入库已急停，保留断点 ——")
             self._log("—— 采购+调拨合并录入结束 ——")
             self._notify_manual_weight_reminders()
             if not _pv:
@@ -7920,6 +7992,9 @@ class AssistantApp:
                                        save=(False if _pv else self.save_var.get()),
                                        approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
                                        doc_date=date)
+            stopped_ac = bool(getattr(runner, "stopped_after_current", False))
+            if not _pv:
+                self._float_accumulate_outcomes(runner.outcomes)
             self._collect_manual_weight(runner, "采购入库")
             if _pv:
                 self._log(runner.preview_report or "（预演无报告）")
@@ -7955,6 +8030,9 @@ class AssistantApp:
                 self._notify_manual_weight_reminders()
                 self._schedule_task_summary([runner], getattr(self, "_last_run_key", "inbound_purchase"),
                                             getattr(self, "_last_run_title", "采购入库"), date)
+            if stopped_ac:
+                self._log("[本单录完后停止] 采购入库已按要求停止后续开单；剩余未录条目保留待执行，可断点续跑")
+                return "after_current"
         except ListPageNotReadyError as e:
             self._log(f"[采购入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")
             self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
@@ -8088,6 +8166,9 @@ class AssistantApp:
                                        save=(False if _pv else self.save_var.get()),
                                        approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
                                        doc_date=date)
+            stopped_ac = bool(getattr(runner, "stopped_after_current", False))
+            if not _pv:
+                self._float_accumulate_outcomes(runner.outcomes)
             self._collect_manual_weight(runner, "调拨入库")
             if _pv:
                 self._log(runner.preview_report or "（预演无报告）")
@@ -8124,6 +8205,9 @@ class AssistantApp:
                 self._schedule_task_summary([runner], getattr(self, "_last_run_key", "inbound_transfer"),
                                             getattr(self, "_last_run_title", "调拨入库(转入)"), date)
             self._log(f"录入日期={date} 的单据 {len(runner.docnos)} 张：{'、'.join(runner.docnos) or '无'}")
+            if stopped_ac:
+                self._log("[本单录完后停止] 调拨入库已按要求停止后续开单；剩余未录条目保留待执行，可断点续跑")
+                return "after_current"
         except ListPageNotReadyError as e:
             self._log(f"[调拨入库已中止] 入库列表页未就绪：{e}；本次方向任务不继续，不保存任何单据")
             self._ui(lambda m=str(e): messagebox.showwarning("入库列表页未就绪，已中止本次方向任务", m))
@@ -8240,6 +8324,11 @@ class AssistantApp:
         _chunk_fail_streak = 0
         idx_all = 0
         for ci, chunk in enumerate(chunks, 1):
+            # 浮窗『本单录完后停止』：上一张单已完整录完 → 不再开下一张
+            if self._consume_after_current_if_any():
+                self._log(f"[本单录完后停止] {tag}上一张单已录完，按要求停止后续开单；"
+                          f"剩余未录任务保留待执行（断点已保留，可续跑）")
+                break
             part = f"{tag}单第{ci}/{len(chunks)}张" if len(chunks) > 1 else f"{tag}单"
             self._log(f"===== {part}：{len(chunk)} 条 =====")
             if tp is not None:
@@ -8666,6 +8755,10 @@ class AssistantApp:
             ok_n = len(res["success"])
             fail_n = len(res["failed"])
             ex_n = len(res.get("existing") or [])
+            try:
+                self._float_accumulate_outbound(res)
+            except Exception:
+                pass
             self._log(f"出库流程结束：成功 {ok_n} 条，失败 {fail_n} 条，"
                       + (f"已完成（已存在单号）跳过 {ex_n} 条，" if ex_n else "")
                       + f"共保存 {len(res['docs'])} 张单："
@@ -8975,6 +9068,492 @@ class AssistantApp:
         except Exception as e:
             self._log(f"[断点续跑] 续跑异常: {type(e).__name__}: {e}")
             messagebox.showerror("续跑失败", f"{type(e).__name__}: {e}")
+
+
+# ================================================================
+    # 日志控制浮窗（独立进程）：桥接线程 + 命令处理 + state.json 提供者
+    # ================================================================
+    def _init_float_window(self):
+        ipc = getattr(self, "_float_ipc", None)
+        if ipc is None:
+            return
+        try:
+            ipc.ensure_dir()
+            ipc.clear_stop_flag()
+            self._today_stats = ipc.load_daily_stats()
+        except Exception:
+            pass
+        try:
+            self._float_bridge = ipc.FloatBridge(
+                log=self._log,
+                state_provider=self._float_state,
+                on_stop_flag=self._float_on_stop_flag,
+                handlers={
+                    "calibrate_window": self._float_calibrate_window,
+                    "reconnect_poc": self._float_reconnect_poc,
+                    "restart_poc_connection": self._float_restart_poc_connection,
+                    "clean_logs": self._float_clean_logs,
+                    "exit_assistant": self._float_exit_assistant,
+                    "set_speed": self._float_set_speed,
+                })
+            self._float_bridge.start()
+        except Exception as e:
+            self._float_bridge = None
+            self._log(f"[浮窗] 桥接线程启动失败：{type(e).__name__}: {e}")
+        try:
+            self._spawn_float_window()
+            self._log("[浮窗] 日志控制浮窗已启动（独立进程，始终置顶；急了按浮窗『急停』或 Esc 均可 1 秒内停）")
+        except Exception as e:
+            self._log(f"[浮窗] 启动浮窗进程失败：{type(e).__name__}: {e}")
+
+    def _on_open_float_window(self):
+        """『更多操作 → 打开日志浮窗』：浮窗被手动关闭后可再次拉起。"""
+        p = getattr(self, "_float_proc", None)
+        try:
+            if p is not None and p.poll() is None:
+                self._log("[浮窗] 日志控制浮窗已在运行（如需置前，直接点右侧浮窗即可）")
+                return
+        except Exception:
+            pass
+        try:
+            self._spawn_float_window()
+            self._log("[浮窗] 已重新打开日志控制浮窗（独立进程，始终置顶）")
+        except Exception as e:
+            self._log(f"[浮窗] 打开浮窗失败：{type(e).__name__}: {e}")
+
+    def _spawn_float_window(self):
+        import subprocess
+        import sys
+        exe = sys.executable or ""
+        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(pyw):
+            exe = pyw
+        script = os.path.join(HERE, "poc_float_window.py")
+        if not os.path.exists(script):
+            self._log("[浮窗] 未找到 poc_float_window.py，跳过启动")
+            return
+        flags = 0
+        if os.name == "nt":
+            flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(getattr(subprocess, "DETACHED_PROCESS", 0))
+        self._float_proc = subprocess.Popen(
+            [exe, script, "--pid", str(os.getpid())],
+            cwd=HERE, creationflags=flags, close_fds=True)
+
+    def _close_float_window(self):
+        """主程序退出时自动关闭浮窗进程（双保险：浮窗自己也按主程序 PID 存活退出）。"""
+        ipc = getattr(self, "_float_ipc", None)
+        p = getattr(self, "_float_proc", None)
+        try:
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            if ipc is not None:
+                ipc.clear_stop_flag()
+                st = ipc.read_state()
+                if st:
+                    st["pid"] = 0
+                    st["state"] = "idle"
+                    st["action"] = "助手已退出"
+                    ipc.write_state(st)
+        except Exception:
+            pass
+
+    def _on_app_close(self):
+        """主窗口关闭：停桥接、关浮窗、退主循环。"""
+        try:
+            self._log("[退出] 关闭助手：正在停止浮窗与桥接线程…")
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_float_bridge", None) is not None:
+                self._float_bridge.stop()
+        except Exception:
+            pass
+        try:
+            self._close_float_window()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    # ---------------- state.json 提供者（桥接线程每 ≤1s 调用，禁止读 tk 变量） ----------------
+    def _float_state(self):
+        now = time.time()
+        rc = getattr(self, "run_control", None)
+        snap = {}
+        if rc is not None:
+            try:
+                snap = rc.snapshot()
+            except Exception:
+                snap = {}
+        state = str(snap.get("state") or "idle")
+        next_act = str(snap.get("next_action") or "")
+        tp = getattr(self, "_run_progress", None)
+        total = done = 0
+        if tp is not None and getattr(tp, "data", None):
+            try:
+                sm = tp.summary() or {}
+                total = int(sm.get("total") or 0)
+                done = int(sm.get("done") or 0) + int(sm.get("entered") or 0)
+            except Exception:
+                total = done = 0
+        stage = str(getattr(self, "_float_stage", "") or "")
+        # ---- 当前动作（大字） ----
+        if state in ("idle", ""):
+            action = "空闲 · 等待开始"
+        elif state == "paused":
+            action = f"⏸ 已{snap.get('pause_reason') or '暂停'} · 下一步：{next_act or '—'}"
+        elif state == "pause_pending":
+            action = "⏸ 暂停请求中…（下一个检查点生效）"
+        elif state == "step":
+            action = f"⏭ 单步 · 下一步：{next_act or '—'}"
+        elif state == "stop_pending" or state == "stopping":
+            action = "⏹ 急停中 · 正在收尾（保留断点）"
+        elif state == "after_current_pending":
+            action = "⏹ 本单录完后停止 · 正在录当前单据" + (f"（下一步：{next_act}）" if next_act else "")
+        elif state == "after_current_done":
+            action = "⏹ 本单已录完，按要求停止（断点已保留）"
+        elif state == "stopped":
+            action = "⏹ 已急停（断点已保留）"
+        else:
+            parts = ["录入中"]
+            if stage:
+                parts.append(stage)
+            if total > 0:
+                cur = min(total, done + (1 if next_act else 0))
+                parts.append(f"{cur}/{total}")
+            line = " ".join(p for p in parts[1:] if p) if len(parts) > 1 else ""
+            act = f"正在{next_act}" if next_act and not str(next_act).startswith(("正在", "开单", "写", "保存", "审核")) else (next_act or "执行动作中")
+            action = "录入中" + (f" {line}" if line else "") + f" · {act}"
+            action = action.replace("  ", " ")
+        # ---- POC 连接 ----
+        pst = str(getattr(self, "poc_state", "unknown") or "unknown")
+        if pst == "fail":
+            poc = {"level": "bad", "text": "POC 断开 / 未响应"}
+        elif pst == "ok":
+            poc = {"level": "ok", "text": "POC 已连接"}
+        else:
+            poc = {"level": "off", "text": "POC 未连接"}
+        # ---- 三灯 ----
+        wd_busy = str(getattr(self, "_watchdog_busy_text", "") or "")
+        paused = state in ("paused", "step", "pause_pending")
+        if paused:
+            lamp_wd = {"level": "warn", "text": "计时冻结(暂停)"}
+        elif wd_busy:
+            lamp_wd = {"level": "warn", "text": "POC 忙碌等待"}
+        elif getattr(self, "_run_watchdog", None) is not None:
+            lamp_wd = {"level": "ok", "text": "监控中"}
+        else:
+            lamp_wd = {"level": "ok", "text": "待命"}
+        try:
+            import poc_ledger as _led
+            rows = ((_led.load() or {}).get("rows") or {})
+            biz = str((self._float_ctx or {}).get("biz_date") or "")
+            n_today = sum(1 for k in rows if str(k).startswith(biz)) if biz else 0
+            lamp_dd = {"level": "ok", "text": f"台账 {n_today} 条"}
+        except Exception:
+            lamp_dd = {"level": "warn", "text": "台账不可读"}
+        try:
+            meta = core.cloud_cache_meta() or {}
+        except Exception:
+            meta = {}
+        fver = meta.get("fver")
+        if getattr(self, "_cloud_sync_busy", False):
+            lamp_ds = {"level": "warn", "text": "云端检查中"}
+        elif getattr(self, "_cloud_last_warn_key", ""):
+            lamp_ds = {"level": "warn", "text": "云端有更新未拉取"}
+        elif fver:
+            lamp_ds = {"level": "ok", "text": f"云端最新 fver {fver}"}
+        else:
+            lamp_ds = {"level": "off", "text": "本地数据源"}
+        # ---- 速度 / 耗时 / 缓存 ----
+        try:
+            speed = float((self.cfg.get("adaptive_control") or {}).get("floor", 0.30))
+        except Exception:
+            speed = 0.30
+        started = float(getattr(self, "_float_run_started", 0.0) or 0.0)
+        elapsed = int(now - started) if started and state not in ("idle", "") else 0
+        try:
+            log_path = self._current_log_path()
+        except Exception:
+            log_path = ""
+        return {
+            "pid": os.getpid(),
+            "app": "POC 出入库助手",
+            "version": getattr(self._float_ipc, "APP_VERSION", "2026.12.28"),
+            "state": state,
+            "action": action,
+            "today": self._float_today_snapshot(),
+            "poc": poc,
+            "ctx": dict(self._float_ctx or {}),
+            "lamps": {"watchdog": lamp_wd, "dedupe": lamp_dd, "datasource": lamp_ds},
+            "speed": round(speed, 2),
+            "elapsed_sec": elapsed,
+            "cache_mb": round(float(getattr(self, "_cache_mb", 0.0) or 0.0), 2),
+            "cache_limit_mb": float(getattr(self, "_cache_limit_mb", 500.0) or 500.0),
+            "log_path": log_path,
+        }
+
+    def _float_today_snapshot(self):
+        ipc = getattr(self, "_float_ipc", None)
+        try:
+            with self._today_lock:
+                d = self._today_stats
+                if ipc is not None and (not isinstance(d, dict) or d.get("date") != ipc.today_str()):
+                    d = ipc.load_daily_stats()
+                    self._today_stats = d
+                d = dict(d or {})
+        except Exception:
+            d = {}
+        sn = int(d.get("success_n") or 0)
+        fn = int(d.get("fail_n") or 0)
+        kn = int(d.get("skip_n") or 0)
+        tot = sn + fn + kn
+        d["rate"] = round(sn / tot, 4) if tot else 0.0
+        return d
+
+    def _float_accumulate_outcomes(self, outcomes):
+        """把一批条目终态累计进今日统计（浮窗：成功/失败/跳过 单数+件数）。"""
+        ipc = getattr(self, "_float_ipc", None)
+        if ipc is None or not outcomes:
+            return
+        try:
+            agg = self._outcome_totals(list(outcomes))
+            ok_n, ok_p, _ = agg(("成功", "已存草稿"))
+            fail_n, fail_p, _ = agg(("建档失败", "失败"))
+            skip_n, skip_p, _ = agg(("跳过",))
+            if not (ok_n or fail_n or skip_n):
+                return
+            with self._today_lock:
+                d = ipc.load_daily_stats()
+                d["success_n"] = int(d.get("success_n") or 0) + ok_n
+                d["success_pcs"] = round(float(d.get("success_pcs") or 0.0) + ok_p, 3)
+                d["fail_n"] = int(d.get("fail_n") or 0) + fail_n
+                d["fail_pcs"] = round(float(d.get("fail_pcs") or 0.0) + fail_p, 3)
+                d["skip_n"] = int(d.get("skip_n") or 0) + skip_n
+                d["skip_pcs"] = round(float(d.get("skip_pcs") or 0.0) + skip_p, 3)
+                ipc.save_daily_stats(d)
+                self._today_stats = d
+        except Exception as e:
+            try:
+                self._log(f"[浮窗] 今日统计累计失败：{type(e).__name__}: {e}")
+            except Exception:
+                pass
+
+    def _float_accumulate_outbound(self, res):
+        ipc = getattr(self, "_float_ipc", None)
+        if ipc is None or not isinstance(res, dict):
+            return
+        try:
+            def _pcs(it):
+                try:
+                    return float((it or {}).get("pieces") or 0)
+                except Exception:
+                    return 0.0
+            succ = list(res.get("success") or [])
+            fail = list(res.get("failed") or [])
+            ex = list(res.get("existing") or [])
+            ok_n, ok_p = len(succ), sum(_pcs(x if isinstance(x, dict) else (x[0] if isinstance(x, (list, tuple)) and x else {})) for x in succ)
+            fail_n = len(fail)
+            fail_p = sum(_pcs(x[0] if isinstance(x, (list, tuple)) and x else x) for x in fail)
+            skip_n, skip_p = len(ex), sum(_pcs(x) for x in ex)
+            if not (ok_n or fail_n or skip_n):
+                return
+            with self._today_lock:
+                d = ipc.load_daily_stats()
+                d["success_n"] = int(d.get("success_n") or 0) + ok_n
+                d["success_pcs"] = round(float(d.get("success_pcs") or 0.0) + ok_p, 3)
+                d["fail_n"] = int(d.get("fail_n") or 0) + fail_n
+                d["fail_pcs"] = round(float(d.get("fail_pcs") or 0.0) + fail_p, 3)
+                d["skip_n"] = int(d.get("skip_n") or 0) + skip_n
+                d["skip_pcs"] = round(float(d.get("skip_pcs") or 0.0) + skip_p, 3)
+                ipc.save_daily_stats(d)
+                self._today_stats = d
+        except Exception:
+            pass
+
+    def _consume_after_current_if_any(self):
+        rc = getattr(self, "run_control", None)
+        if rc is None:
+            return False
+        try:
+            if rc.after_current_requested():
+                return bool(rc.consume_after_current())
+        except Exception:
+            pass
+        return False
+
+    # ---------------- stop.flag 回调（桥接线程） ----------------
+    def _float_on_stop_flag(self, mode, flag):
+        rc = getattr(self, "run_control", None)
+        if rc is None or not rc.is_active():
+            self._log(f"[浮窗] 收到停止标志 mode={mode}，但当前没有运行中的任务 → 已忽略并清除 stop.flag")
+            return False
+        if str(mode).lower() in ("after_current", "aftercurrent", "after"):
+            return bool(rc.request_stop("after_current", reason="浮窗：本单录完后停止", via="float_flag"))
+        ok = bool(rc.request_stop("abort", reason="浮窗急停（stop.flag）", via="float_flag"))
+        if not ok:
+            self._log(f"[浮窗] 收到急停 stop.flag，但没有活动任务 → 已忽略并清除标志")
+        return ok
+
+    # ---------------- 浮窗命令处理（桥接线程；需要界面的用 self._ui 抛回主线程） ----------------
+    def _float_set_speed(self, payload):
+        try:
+            v = round(float(payload.get("value")), 2)
+        except Exception:
+            return "[浮窗] 设置操作速度失败：数值无效"
+        v = max(0.10, min(3.0, v))
+        old = dict((self.cfg.get("adaptive_control") or {}))
+        cap = float(old.get("cap", 3.00) or 3.00)
+        cap = max(round(v + 0.05, 2), cap) if v < 3.0 else 3.05
+        new = {"floor": v, "cap": round(cap, 2), "step": 0.05, "up_step": 0.20}
+        self.cfg["adaptive_control"] = new
+        try:
+            self._save_cfg()
+        except Exception:
+            pass
+        try:
+            if self._adaptive_mod is not None:
+                self._adaptive_mod.AdaptiveTuner().set_settings(floor=v, cap=round(cap, 2), step=0.05, up_step=0.20)
+        except Exception as e:
+            self._log(f"[浮窗] 写入自适应调速失败（仅配置生效）：{e}")
+        self._log(f"[浮窗] 操作速度已设为 {v:.2f}s（最小动作间隔 floor={v:.2f}，上限 cap={cap:.2f}，平滑 step=0.05 / up_step=0.20）")
+        return ""
+
+    def _float_calibrate_window(self, payload):
+        """浮窗『校准窗口』：重新定位 POC 主窗 → 最大化置前 → 记录窗口区域 → 清控件定位缓存。"""
+        import time as _t
+        res = "[浮窗] 校准窗口："
+        try:
+            import win32gui
+            import win32con
+            title = str(self.cfg.get("poc_window_title") or "POC")
+            hwnd = int(win32gui.FindWindow(None, title) or 0)
+            if not hwnd:
+                def _find(h, _l):
+                    nonlocal hwnd
+                    try:
+                        if win32gui.IsWindowVisible(h) and title.lower() in (win32gui.GetWindowText(h) or "").lower():
+                            hwnd = hwnd or h
+                    except Exception:
+                        pass
+                    return True
+                win32gui.EnumWindows(_find, None)
+            if not hwnd:
+                self._log(res + f"未找到标题包含「{title}」的 POC 主窗口（请先打开 POC）")
+                return res + "失败：未找到 POC 主窗口"
+            try:
+                win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            _t.sleep(0.4)
+            l, t, r, b = win32gui.GetWindowRect(hwnd)
+            cleared = 0
+            try:
+                if self._adaptive_mod is not None:
+                    tuner = self._adaptive_mod.AdaptiveTuner()
+                    loc = (tuner.data or {}).get("_locators")
+                    if isinstance(loc, dict) and loc:
+                        cleared = len(loc)
+                        tuner.data["_locators"] = {}
+                        tuner._save()
+            except Exception:
+                pass
+            msg = (f"{res}已重新定位 POC 主窗口 句柄=0x{hwnd:X}，区域=({l},{t})-({r},{b}) "
+                   f"{r - l}x{b - t}，已最大化并置前；清除控件定位缓存 {cleared} 项，下次动作重新识别")
+            self._log(msg)
+            return ""
+        except Exception as e:
+            self._log(f"{res}失败：{type(e).__name__}: {e}")
+            return res + f"失败：{e}"
+
+    def _float_reconnect_poc(self, payload):
+        self._ui(self.reconnect_poc)
+        return "[浮窗] 已提交『重连 POC』给助手主界面处理（若主界面卡死不会执行，可改点『重启 POC 连接』）"
+
+    def _float_restart_poc_connection(self, payload):
+        """浮窗『重启 POC 连接』：不关闭 POC 程序，后台重新创建 COM 会话并重新附着 POC 主窗。"""
+        def _work():
+            import poc_com
+            try:
+                with poc_com.ComSession(self._log, "重启POC连接") as sess:
+                    if sess.error:
+                        why = f"COM 初始化失败：{sess.error}"
+                        self._log(f"[浮窗] 重启 POC 连接失败：{why}")
+                        self._ui(lambda m=why: self._set_poc_fence(False, m))
+                        return
+                    from poc_outbound import PocClient, ANCHORS
+                    rt = dict(self.cfg["runtime"])
+                    rt["dry_run"] = True
+                    cl = PocClient(rt, ANCHORS, full_cfg=self.cfg)
+                    cl.attach()
+                self._log("[浮窗] 重启 POC 连接成功：已释放旧连接并重新附着 POC 主窗口（未关闭 POC 程序）")
+                self._ui(lambda: self._set_poc_fence(True))
+            except Exception as e:
+                reason = ""
+                try:
+                    reason = poc_com.describe(e)
+                except Exception:
+                    reason = f"{type(e).__name__}: {e}"
+                self._log(f"[浮窗] 重启 POC 连接失败：{reason}")
+                self._ui(lambda m=reason: self._set_poc_fence(False, m))
+        threading.Thread(target=self._com_thread(_work, "重启POC连接"), daemon=True).start()
+        return ""
+
+    def _float_clean_logs(self, payload):
+        lm = getattr(self, "_log_manager", None)
+        if lm is None:
+            return "[浮窗] 清理日志失败：日志管理器未加载"
+        try:
+            res = lm.archive_and_clear()
+            moved = len(res.get("moved") or [])
+            cleared = len(res.get("cleared") or [])
+            self._log(f"[浮窗] 清理日志完成：归档 {moved} 个文件 → {res.get('archive') or ''}；当期运行日志已清空 {cleared} 个")
+            return ""
+        except Exception as e:
+            self._log(f"[浮窗] 清理日志失败：{type(e).__name__}: {e}")
+            return ""
+
+    def _float_exit_assistant(self, payload):
+        self._ui(self._float_do_exit_assistant)
+        return ""
+
+    def _float_do_exit_assistant(self):
+        try:
+            self._log("[浮窗] 点击『退出助手』：停止当前任务（如有）并退出助手主程序，浮窗随之退出")
+        except Exception:
+            pass
+        try:
+            rc = getattr(self, "run_control", None)
+            if rc is not None and rc.is_active():
+                rc.request_stop("abort", reason="浮窗：退出助手", via="float")
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_float_bridge", None) is not None:
+                self._float_bridge.stop()
+        except Exception:
+            pass
+        try:
+            self._close_float_window()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        try:
+            os._exit(0)
+        except Exception:
+            pass
 
 
 def main():

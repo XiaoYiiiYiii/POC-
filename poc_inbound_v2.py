@@ -196,6 +196,36 @@ class InboundV2:
                 pass
         return self
 
+    def _after_current_hit(self):
+        """『本单录完后停止』：当前单据已录完、准备开下一张单前调用。有请求返回 True（由调用方收尾并消费）。"""
+        rc = getattr(self.c, "run_control", None)
+        if rc is None:
+            return False
+        try:
+            return bool(rc.after_current_requested())
+        except Exception:
+            return False
+
+    def _finish_after_current(self):
+        """『本单录完后停止』生效：消费请求（删 stop.flag）、把未录条目标 PAUSED、写日志。返回 True=确实按此停止。"""
+        rc = getattr(self.c, "run_control", None)
+        if rc is None:
+            return False
+        try:
+            if not rc.consume_after_current():
+                return False
+        except Exception:
+            return False
+        self.stopped_after_current = True
+        n_left = 0
+        for o in self.outcomes:
+            if o.state is None:
+                o.mark(RowOutcome.PAUSED, "用户选择『本单录完后停止』，剩余未录，待续跑")
+                n_left += 1
+        self.log(f"  [本单录完后停止] 当前单据已录完并保存，按要求停止开后续单据；"
+                 f"剩余未录 {n_left} 条保持待执行（断点已保留，可续跑）")
+        return True
+
     @staticmethod
     def _fail_signature(text):
         s = str(text or "")
@@ -2828,6 +2858,7 @@ class InboundV2:
         rows_all.extend(list(no_sup or []))
         self.outcomes = [RowOutcome(r) for r in rows_all]
         self.manual_weight_batches = []   # AA/AAA 定重报表漏填重量且 POC 未自动带出：不中止，收尾统一提示人工补
+        self.stopped_after_current = False  # 浮窗『本单录完后停止』生效标记
         # 用 id(源行 dict) 做键，便于回填终态
         self._outcome_by_row = {id(o.row): o for o in self.outcomes}
         if self.preview_mode:
@@ -2868,6 +2899,11 @@ class InboundV2:
         group_idx = 0
         for sup, rows in groups.items():
             if stop_all:
+                break
+            # 浮窗『本单录完后停止』：上一张单已完整录完保存 → 不再开下一张；剩余条目保留待续跑
+            if self._after_current_hit():
+                self._finish_after_current()
+                stop_all = True
                 break
             group_idx += 1
             if not rows:
@@ -3050,10 +3086,14 @@ class InboundV2:
             self.c.doc_hwnd = None
 
         if stop_all:
-            for o in self.outcomes:
-                if o.state is None:
-                    o.mark(RowOutcome.FAILED, "连续同因失败已止损，剩余任务未执行")
-            self.log("  [止损] 本次任务已中止，剩余未执行行已标记失败，请查看截图与日志后重试")
+            if not getattr(self, "stopped_after_current", False):
+                for o in self.outcomes:
+                    if o.state is None:
+                        o.mark(RowOutcome.FAILED, "连续同因失败已止损，剩余任务未执行")
+                self.log("  [止损] 本次任务已中止，剩余未执行行已标记失败，请查看截图与日志后重试")
+        elif self._after_current_hit():
+            # 请求在最后一张单据录完后才到达：照样消费掉（删除 stop.flag、保留已完成的全部结果）
+            self._finish_after_current()
         return self._summary()
 
     def _data_ok(self, row):

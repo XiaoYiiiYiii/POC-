@@ -68,6 +68,8 @@ class AdaptiveTuner:
         self.data = {}
         self.settings = dict(DEFAULT_SETTINGS)
         self.mode = "normal"
+        # 可中断睡眠钩子：由录入客户端注入 RunControl.checkpoint，保证盲等期间也能 1 秒内响应急停/暂停
+        self.interrupt_cb = None
         self._load()
         if settings:
             self.set_settings(**settings)
@@ -335,6 +337,19 @@ class AdaptiveTuner:
         return {}
 
     # ---------- 等待 / 睡眠 ----------
+    def _isleep(self, seconds):
+        """分段可中断睡眠：每 0.08s 调一次 interrupt_cb（RunControl.checkpoint），
+        确保盲等/轮询里按 Esc 或浮窗急停也能在 1 秒内生效。"""
+        cb = getattr(self, "interrupt_cb", None)
+        end = time.time() + max(0.0, float(seconds or 0))
+        while True:
+            if cb is not None:
+                cb()     # 异常（含 StopTaskError）直接向上抛给录入流程
+            remain = end - time.time()
+            if remain <= 0:
+                break
+            time.sleep(min(0.08, remain))
+
     def wait(self, key: str, predicate, timeout: float = 3.0, interval: float = 0.1) -> bool:
         """轮询等待 predicate 就绪，按实际结果调整档位。返回是否就绪。"""
         t0 = time.time()
@@ -348,12 +363,12 @@ class AdaptiveTuner:
                         break
                 except Exception:
                     pass
-                time.sleep(interval)
+                self._isleep(interval)
             self.record(key, time.time() - t0, ready)
             return ready
         e = self._entry(key)
         # 先按当前档位首等（不低于下限），再进入轮询
-        time.sleep(max(float(e["floor"]), float(e["delay"])))
+        self._isleep(max(float(e["floor"]), float(e["delay"])))
         ready = False
         while time.time() - t0 < timeout:
             try:
@@ -362,7 +377,7 @@ class AdaptiveTuner:
                     break
             except Exception:
                 pass
-            time.sleep(interval)
+            self._isleep(interval)
         self.observe(key, time.time() - t0, ready)
         return ready
 
@@ -377,7 +392,7 @@ class AdaptiveTuner:
                     break
             except Exception:
                 pass
-            time.sleep(interval)
+            self._isleep(interval)
         e = self._entry("verify_" + str(key or "step"))
         e["calls"] += 1
         el = time.time() - t0
@@ -392,8 +407,8 @@ class AdaptiveTuner:
         return ready
 
     def sleep(self, key: str):
-        """纯盲等点：按当前档位 sleep（校验类不压缩，走下限固定等待）。"""
+        """纯盲等点：按当前档位 sleep（校验类不压缩，走下限固定等待）。分段可中断。"""
         if self._is_verify_key(key):
-            time.sleep(0.10 if self.mode == "preview" else float(self.settings["floor"]))
+            self._isleep(0.10 if self.mode == "preview" else float(self.settings["floor"]))
             return
-        time.sleep(self.get(key))
+        self._isleep(self.get(key))

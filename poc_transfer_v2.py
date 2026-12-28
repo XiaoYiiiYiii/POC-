@@ -612,6 +612,7 @@ class TransferV2(InboundV2):
         rows_all = list(rows or [])
         self.outcomes = [RowOutcome(r) for r in rows_all]
         self.manual_weight_batches = []
+        self.stopped_after_current = False  # 浮窗『本单录完后停止』生效标记
         by_row = {id(o.row): o for o in self.outcomes}
         if self.preview_mode:
             self.log("=== 预演模式（只填不保存）：调拨入库完整开单/写表头/写明细/逐行回读，停在保存前；不保存、不审核、不生成单号 ===")
@@ -654,6 +655,11 @@ class TransferV2(InboundV2):
         # 按需建档：不再预先集中扫描整张清单；只有调拨录入时查询窗查不到批号才现场建档
         for wh, grp in groups.items():
             if stop_all:
+                break
+            # 浮窗『本单录完后停止』：上一张调拨单已完整录完保存 → 不再开下一张；剩余条目保留待续跑
+            if self._after_current_hit():
+                self._finish_after_current()
+                stop_all = True
                 break
             self.log(f"=== 调拨入库单：调出仓「{wh}」，{len(grp)} 条 ===")
             try:
@@ -808,8 +814,12 @@ class TransferV2(InboundV2):
             self.c.doc_hwnd = None
 
         if stop_all:
-            for o in self.outcomes:
-                if o.state is None:
-                    o.mark(RowOutcome.FAILED, "连续同因失败已止损，剩余任务未执行")
-            self.log("  [止损] 本次任务已中止，剩余未执行行已标记失败，请查看截图与日志后重试")
+            if not getattr(self, "stopped_after_current", False):
+                for o in self.outcomes:
+                    if o.state is None:
+                        o.mark(RowOutcome.FAILED, "连续同因失败已止损，剩余任务未执行")
+                self.log("  [止损] 本次任务已中止，剩余未执行行已标记失败，请查看截图与日志后重试")
+        elif self._after_current_hit():
+            # 请求在最后一张调拨单录完后才到达：照样消费掉（删除 stop.flag、保留已完成的全部结果）
+            self._finish_after_current()
         return self._summary()

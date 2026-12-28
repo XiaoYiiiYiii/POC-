@@ -17,13 +17,19 @@ import threading
 import time
 from ctypes import wintypes
 
+try:
+    import poc_float_ipc as _ipc
+except Exception:      # 独立自测时允许没有 ipc 模块
+    _ipc = None
+
 
 class StopTaskError(BaseException):
-    """用户急停（Esc）：终止本次任务并保留断点（已完成条目、当前条目、POC 会话状态）。"""
+    """用户急停（Esc / 浮窗急停）：终止本次任务并保留断点（已完成条目、当前条目、POC 会话状态）。"""
 
     def __init__(self, reason="用户急停（Esc）"):
         super().__init__(reason)
         self.reason = reason
+        self.via = "hotkey"
 
 
 # ---- Windows 热键：修饰键与虚拟键码 ----
@@ -104,6 +110,13 @@ class RunControl:
         self._hotkey_stop = threading.Event()
         self._key_lock = threading.Lock()
         self._last_key_time = {}
+        # 浮窗 stop.flag：abort（急停）/ after_current（本单录完后停止）
+        self._ipc = _ipc
+        self._flag_sig = None
+        self._stop_reason = "用户急停（Esc）"
+        self._stop_via = "hotkey"
+        self._after_current = False
+        self._after_current_reason = ""
 
     # ---------- 看门狗挂接 ----------
     def bind_watchdog(self, wd):
@@ -121,6 +134,12 @@ class RunControl:
             self._pause_reason = ""
             self._next_action = ""
             self._state = "running"
+            self._stop_reason = "用户急停（Esc）"
+            self._stop_via = "hotkey"
+            self._after_current = False
+            self._after_current_reason = ""
+            self._flag_sig = None
+        self._clear_flag()
         self._resume.set()
         self._start_hotkeys()
         self._log_ts("开始本次任务（热键：%s）" % self.describe())
@@ -136,6 +155,10 @@ class RunControl:
             self._step_requested = False
             self._paused = False
             self._state = "idle"
+            self._after_current = False
+            self._after_current_reason = ""
+            self._flag_sig = None
+        self._clear_flag()
         self._resume.set()
         self._unfreeze()
         self._log_ts("结束本次任务")
@@ -254,7 +277,7 @@ class RunControl:
                 self._pause_requested = False
                 self._step_requested = False
                 self._paused = False
-                self._state = "running"
+                self._state = "after_current_pending" if self._after_current else "running"
                 self._resume.set()
                 self._log_ts("继续（F9）")
                 self._notify("running", "继续")
@@ -265,17 +288,7 @@ class RunControl:
                 self._notify("pause_pending", "暂停请求")
 
     def _on_stop_key(self):
-        with self._lock:
-            if not self._active:
-                return
-            self._stop_requested = True
-            self._pause_requested = False
-            self._step_requested = False
-            self._paused = False
-            self._state = "stopping"
-            self._resume.set()
-        self._log_ts("急停请求（Esc）：将在下一个检查点终止任务（保留断点）")
-        self._notify("stop_pending", "急停请求")
+        self.request_stop("abort", reason="用户急停（Esc）", via="hotkey")
 
     def _on_step_key(self):
         with self._lock:
@@ -289,6 +302,102 @@ class RunControl:
         self._log_ts("单步（F10）：执行下一步动作后暂停")
         self._notify("step", "单步")
 
+    # ---------- 外部请求（浮窗 stop.flag / 浮窗按钮） ----------
+    def request_stop(self, mode="abort", reason="", via="float"):
+        """请求停止本次任务。返回 True=已被接受（有活动任务）；False=当前没有运行中的任务。
+
+        mode='abort'        立即急停：下一个检查点抛 StopTaskError（保留断点，等同 Esc）
+        mode='after_current' 本单录完后停止：不打断当前单据，录完保存后在下一张开单前停
+        """
+        m = str(mode or "abort").lower()
+        prefix = "用户急停（Esc）" if via == "hotkey" else (reason or "浮窗请求")
+        with self._lock:
+            if not self._active:
+                return False
+            if m in ("after_current", "aftercurrent", "after"):
+                already = self._after_current
+                if not already:
+                    self._after_current = True
+                    self._after_current_reason = prefix
+                    self._state = "after_current_pending"
+                self._pause_requested = False
+                self._step_requested = False
+                if self._paused:
+                    self._paused = False
+                    self._resume.set()
+            else:
+                already = self._stop_requested
+                self._stop_requested = True
+                self._stop_reason = prefix
+                self._stop_via = via
+                self._pause_requested = False
+                self._step_requested = False
+                self._paused = False
+                self._state = "stopping"
+                self._resume.set()
+        if already:
+            return True      # 同一请求可能同时被桥接线程与录入线程检查点读到，只记一次日志
+        if m in ("after_current", "aftercurrent", "after"):
+            self._log_ts("『本单录完后停止』请求（%s）：当前单据录完后停止，不打断正在录入的单据" % prefix)
+            self._notify("after_current_pending", "本单录完后停止")
+        else:
+            extra = "（浮窗 stop.flag）" if via != "hotkey" else ""
+            self._log_ts("急停请求%s：%s；将在下一个检查点终止任务（保留断点）" % (extra, prefix))
+            self._notify("stop_pending", "急停请求")
+        return True
+
+    def after_current_requested(self):
+        with self._lock:
+            return bool(self._after_current)
+
+    def consume_after_current(self):
+        """『本单录完后停止』生效：当前单据已录完。删除 stop.flag 并返回 True；未请求返回 False。"""
+        with self._lock:
+            if not self._after_current:
+                return False
+            self._after_current = False
+            self._after_current_reason = ""
+            if self._state == "after_current_pending":
+                self._state = "after_current_done"
+        self._clear_flag()
+        self._log_ts("『本单录完后停止』生效：当前单据已录完，停止后续开单（断点已保留）")
+        self._notify("after_current_done", "本单录完后停止")
+        return True
+
+    # ---------- stop.flag（浮窗写，主程序读） ----------
+    def _clear_flag(self):
+        ipc = self._ipc
+        if ipc is None:
+            return
+        try:
+            ipc.clear_stop_flag()
+        except Exception:
+            pass
+
+    def _poll_stop_flag(self):
+        """在检查点里直接读 stop.flag：不依赖主界面消息循环，界面卡死也能在 1 秒内停。"""
+        ipc = self._ipc
+        if ipc is None or not self._active:
+            return
+        flag = None
+        try:
+            flag = ipc.read_stop_flag()
+        except Exception:
+            flag = None
+        if not flag:
+            return
+        sig = (str(flag.get("mode") or "abort"), str(flag.get("ts") or ""))
+        if sig == self._flag_sig:
+            return
+        self._flag_sig = sig
+        mode = str(flag.get("mode") or "abort").lower()
+        if mode in ("after_current", "aftercurrent", "after"):
+            if not self.after_current_requested():
+                self.request_stop("after_current", reason="浮窗：本单录完后停止", via="float_flag")
+            return
+        if not self._stop_requested:
+            self.request_stop("abort", reason="浮窗急停（stop.flag）", via="float_flag")
+
     # ---------- 检查点（录入线程调用） ----------
     def set_next_action(self, label):
         with self._lock:
@@ -301,24 +410,31 @@ class RunControl:
                 "paused": self._paused,
                 "pause_reason": self._pause_reason,
                 "next_action": self._next_action,
+                "after_current": bool(self._after_current),
                 "keys": dict(self._keys),
             }
 
     def checkpoint(self, next_action=""):
         """每个动作前后、每次等待轮询里调用。
 
-        - 急停：抛 StopTaskError（保留断点）。
-        - 单步 / 暂停：设置 paused 后阻塞等待继续 / 急停。
+        - stop.flag（浮窗）：每次检查点直接读文件 → 立即急停 / 本单录完后停止
+        - 急停：抛 StopTaskError（保留断点），并删除 stop.flag
+        - 单步 / 暂停：设置 paused 后阻塞等待继续 / 急停
         """
         if not self._active:
             return
+        self._poll_stop_flag()
         if next_action:
             with self._lock:
                 self._next_action = next_action
-        reason = ""
+        hit_stop = False
+        stop_reason = ""
+        stop_via = "hotkey"
         with self._lock:
             if self._stop_requested:
-                reason = "用户急停（Esc）"
+                hit_stop = True
+                stop_reason = self._stop_reason or "用户急停（Esc）"
+                stop_via = self._stop_via
                 self._stop_requested = False
                 self._pause_requested = False
                 self._step_requested = False
@@ -332,7 +448,6 @@ class RunControl:
                     self._state = "paused"
                     self._pause_reason = "单步暂停"
                     self._resume.clear()
-                    reason = "单步暂停"
             elif self._pause_requested:
                 self._pause_requested = False
                 if not self._paused:
@@ -340,11 +455,13 @@ class RunControl:
                     self._state = "paused"
                     self._pause_reason = "暂停"
                     self._resume.clear()
-                    reason = "暂停"
-        if reason == "用户急停（Esc）":
+        if hit_stop:
+            self._clear_flag()
             self._unfreeze()
-            self._log_ts("急停生效：%s（断点已保留）" % reason)
-            raise StopTaskError(reason)
+            self._log_ts("急停生效：%s（断点已保留，stop.flag 已清除）" % stop_reason)
+            err = StopTaskError(stop_reason)
+            err.via = stop_via
+            raise err
         if self._paused:
             self._wait_paused()
 
@@ -354,8 +471,12 @@ class RunControl:
         self._notify("paused", reason)
         self._log_ts("%s生效：当前步骤 / 下一步 = %s" % (reason, self._next_action or "—"))
         while True:
+            # 暂停等待期间同样轮询 stop.flag：暂停中浮窗点急停也要立刻生效
+            self._poll_stop_flag()
             with self._lock:
                 if self._stop_requested:
+                    stop_reason = self._stop_reason or "用户急停（Esc）"
+                    stop_via = self._stop_via
                     self._stop_requested = False
                     self._pause_requested = False
                     self._step_requested = False
@@ -363,8 +484,11 @@ class RunControl:
                     self._state = "stopped"
                     self._resume.set()
                     self._unfreeze()
-                    self._log_ts("急停生效：用户急停（Esc）（断点已保留）")
-                    raise StopTaskError("用户急停（Esc）")
+                    self._clear_flag()
+                    self._log_ts("急停生效：%s（断点已保留，stop.flag 已清除）" % stop_reason)
+                    err = StopTaskError(stop_reason)
+                    err.via = stop_via
+                    raise err
                 if not self._paused:
                     break
             self._resume.wait(0.1)
