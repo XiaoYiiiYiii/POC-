@@ -3232,6 +3232,31 @@ class InboundV2:
                 "status": d.get("status") or "",
             })
         index = {(u.norm_name(x["doc_no"]), u.norm_name(x["batch"])): x for x in self.readback_rows}
+        # 兜底：若某个成功单据按单号+批号查不到，重读一次 POC 列表明细再合并
+        # （首次点首行详情偶发慢/未开窗会造成回读漏一单，不能因此把已保存的单标成待确认/新增）
+        _pending = [o for o in self.outcomes
+                    if o.state in (RowOutcome.SUCCESS, RowOutcome.DRAFT)
+                    and (u.norm_name(o.doc_no), u.norm_name(o.batch)) not in index]
+        if _pending:
+            self.log(f"  [回读重试] {len(_pending)} 条未查到（" +
+                     "、".join(str(o.batch) for o in _pending) + "），重新读取 POC 列表明细一次…")
+            try:
+                _det2 = self.c.read_existing_details() or []
+            except Exception as e:
+                _det2 = []
+                self.log(f"  [回读重试] 重新读取异常：{type(e).__name__}: {e}")
+            for d in _det2:
+                row = {
+                    "doc_no": str(d.get("doc_no") or "").strip(),
+                    "batch": str(d.get("batch") or "").strip(),
+                    "pieces": d.get("pieces"),
+                    "weight": d.get("weight"),
+                    "status": d.get("status") or "",
+                }
+                k = (u.norm_name(row["doc_no"]), u.norm_name(row["batch"]))
+                if k not in index:
+                    index[k] = row
+                    self.readback_rows.append(row)
         for o in self.outcomes:
             if o.state not in (RowOutcome.SUCCESS, RowOutcome.DRAFT):
                 continue

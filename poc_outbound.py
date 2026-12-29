@@ -5118,11 +5118,67 @@ class PocClient:
             time.sleep(0.4)
         return details
 
+    def _wait_doc_hwnd(self, timeout=3.5):
+        """等单据窗打开（轮询）：首次点详情可能因列表刚激活/焦点未落而慢半拍，不能只看一眼就跳过。"""
+        end = time.time() + float(timeout)
+        while True:
+            try:
+                h = self._find_child_hwnd(self.DOC_TITLE)
+            except Exception:
+                h = None
+            if h:
+                return h
+            if time.time() >= end:
+                return None
+            time.sleep(0.25)
+
+    def _open_doc_from_list_row(self, r, attempts=2, wait_each=3.5, log=None):
+        """从列表行点击『详情』打开单据窗：每行最多重试 attempts 次，每次重读行矩形再点，
+        避免首行因焦点/加载慢没开出单据窗就被静默跳过（导致回读漏单、界面误标「新增」）。"""
+        import pyautogui
+        rows_fn = getattr(self, "_list_doc_rows", None)
+        for i in range(max(1, int(attempts))):
+            rect = r.get("detail_rect")
+            if rect is None:
+                return None
+            try:
+                self._force_front(self.main.NativeWindowHandle, maximize=True)
+                time.sleep(0.15)
+                child = self._find_mdi_child(self.LIST_NAME) or self.main
+                if child is not None and int(getattr(child, "NativeWindowHandle", 0) or 0):
+                    self._force_front(child.NativeWindowHandle, maximize=False)
+                    time.sleep(0.25)
+            except Exception:
+                pass
+            pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            h = self._wait_doc_hwnd(timeout=wait_each)
+            if h:
+                self.doc_hwnd = h
+                try:
+                    self._force_front(h, maximize=False)
+                    time.sleep(0.25)
+                except Exception:
+                    pass
+                return h
+            if log:
+                log(f"[回读] 单据 {r.get('doc_no', '')} 第 {i + 1}/{attempts} 次点『详情』未打开单据窗"
+                    + ("，重试…" if i + 1 < attempts else ""))
+            time.sleep(0.5)
+            # 重试前按单号重读一次列表行矩形（列表可能刷新/滚动导致坐标变化）
+            if callable(rows_fn):
+                try:
+                    for rr in rows_fn() or []:
+                        if str(rr.get("doc_no") or "").strip() == str(r.get("doc_no") or "").strip():
+                            r = rr
+                            break
+                except Exception:
+                    pass
+        return None
+
     def read_existing_details(self, skip_navigate=False):
         """只读遍历当前列表所有已有单据，回读明细行（不弃审、不保存）。
         返回 [{batch, grade, pieces, weight, doc_no, supplier}]，供清单比对标记已录/新增。
         skip_navigate=True：调用方刚导航并同步过业务日期，直接读当前页，避免再次切页把日期/焦点带偏。"""
-        import pyautogui
         if not skip_navigate:
             self.navigate_to(self.LIST_NAME)
             time.sleep(1.0)
@@ -5131,25 +5187,23 @@ class PocClient:
         _child = self._find_mdi_child(self.LIST_NAME) or self.main
         if _child is not None:
             # 从别的列表切过来时本页签可能在后台，不前置的话点击会落到前台另一张表上、开不了单据窗
-            self._force_front(_child.NativeWindowHandle, maximize=False)
+            try:
+                self._force_front(int(self.main.NativeWindowHandle), maximize=True)
+                time.sleep(0.15)
+                if int(getattr(_child, "NativeWindowHandle", 0) or 0) != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
+                    self._force_front(_child.NativeWindowHandle, maximize=False)
+            except Exception:
+                pass
             time.sleep(0.4)
         rows = self._list_doc_rows()
         details = []
         seen = set()
-        for r in rows:
-            doc_no = str(r.get("doc_no") or "").strip()
-            if not doc_no or doc_no in seen:
-                continue
-            seen.add(doc_no)
-            rect = r.get("detail_rect")
-            if rect is None:
-                continue
-            pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-            time.sleep(1.5)
-            h = self._find_child_hwnd(self.DOC_TITLE)
-            if not h:
-                continue
+        missing = []
+        log = self._ensure_log()
+
+        def _read_doc(r, doc_no, h):
             self.doc_hwnd = h
+            n0 = len(details)
             for cols in self._detail_cells().values():
                 b = cols.get("批号", {}).get("value")
                 if not b or not str(b).strip():
@@ -5162,8 +5216,57 @@ class PocClient:
                     "doc_no": doc_no,
                     "supplier": str(r.get("supplier") or ""),
                 })
+            if len(details) == n0:
+                log(f"[回读] 单据 {doc_no} 单据窗已打开但未读到明细行")
             self.close_doc()
             time.sleep(0.4)
+
+        for r in rows:
+            doc_no = str(r.get("doc_no") or "").strip()
+            if not doc_no or doc_no in seen:
+                continue
+            seen.add(doc_no)
+            if r.get("detail_rect") is None:
+                log(f"[回读] 单据 {doc_no} 取不到『详情』按钮位置，跳过")
+                missing.append(doc_no)
+                continue
+            h = self._open_doc_from_list_row(r, attempts=3, wait_each=4.0, log=log)
+            if not h:
+                log(f"[回读] 单据 {doc_no} 重试 3 次后仍未打开单据窗，稍后第二轮补读")
+                missing.append(doc_no)
+                continue
+            _read_doc(r, doc_no, h)
+        # 第二轮补读：把第一轮没打开单据窗的单据补回来（刷新列表后按单号定位再点详情）
+        if missing:
+            log(f"[回读] 第一轮漏读 {len(missing)} 张单（{'、'.join(missing)}），刷新列表后补读…")
+            try:
+                ckq = getattr(self, "_click_list_query", None)
+                if callable(ckq):
+                    ckq(self.LIST_NAME, wait=1.5)
+                else:
+                    time.sleep(1.5)
+            except Exception:
+                time.sleep(1.5)
+            try:
+                rows2 = self._list_doc_rows()
+            except Exception:
+                rows2 = []
+            for doc_no in missing:
+                r2 = next((x for x in rows2 if str(x.get("doc_no") or "").strip() == doc_no), None)
+                if r2 is None or r2.get("detail_rect") is None:
+                    log(f"[回读] 补读找不到行/详情按钮：{doc_no}")
+                    continue
+                h = self._open_doc_from_list_row(r2, attempts=2, wait_each=4.0, log=log)
+                if not h:
+                    log(f"[回读] 补读仍失败：{doc_no}")
+                    continue
+                _read_doc(r2, doc_no, h)
+            got_docs = {str(d.get("doc_no") or "").strip() for d in details}
+            still = [d for d in missing if d not in got_docs]
+            if still:
+                log(f"[回读] 第二轮后仍漏读：{'、'.join(still)}")
+            else:
+                log(f"[回读] 第二轮补读完成，漏读单据已全部读回（共 {len(details)} 行明细）")
         return details
 
 

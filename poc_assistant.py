@@ -3914,6 +3914,10 @@ class AssistantApp:
                 rt = dict(self.cfg["runtime"]); rt["dry_run"] = True
                 cl = cls(rt, ANCHORS, full_cfg=self.cfg)
                 cl.attach()
+                try:
+                    cl.page_log = self._log
+                except Exception:
+                    pass
                 list_name = getattr(cl, "LIST_NAME", "")
                 if date and date_sync_enabled:
                     if not sync_logged:
