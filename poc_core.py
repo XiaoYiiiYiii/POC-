@@ -7,11 +7,13 @@
   inbound_transfer    其他入库·调拨转入（G 列件数>0，备注含“转入”）
 """
 import csv
+import difflib
 import json
 import os
 import re
 import shutil
 import time
+import unicodedata
 import datetime
 
 import openpyxl
@@ -81,6 +83,83 @@ def brand_stop_keywords(cfg: dict = None) -> list:
     """停供/取消类词：命中标记「不入库-待确认」。"""
     kws = list(BRAND_STOP_KEYWORDS) + list((cfg or {}).get("brand_stop_keywords") or [])
     return [str(k).strip() for k in kws if k and str(k).strip()]
+
+
+# ==================== 品牌精确校验 / 候选（只校验提示，绝不静默替换） ====================
+def norm_brand_key(text) -> str:
+    """品牌比对键：仅做全半角/空白/大小写归一，不做字形改写。"""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    s = re.sub(r"\s+", "", s)
+    s = s.replace("（", "(").replace("）", ")")
+    return s.casefold()
+
+
+def resolve_brand_exact(raw: str, cfg: dict = None, extra_whitelist=None):
+    """全字符串精确匹配白名单 / 用户维护别名表。
+    返回 (最终品牌, match_kind)：match_kind ∈ {'whitelist','alias',''}。
+    精确白名单优先于别名（如「华亚星海」本身是白名单品牌，不被别名改写成「星海」）。
+    未知品牌绝不在此处替换，返回 (None, '')，由调用方标「品牌待确认」。"""
+    key = norm_brand_key(raw)
+    if not key:
+        return None, ""
+    entries = list(brand_whitelist(cfg or {}))
+    entries += [str(w).strip() for w in (extra_whitelist or []) if str(w or "").strip()]
+    wl_map = {}
+    for w in entries:
+        k = norm_brand_key(w)
+        if k and k not in wl_map:
+            wl_map[k] = str(w).strip()
+    if key in wl_map:
+        return wl_map[key], "whitelist"
+    # 别名表由用户维护：仅做精确键匹配，禁止程序自行扩充
+    alias = (cfg or {}).get("brand_alias") or {}
+    for k, v in alias.items():
+        if norm_brand_key(k) == key and str(v or "").strip():
+            return str(v).strip(), "alias"
+    return None, ""
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def brand_similar_candidates(raw: str, whitelist, max_candidates: int = 5):
+    """相似品牌只出候选、绝不自动采用。
+    阈值从紧：同首字符、长度差≤1、编辑距离≤1 且相似度≥0.5（如 恒通↔恒腾、恒通↔恒超）。"""
+    key = norm_brand_key(raw)
+    if not key:
+        return []
+    out = []
+    seen = set()
+    for w in whitelist or []:
+        disp = str(w or "").strip()
+        wk = norm_brand_key(disp)
+        if not wk or wk == key or wk in seen:
+            continue
+        if key[0] != wk[0] or abs(len(key) - len(wk)) > 1:
+            continue
+        dist = _edit_distance(key, wk)
+        if dist > 1:
+            continue
+        ratio = difflib.SequenceMatcher(None, key, wk).ratio()
+        if ratio < 0.5:
+            continue
+        seen.add(wk)
+        out.append((ratio, -dist, disp))
+    out.sort(key=lambda t: (-t[0], -t[1], len(t[2]), t[2]))
+    return [w for _, _, w in out[:max_candidates]]
 
 
 def is_oral_brand(text: str, cfg: dict = None) -> bool:
@@ -896,13 +975,24 @@ def _match_map(brand: str, mp: dict):
 
 
 def supplier_for(cfg: dict, brand: str):
-    """采购入库：红字组优先并入恒逸稳，再走供应商映射。返回(档案名, 待核实标记)。"""
+    """采购入库：红字组优先并入恒逸稳，再走供应商映射（仅精确键 + 用户维护别名，禁止模糊改写）。
+    返回(档案名, 待核实标记)。"""
+    brand_s = str(brand or "").strip()
+    cfg = cfg or {}
     red = cfg.get("red_group", {})
-    if any(k in brand for k in red.get("keywords", [])):
+    bkey = norm_brand_key(brand_s)
+    if bkey and any(norm_brand_key(k) in bkey for k in (red.get("keywords") or []) if str(k or "").strip()):
         return red.get("supplier", "恒逸  稳"), False
-    sup = _match_map(brand, cfg.get("supplier_map", {}))
-    if sup:
-        return sup, False
+    mp = cfg.get("supplier_map", {}) or {}
+    exact = {norm_brand_key(k): v for k, v in mp.items() if norm_brand_key(k) and v}
+    if bkey in exact:
+        return exact[bkey], False
+    # 别名表由用户维护（如 恒邦(桐昆) → 恒邦）
+    for k, v in (cfg.get("brand_alias") or {}).items():
+        if norm_brand_key(k) == bkey:
+            vk = norm_brand_key(v)
+            if vk in exact:
+                return exact[vk], False
     return None, True  # 未命中，需人工在参照里核实
 
 
@@ -1197,31 +1287,63 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
 
     rows = []
     last_brand = ""
+    last_brand_unknown = False
+    last_brand_row = None
     wl = brand_whitelist(cfg)
     remark_kws = brand_remark_keywords(cfg)
     stop_kws = brand_stop_keywords(cfg)
     for r in range(cfg["data_start_row"], ws.max_row + 1):
-        raw = ws.cell(row=r, column=col.get("brand", 1)).value
-        raw = str(raw).strip() if raw is not None else ""
+        # 品牌列只从 xlsx 单元格直读原文，禁止 OCR / 字形改写
+        raw_v = ws.cell(row=r, column=col.get("brand", 1)).value
+        raw = str(raw_v).strip() if raw_v is not None else ""
         oral = ""
         brand_unknown = False
         brand_stop = False
+        brand_change_reason = ""
+        brand_source = ""
+        brand_carried_from = None
         if raw:
             if is_oral_brand(raw, cfg):
                 oral = raw  # 口语备忘，不是厂家，沿用上一有效厂家
+                brand_unknown = last_brand_unknown
+                brand_source = "空单元格沿用" if last_brand else ""
+                brand_change_reason = "口语备忘剥离，沿用上一行品牌" if last_brand else ""
+                brand_carried_from = last_brand_row
             elif any(k and k in raw for k in remark_kws):
-                oral = raw  # 备注词（不送了/停送/取消等）：剥离到备注，品牌待推断（不沿用上一品牌）
+                oral = raw  # 备注词（不送了/停送/取消等）：剥离到备注，品牌待确认（不沿用上一品牌）
                 brand_unknown = True
                 brand_stop = any(k and k in raw for k in stop_kws)
-            elif any(k and k in raw for k in wl):
-                last_brand = raw  # 命中品牌白名单，直接采用
+                brand_source = "备注词剥离"
+                brand_change_reason = "备注词剥离（停供/取消）" if brand_stop else "备注词剥离"
             else:
-                brand_unknown = True  # 未命中白名单的未知品牌，待推断/确认
-                last_brand = raw
+                # 仅全字符串精确匹配白名单 / 用户维护别名；未命中保留原文待人工确认，绝不静默替换
+                _exact, _kind = resolve_brand_exact(raw, cfg, extra_whitelist=wl)
+                if _exact:
+                    last_brand = _exact
+                    last_brand_unknown = False
+                    last_brand_row = r
+                    brand_source = "白名单"
+                    brand_change_reason = "白名单精确匹配" if _kind == "whitelist" else "白名单别名映射"
+                else:
+                    brand_unknown = True  # 未命中白名单的未知品牌，保留原文，待人工确认
+                    last_brand = raw
+                    last_brand_unknown = True
+                    last_brand_row = r
+                    brand_source = "待确认"
+                    brand_change_reason = "白名单未命中，需人工确认"
+        else:
+            brand_source = "空单元格沿用" if last_brand else ""
+            brand_change_reason = "空单元格沿用上一行品牌" if last_brand else ""
+            brand_carried_from = last_brand_row
+            brand_unknown = last_brand_unknown
         brand = last_brand
         if brand in SKIP_BRANDS:
             continue
-        bmeta = {"brand_raw": raw, "brand_unknown": brand_unknown, "brand_stop": brand_stop}
+        bmeta = {
+            "brand_raw": raw, "brand_unknown": brand_unknown, "brand_stop": brand_stop,
+            "brand_source": brand_source, "brand_change_reason": brand_change_reason,
+            "brand_carried_from": brand_carried_from,
+        }
 
         spec = ws.cell(row=r, column=col.get("spec", 2)).value
         grade = ws.cell(row=r, column=col.get("grade", 3)).value
@@ -1525,24 +1647,19 @@ def read_poc_export(path: str) -> dict:
 
 
 def lookup_poc_brand(poc_stock: dict, batch: str):
-    """按批号在 POC 库存里反查厂家（品牌）。精确 → 去 '-后缀' → 前缀匹配。返回厂家或 None。"""
-    if not poc_stock or not batch:
+    """按完整批号在 POC 库存里精确反查厂家（品牌）。
+    严禁去后缀 / 前缀 / 包含匹配：NT-134267048S 与 E-315267048S 是两个不同批号。"""
+    if not poc_stock or batch is None:
         return None
-    b = str(batch).strip().upper()
-    if not b:
+    key = norm_brand_key(batch)
+    if not key:
         return None
-    if b in poc_stock and poc_stock[b].get("brand"):
-        return poc_stock[b]["brand"]
-    if "-" in b:
-        pre = b.split("-")[0]
-        if pre in poc_stock and poc_stock[pre].get("brand"):
-            return poc_stock[pre]["brand"]
-    # 前缀包含：POC 批号以报表批号开头，或反之
     for pb, v in poc_stock.items():
-        if not v.get("brand"):
+        if norm_brand_key(pb) != key:
             continue
-        if pb.startswith(b) or b.startswith(pb):
-            return v["brand"]
+        br = str((v or {}).get("brand") or "").strip()
+        if br:
+            return br
     return None
 
 
@@ -1570,33 +1687,17 @@ def _spec_dan(spec):
 
 
 def infer_brand_from_history(poc_stock: dict, batch: str, spec: str = "", remark: str = ""):
-    """品牌被剥离后按优先级推断：
-    ① 同一批号在历史库存里最近一次的品牌；
-    ② 光学特征（存货名称）映射，多品牌时按规格旦数接近度选；
-    ③ 仍无法唯一确定 → 返回 (None, source, candidates)，由界面弹候选品牌让用户选。
-    返回 (brand 或 None, source, candidates)。"""
+    """品牌历史推断只产候选、绝不自动写入：
+    ① 只按完整批号精确命中（禁止尾部/包含匹配，禁止借用其它批号）；
+    ② 不做光学特征/旦数/字形推断（恒通 绝不会被推成 恒腾）；
+    ③ 无论候选是否唯一，最终品牌一律由界面弹窗人工选择确认。
+    返回 (None, source, candidates)。"""
     if not poc_stock:
         return None, "无历史", []
     b = lookup_poc_brand(poc_stock, batch)
     if b:
-        return b, "批号历史", [b]
-    cands = []  # [(brand, spec, batch)]
-    for pb, v in poc_stock.items():
-        br = str(v.get("brand") or "").strip()
-        if not br:
-            continue
-        if _optical_feature_match(remark, spec, v.get("name") or ""):
-            cands.append((br, v.get("spec") or "", pb))
-    if not cands:
-        return None, "无历史", []
-    brands = sorted({c[0] for c in cands})
-    if len(brands) == 1:
-        return brands[0], "光学特征映射", brands
-    my_dan = _spec_dan(spec)
-    if my_dan:
-        best = min(cands, key=lambda c: (abs((_spec_dan(c[1]) or 9999) - my_dan), c[0]))
-        return best[0], "规格+光学特征映射", brands
-    return None, "特征多品牌待确认", brands
+        return None, "批号历史(仅候选，需人工确认)", [b]
+    return None, "无历史（禁止按规格/光学特征推断）", []
 
 
 def diff_balance(balance_rows, poc_stock: dict, tol_pieces: float = 0.01, tol_weight: float = 0.02):

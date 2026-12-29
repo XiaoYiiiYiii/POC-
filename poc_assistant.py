@@ -4401,9 +4401,11 @@ class AssistantApp:
             # 内存里也只保留属于当前业务日期的明细，避免旧明细反复参与核对/写台账
             self.poc_details = kept_details
         import poc_list_ocr as _lo
-        # 同批号多行必须逐行核销：每条 POC 明细（单号+批号+件数+重量）只能被一条报表行占用
+        # 同批号多行必须逐行核销：每条 POC 明细（单号+批号+件数+重量）只能被一条报表行占用；
+        # 品牌/供应商不一致单独成态「品牌/供应商不符」，绝不判新增重开单；OCR 品牌不拿白名单覆盖原文
         _pair_map = _ra.classify_rows(
-            [x for x in self.rows if x.get("kind") in ("purchase", "transfer")], details)
+            [x for x in self.rows if x.get("kind") in ("purchase", "transfer")], details,
+            cfg=getattr(self, "cfg", None))
         for x in self.rows:
             if x["kind"] not in ("purchase", "transfer"):
                 x["record_state"] = "—"
@@ -4426,6 +4428,23 @@ class AssistantApp:
             conf_s = "—" if conf is None else f"{float(conf):.2f}"
             hp_s = "—" if hit.get("pieces") is None else f"{float(hit.get('pieces')):g}"
             hw_s = "—" if hit.get("weight") is None else f"{float(hit.get('weight')):.2f}"
+            if _p.get("state") == "brand_mismatch":
+                # 批号查到但品牌/供应商不一致：单独标黄/红状态，禁止判成「新增」重开单
+                why = str(_p.get("mismatch") or "品牌/供应商不一致")
+                x["record_state"] = "品牌/供应商不符"
+                x["doc_no"] = str(hit.get("doc_no") or "")
+                x.pop("qty_exc", None)
+                x["brand_mismatch"] = {
+                    "doc_no": x["doc_no"], "reason": why,
+                    "report_brand": x.get("brand"), "report_supplier": x.get("supplier"),
+                    "poc_supplier": hit.get("supplier"), "poc_brand": hit.get("brand"),
+                    "poc_pieces": hit.get("pieces"), "poc_weight": hit.get("weight"),
+                    "via": via, "conf": conf,
+                }
+                self._log(f"[核对] 行{x.get('row')} {x.get('batch_no')}：{via} 置信度{conf_s} "
+                          f"POC 单 {x['doc_no']} 已有同批号明细，但{why}（报表 {_rp}件/{_rw}kg）"
+                          f"→ 品牌/供应商不符（不判新增、不重开单，请人工核对）")
+                continue
             if _p.get("state") == "recorded":
                 rec_state = _ra.record_state_for_status(hit.get("status"))
                 x["record_state"] = rec_state
@@ -4472,9 +4491,10 @@ class AssistantApp:
         n_ok_ap = sum(1 for x in self.rows if x.get("record_state") == "已录·审核通过")
         n_ok_pd = sum(1 for x in self.rows if x.get("record_state") == "已录·待审核" or x.get("record_state") == "已录")
         n_exc = sum(1 for x in self.rows if x.get("record_state") == "数量异常")
+        n_bm = sum(1 for x in self.rows if x.get("record_state") == "品牌/供应商不符")
         n_warn = sum(1 for x in self.rows if x.get("record_state") == "待核对")
         self._log(f"比对完成：已录·审核通过 {n_ok_ap}、已录·待审核 {n_ok_pd}、新增 {n_new}、"
-                  f"数量异常 {n_exc}、待核对 {n_warn}（已读取已有明细 {len(details)} 行）")
+                  f"品牌/供应商不符 {n_bm}、数量异常 {n_exc}、待核对 {n_warn}（已读取已有明细 {len(details)} 行）")
         if stale:
             self._log("⚠ 发现 POC 已录但报表已删的批号 " + str(len(stale)) + " 条："
                       + "、".join(sorted({str(d.get("batch") or "") for d in stale}))
@@ -4769,66 +4789,101 @@ class AssistantApp:
 
     def _analyze_brands(self, rows, interactive=False):
         """品牌后处理（读取清单后对全量行调用一次）：
-        - 对 brand_unknown 行用 POC 历史推断品牌；
-        - 命中停供/取消词的行标记「不入库-待确认」（不自动剔除、不自动开单）；
-        - 推断唯一则直接采用并写日志；候选多/无法唯一则标「品牌待确认」等人工选。
-        全部动作写日志：原始单元格文字、剥离到哪、推断依据、最终品牌。"""
+        - 品牌只从 xlsx 单元格直读原文；只做白名单/用户维护别名全字符串精确匹配；
+        - 白名单只校验、不静默替换：未命中或与白名单词相似 → 「品牌待确认」标黄并弹窗给候选；
+        - 历史推断只按完整批号精确命中出候选，不做光学/规格/字形推断，绝不自动写入；
+        - 所有品牌取值变化写留痕日志：原始值、最终值、改动原因（白名单/历史推断/人工选择）。"""
         if not rows:
-            return
-        unknown = [x for x in rows if x.get("brand_unknown")]
-        if not unknown:
             return
         self._ensure_poc_stock()
         st = getattr(self, "poc_stock", None) or {}
-        # 完整白名单 = 配置白名单 + POC 历史入库品牌全集（从导出表提取）
+        # 完整校验白名单 = 配置白名单/供应商映射/词库 + POC 历史入库品牌全集（仅精确校验，不模糊替换）
         wl = set(core.brand_whitelist(self.cfg))
         for v in st.values():
-            br = str(v.get("brand") or "").strip()
+            br = str((v or {}).get("brand") or "").strip()
             if br:
                 wl.add(br)
         stop_kws = core.brand_stop_keywords(self.cfg)
-        for x in unknown:
+        for x in rows:
             raw = str(x.get("brand_raw") or "")
-            spec = str(x.get("spec") or "")
+            row_no = x.get("row")
             batch = str(x.get("batch_no") or "")
-            remark = str(x.get("remark") or "")
-            # 命中完整白名单（含历史入库品牌）的直接采用，不推断、不弹窗
-            if raw and any(k and k in raw for k in wl):
-                x["brand_unknown"] = False
-                x["brand_state"] = None
-                x["brand"] = raw
-                self._log(f"[品牌] 行{x.get('row')} 品牌「{raw}」命中历史入库品牌白名单，直接采用")
+            old_brand = str(x.get("brand") or "")
+            if x.get("brand_unknown"):
+                exact, kind = core.resolve_brand_exact(raw, self.cfg, extra_whitelist=wl)
+                if exact:
+                    x["brand"] = exact
+                    x["brand_unknown"] = False
+                    x["brand_state"] = None
+                    x["brand_inferred"] = False
+                    x["brand_source"] = "白名单"
+                    x["brand_change_reason"] = ("白名单精确匹配" if kind == "whitelist"
+                                                else "白名单别名映射")
+                    sup, pend = core.supplier_for(self.cfg, exact)
+                    if sup:
+                        x["supplier"] = sup
+                        x["supplier_pending"] = pend
+                        x["supplier_src"] = "品牌白名单"
+                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终「{exact}」 "
+                              f"原因={x['brand_change_reason']}（仅精确匹配；含POC历史品牌时不改写原文）")
+                    continue
+                is_stop = bool(x.get("brand_stop")) or any(k and k in raw for k in stop_kws)
+                infer_b, infer_src, hist_cands = (None, "无历史", [])
+                if st:
+                    infer_b, infer_src, hist_cands = core.infer_brand_from_history(
+                        st, batch, str(x.get("spec") or ""), str(x.get("remark") or ""))
+                sim_cands = core.brand_similar_candidates(raw, wl) if raw else []
+                cands = []
+                for c in list(hist_cands) + list(sim_cands):
+                    c = str(c or "").strip()
+                    if c and c not in cands:
+                        cands.append(c)
+                x["brand_infer_source"] = infer_src
+                x["brand_infer_candidates"] = cands
+                x["brand_infer_brand"] = None
+                x["brand_inferred"] = False
+                x["brand_unknown"] = True
+                x["supplier"] = None
+                x["supplier_pending"] = True
+                x["supplier_src"] = ""
+                if is_stop:
+                    x["brand_state"] = "不入库-待确认"
+                    x["brand_change_reason"] = "命中停供/取消词"
+                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终=待确认（不自动改品牌） "
+                              f"原因=命中停供/取消词；候选={cands or '无'}（{infer_src}）")
+                else:
+                    x["brand_state"] = "品牌待确认"
+                    x["brand_change_reason"] = "白名单未命中，需人工确认"
+                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终=待确认（保留原文，绝不自动归并） "
+                              f"原因=白名单未命中；候选={cands or '无'}（{infer_src}；相似仅出候选，需人工选择）")
                 continue
-            is_stop = bool(x.get("brand_stop")) or any(k and k in raw for k in stop_kws)
-            infer_b, infer_src, infer_cands = (None, "无历史", [])
-            if st:
-                infer_b, infer_src, infer_cands = core.infer_brand_from_history(st, batch, spec, remark)
-            x["brand_infer_source"] = infer_src
-            x["brand_infer_candidates"] = list(infer_cands or [])
-            parts = [f"行{x.get('row')} 品牌格原文「{raw}」"]
-            if raw:
-                parts.append(f"已剥离进备注（备注=「{remark}」）")
-            if is_stop:
-                x["brand_state"] = "不入库-待确认"
-                x["brand_infer_brand"] = infer_b
-                parts.append(f"命中停供/取消词 → 默认不入库-待确认；推断品牌={infer_b or '待定'}，依据={infer_src}")
-            elif infer_b:
-                old = x.get("brand")
-                x["brand"] = infer_b
-                x["brand_inferred"] = True
-                x["brand_unknown"] = False
+            # 非待确认行：清掉遗留品牌待确认状态，并对品牌原文→最终值变化补留痕
+            if x.get("brand_state") in (None, "品牌待确认"):
                 x["brand_state"] = None
-                sup, pend = core.supplier_for(self.cfg, infer_b)
+            final = str(x.get("brand") or "")
+            if raw != final:
+                reason_txt = (x.get("brand_change_reason") or x.get("brand_source")
+                              or "白名单/别名")
+                carry = f"（沿用行{x.get('brand_carried_from')}）" if x.get("brand_carried_from") else ""
+                self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终「{final or '空'}」 "
+                          f"原因={reason_txt}{carry}")
+            elif x.get("brand_source") == "白名单":
+                reason_txt = x.get("brand_change_reason") or "白名单精确匹配"
+                if reason_txt not in ("白名单精确匹配", "白名单别名映射"):
+                    reason_txt = "白名单精确匹配"
+                    x["brand_change_reason"] = reason_txt
+                if raw:
+                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw}」→ 最终「{final}」 "
+                              f"原因={reason_txt}（精确校验未改写原文）")
+            if final:
+                sup, pend = core.supplier_for(self.cfg, final)
                 if sup:
                     x["supplier"] = sup
                     x["supplier_pending"] = pend
-                    x["supplier_src"] = "品牌推断"
-                parts.append(f"推断依据={infer_src}，最终品牌={infer_b}（原沿用品牌={old or '空'}）")
-            else:
-                x["brand_state"] = "品牌待确认"
-                parts.append(f"无法唯一确定，候选={infer_cands}，待人工确认")
-            self._log("[品牌] " + "；".join(parts))
-        self._brand_pending = [x for x in rows if x.get("brand_state") in ("品牌待确认", "不入库-待确认")]
+                    if not x.get("supplier_src"):
+                        x["supplier_src"] = "品牌映射"
+        self._brand_pending = [x for x in rows
+                               if x.get("brand_state") in ("品牌待确认", "不入库-待确认")]
         if self._brand_pending and interactive:
             try:
                 self.root.after(150, self._prompt_brand_decisions)
@@ -4853,44 +4908,54 @@ class AssistantApp:
         row = x.get("row")
         batch = x.get("batch_no")
         spec = x.get("spec")
-        raw = x.get("brand_raw") or ""
-        infer = x.get("brand_infer_brand")
+        raw = str(x.get("brand_raw") or "").strip()
+        cands = [str(c) for c in (x.get("brand_infer_candidates") or []) if str(c or "").strip()]
+        src = str(x.get("brand_infer_source") or "")
         state = x.get("brand_state")
         if state == "不入库-待确认":
+            choices = [("采用「%s」照常入库" % b, b) for b in cands]
+            choices += [("整行取消", "cancel"), ("暂不处理", "skip")]
             msg = (f"行 {row}　批号 {batch}\n规格 {spec}\n"
-                   f"品牌格原文「{raw}」\n推断品牌：{infer or '无法推断'}\n\n"
-                   f"该行命中停供/取消词，默认不入库、不自动开单。请选择处理方式：")
-            ans = self._brand_choose("停供行处理", msg, [
-                ("改品牌照常入库", "inbound"), ("整行取消", "cancel"), ("暂不处理", "skip")])
+                   f"品牌格原文「{raw}」命中停供/取消词\n"
+                   f"候选品牌（仅候选，需人工确认）：{'、'.join(cands) or '无'}\n"
+                   f"候选来源：{src or '无'}\n\n"
+                   f"该行默认不入库、不自动开单，请选择处理方式：")
+            ans = self._brand_choose("停供行处理", msg, choices)
         else:  # 品牌待确认
-            cands = list(x.get("brand_infer_candidates") or [])
-            choices = [(b, b) for b in cands] + [("暂不处理", "skip")]
-            if not cands:
-                choices = [("暂不处理", "skip")]
+            choices = [("采用「%s」" % b, b) for b in cands]
+            if raw and raw not in cands:
+                choices.insert(0, ("按原文「%s」" % raw, raw))
+            choices.append(("暂不处理", "skip"))
             msg = (f"行 {row}　批号 {batch}\n规格 {spec}\n"
-                   f"品牌格原文「{raw}」无法唯一确定，请选择品牌：")
+                   f"品牌格原文「{raw}」\n"
+                   f"白名单未命中，候选（仅候选，必须人工确认后写入）：{'、'.join(cands) or '无'}\n"
+                   f"候选来源：{src or '无'}\n\n"
+                   f"请选择最终品牌（不会自动按相似字形/历史归并）：")
             ans = self._brand_choose("品牌待确认", msg, choices)
         if ans == "skip" or ans is None:
             return
         if ans == "cancel":
             x["brand_state"] = "不入库"
             x["brand_cancelled"] = True
-            self._log(f"[品牌] 行{row} 批号 {batch}：用户确认整行取消，不参与录入")
+            x["brand_change_reason"] = "人工选择：整行取消"
+            self._log(f"[品牌留痕] 行{row} 原值「{raw or '空'}」→ 最终=整行取消（不入库） "
+                      f"原因=人工选择（批号 {batch}，确认不参与录入）")
             return
-        # 采用品牌（停供改品牌 or 候选选择）
-        final = infer if state == "不入库-待确认" else ans
+        # 采用品牌（仅限人工在弹窗中选择的候选或原文）
+        final = str(ans or "").strip()
         if final:
-            old = x.get("brand")
             x["brand"] = final
-            x["brand_inferred"] = True
+            x["brand_inferred"] = False
             x["brand_unknown"] = False
             x["brand_state"] = None
+            x["brand_change_reason"] = "人工选择"
+            x["brand_source"] = "人工选择"
             sup, pend = core.supplier_for(self.cfg, final)
-            if sup:
-                x["supplier"] = sup
-                x["supplier_pending"] = pend
-                x["supplier_src"] = "品牌人工确认"
-            self._log(f"[品牌] 行{row} 批号 {batch}：确认品牌={final}（原沿用品牌={old or '空'}）")
+            x["supplier"] = sup
+            x["supplier_pending"] = pend if sup else True
+            x["supplier_src"] = "品牌人工确认" if sup else ""
+            self._log(f"[品牌留痕] 行{row} 原值「{raw or '空'}」→ 最终「{final}」 "
+                      f"原因=人工选择（弹窗确认；候选来源={src or '原文'}；批号 {batch}）")
 
     def _brand_choose(self, title, msg, choices):
         """模态选择对话框：choices=[(label, value), ...]，返回 value；关闭窗口返回 None。"""
@@ -4928,21 +4993,38 @@ class AssistantApp:
         return res["v"]
 
     def _backfill_supplier(self):
-        """按 POC 库存批号反查历史厂家，回填当前仍待核实的采购入库行；已识别的不覆盖。"""
+        """按 POC 库存【完整批号精确】反查历史品牌，回填当前仍待核实的采购入库行；已识别的不覆盖。
+        禁止尾部/包含匹配；POC 历史品牌与本行品牌不一致时不得借用，由查重标「品牌/供应商不符」。"""
         if not self.poc_stock:
             return
         filled = []
         for x in self.rows:
             if x.get("kind") != "purchase" or x.get("supplier"):
                 continue
-            brand = core.lookup_poc_brand(self.poc_stock, x["batch_no"])
-            if brand:
-                x["supplier"] = brand
-                x["supplier_pending"] = False
-                x["supplier_src"] = "POC历史"
-                filled.append(f"{x['batch_no']}→{brand}")
+            if x.get("brand_unknown") or x.get("brand_state") in ("品牌待确认", "不入库-待确认"):
+                continue
+            hist_brand = core.lookup_poc_brand(self.poc_stock, x["batch_no"])
+            if not hist_brand:
+                continue
+            row_brand = str(x.get("brand") or "").strip()
+            if row_brand and core.norm_brand_key(hist_brand) != core.norm_brand_key(row_brand):
+                self._log(f"[品牌留痕] 行{x.get('row')} 原值「{x.get('brand_raw') or row_brand}」→ 最终「{row_brand}」 "
+                          f"原因=批号精确命中历史品牌「{hist_brand}」与本行品牌不一致，拒绝借用/不覆盖")
+                continue
+            sup, pend = core.supplier_for(self.cfg, hist_brand)
+            if not sup:
+                # 未写映射表但历史批号精确命中同品牌：沿用品牌名交给 POC 参照做唯一包含匹配（不改品牌）
+                sup, pend = hist_brand, True
+            old_sup = x.get("supplier") or "空"
+            x["supplier"] = sup
+            x["supplier_pending"] = pend
+            x["supplier_src"] = "POC历史批号精确命中"
+            filled.append(f"{x['batch_no']}→{hist_brand}")
+            if old_sup != sup:
+                self._log(f"[品牌留痕] 行{x.get('row')} 批号 {x['batch_no']} 供应商「{old_sup}」→「{sup}」 "
+                          f"原因=历史推断（完整批号精确命中「{hist_brand}」，仅补供应商）")
         if filled:
-            self._log(f"按 POC 历史批号回填厂家 {len(filled)} 条：{'; '.join(filled)}")
+            self._log(f"按 POC 历史批号精确回填厂家 {len(filled)} 条：{'; '.join(filled)}")
 
     def _cache_src_mtime(self):
         """记录当前源文件路径、修改时间与大小（取 E 盘本地副本元数据，不额外读盘）。"""
@@ -5160,7 +5242,7 @@ class AssistantApp:
             tag = {"新增": "rec_new", "已录": "rec_ok",
                    "已录·审核通过": "rec_ok", "已录·待审核": "rec_ok_pd",
                    "待核对": "rec_warn", "待确认": "rec_pend",
-                   "数量异常": "rec_exc",
+                   "数量异常": "rec_exc", "品牌/供应商不符": "rec_exc",
                    "核对失败": "rec_fail", "录入待确认": "rec_pend",
                    "建档失败": "rec_afail", "失败": "rec_fail", "暂停待录入": "rec_pend",
                    "品牌待确认": "rec_warn", "不入库-待确认": "rec_pend",
@@ -5181,6 +5263,17 @@ class AssistantApp:
                                f"POC {q.get('poc_pieces', '—')}件/{q.get('poc_weight', '—')}kg "
                                f"≠ 报表 {q.get('report_pieces', x.get('pieces'))}件/"
                                f"{q.get('report_weight', x.get('weight'))}kg（禁止重录，请核对差异）"
+                               + ("｜" + remark_disp if remark_disp else ""))
+            if state == "品牌/供应商不符":
+                bm = x.get("brand_mismatch") if isinstance(x.get("brand_mismatch"), dict) else {}
+                remark_disp = (f"POC单 {bm.get('doc_no') or x.get('doc_no') or '—'}："
+                               f"{bm.get('reason') or '品牌/供应商不一致'}"
+                               f"（批号已存在，禁止判新增重开单，请人工核对）"
+                               + ("｜" + remark_disp if remark_disp else ""))
+            if state == "品牌待确认":
+                _c = "、".join(x.get("brand_infer_candidates") or []) or "无"
+                remark_disp = (f"品牌待确认：原文「{x.get('brand_raw') or '空'}」，候选：{_c}"
+                               f"（仅提示，需人工确认；不自动归并）"
                                + ("｜" + remark_disp if remark_disp else ""))
             if state == "建档失败":
                 af = x.get("failure_detail") if isinstance(x.get("failure_detail"), dict) else {}
@@ -8553,6 +8646,9 @@ class AssistantApp:
             d = cands[0]
             return False, (f"单号 {doc} 批号 {batch} 件数/重量不一致："
                            f"POC {d.get('pieces')}件/{d.get('weight')}kg，报表 {row.get('pieces')}件/{row.get('weight')}kg"), d
+        _bs_ok, _bs_why = _ra.brand_supplier_check(row, hit, getattr(self, "cfg", None))
+        if not _bs_ok:
+            return False, f"单号 {doc} 批号 {batch} 品牌/供应商不符：{_bs_why}（不记成功，转人工确认）", hit
         st = str(hit.get("status") or "").strip()
         if not _ra.status_matches_option(st, approve_expected):
             exp = "审核通过" if approve_expected else "待审核"
@@ -8748,9 +8844,11 @@ class AssistantApp:
                     x["record_state"] = "待确认"
                     x["run_category"] = "pending"
                     x["failure_reason"] = "原已录单据在录后实时核对中未找到（可能被删除/改动）"
-            elif pre == "数量异常":
-                x["record_state"] = "数量异常"
+            elif pre in ("数量异常", "品牌/供应商不符"):
+                x["record_state"] = pre
                 x["run_category"] = "pending"
+                if pre == "品牌/供应商不符":
+                    x["failure_reason"] = "批号已存在但品牌/供应商不一致，禁止重开单"
             elif x.get("brand_state") in ("品牌待确认", "不入库-待确认", "不入库"):
                 x["record_state"] = "待确认"
                 x["run_category"] = "pending"

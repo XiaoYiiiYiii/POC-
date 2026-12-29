@@ -121,14 +121,68 @@ def qty_equal_report_detail(row, detail) -> bool:
         return abs(rp - dp) <= 0.01 and abs(rw - dw) <= max(0.05, abs(rw) * 0.001)
 
 
-def pair_report_to_poc(report_rows, details):
+def brand_supplier_check(row, detail, cfg=None):
+    """核对报表行与 POC 明细的品牌/供应商是否一致（只比对，绝不改写任何一方）。
+    返回 (ok, reason)。缺字段无法比对时按一致处理（不误伤）；有值但不一致则判不符。"""
+    cfg = cfg or {}
+    rb = str(row.get("brand") or "").strip()
+    db = str(detail.get("brand") or detail.get("poc_brand") or "").strip()
+    if rb and db:
+        try:
+            import poc_core as _core
+            # OCR 核对通道：品牌识别结果与白名单不完全一致时一律人工确认，绝不拿白名单词覆盖 OCR 文本
+            _src = str(detail.get("brand_source") or detail.get("brand_via") or detail.get("via") or "")
+            if cfg and db and ("ocr" in _src.lower() or "截图" in _src):
+                _matched, _ = _core.resolve_brand_exact(db, cfg)
+                if not _matched:
+                    return False, f"OCR品牌「{db}」与白名单不完全一致，必须人工确认（禁止用白名单覆盖OCR文本）"
+
+            def _canon(s):
+                k = _core.norm_brand_key(s)
+                for ak, av in (cfg.get("brand_alias") or {}).items():
+                    if _core.norm_brand_key(ak) == k:
+                        return _core.norm_brand_key(av)
+                return k
+            if _canon(rb) != _canon(db):
+                # OCR/核对通道读到不一致品牌：绝不拿白名单覆盖，标不符交人工确认
+                return False, f"POC品牌「{db}」≠ 报表品牌「{rb}」"
+        except Exception:
+            pass
+    if _row_kind(row) != "purchase":
+        return True, ""
+    exp = str(row.get("supplier") or "").strip()
+    if not exp and rb and cfg:
+        try:
+            import poc_core as _core
+            exp = str(_core.supplier_for(cfg, rb)[0] or "").strip()
+        except Exception:
+            exp = ""
+    act = str(detail.get("supplier") or detail.get("poc_supplier") or "").strip()
+    if exp and act:
+        try:
+            import poc_core as _core
+            ne, na = _core.norm_brand_key(exp), _core.norm_brand_key(act)
+        except Exception:
+            ne, na = norm_text(exp), norm_text(act)
+        if ne != na and ne not in na and na not in ne:
+            return False, f"POC供应商「{act}」≠ 报表品牌「{rb}」对应「{exp}」"
+    return True, ""
+
+
+def check_brand_supplier(row, detail, cfg=None):
+    return brand_supplier_check(row, detail, cfg)
+
+
+def pair_report_to_poc(report_rows, details, cfg=None):
     """把报表行与 POC 明细逐行配对核销（同一明细只能被占用一次）。
 
     返回与 report_rows 等长的列表，每项：
       {"state": "recorded", "detail": d}
-      {"state": "exception", "detail": d}   # 同批号有未核销 POC 明细但数量/重量对不上
+      {"state": "brand_mismatch", "detail": d, "mismatch": "..."}  # 批号查到但品牌/供应商不一致
+      {"state": "exception", "detail": d}   # 同批号有未核销 POC 明细且品牌/供应商一致但数量对不上
       {"state": "new", "detail": None}
-    """
+    只有「批号+件数+重量」三要素一致且品牌/供应商一致才算 recorded；
+    品牌/供应商不符单独成态，绝不判成新增重开单。"""
     rows = list(report_rows or [])
     pool = [d for d in (details or []) if isinstance(d, dict) and str(d.get("batch") or "").strip()]
     used = [False] * len(pool)
@@ -137,37 +191,59 @@ def pair_report_to_poc(report_rows, details):
     def _same_batch(r, d):
         return norm_batch(r.get("batch_no") or r.get("batch")) == norm_batch(d.get("batch"))
 
-    # 第一轮：严格三要素（批号 + 件数 + 重量）逐行核销
+    # 第一轮：三要素一致 + 品牌/供应商一致 → recorded（等级仅作优先排序，不作硬门槛）
     for i, r in enumerate(rows):
-        for j, d in enumerate(pool):
-            if used[j]:
-                continue
-            if not _same_batch(r, d) or not _kind_match(r, d) or not _grade_match(r, d):
-                continue
-            if qty_equal_report_detail(r, d):
+        cands = [j for j, d in enumerate(pool)
+                 if not used[j] and _same_batch(r, d) and _kind_match(r, d)
+                 and qty_equal_report_detail(r, d)]
+        if not cands:
+            continue
+        cands.sort(key=lambda j: 0 if _grade_match(r, pool[j]) else 1)
+        for j in cands:
+            ok, _why = brand_supplier_check(r, pool[j], cfg)
+            if ok:
                 used[j] = True
-                result[i] = {"state": "recorded", "detail": d}
+                result[i] = {"state": "recorded", "detail": pool[j]}
                 break
 
-    # 第二轮：同批号仍有未核销的 POC 明细，与剩余报表行一一配对 → 数量异常
+    # 第二轮：同批号未核销明细存在，但品牌/供应商不一致 → 单独标「品牌/供应商不符」
     for i, r in enumerate(rows):
         if result[i]["state"] != "new":
             continue
+        cands = []
         for j, d in enumerate(pool):
-            if used[j]:
+            if used[j] or not _same_batch(r, d) or not _kind_match(r, d):
                 continue
-            if not _same_batch(r, d) or not _kind_match(r, d) or not _grade_match(r, d):
-                continue
-            used[j] = True
-            result[i] = {"state": "exception", "detail": d}
-            break
+            ok, why = brand_supplier_check(r, d, cfg)
+            if not ok:
+                cands.append((j, why))
+        if not cands:
+            continue
+        cands.sort(key=lambda jw: (0 if qty_equal_report_detail(r, pool[jw[0]]) else 1,
+                                   0 if _grade_match(r, pool[jw[0]]) else 1))
+        j, why = cands[0]
+        used[j] = True
+        result[i] = {"state": "brand_mismatch", "detail": pool[j], "mismatch": why}
+
+    # 第三轮：同批号仍有未核销 POC 明细（品牌/供应商一致，但数量/重量对不上）→ 数量异常
+    for i, r in enumerate(rows):
+        if result[i]["state"] != "new":
+            continue
+        cands = [j for j, d in enumerate(pool)
+                 if not used[j] and _same_batch(r, d) and _kind_match(r, d)]
+        if not cands:
+            continue
+        cands.sort(key=lambda j: 0 if _grade_match(r, pool[j]) else 1)
+        j = cands[0]
+        used[j] = True
+        result[i] = {"state": "exception", "detail": pool[j]}
     return result
 
 
-def classify_rows(rows, details):
+def classify_rows(rows, details, cfg=None):
     """给每行定位匹配结果：返回 {id(row): pair_result}。"""
     rows = list(rows or [])
-    pairs = pair_report_to_poc(rows, details)
+    pairs = pair_report_to_poc(rows, details, cfg=cfg)
     return {id(r): p for r, p in zip(rows, pairs)}
 
 
