@@ -5790,6 +5790,7 @@ class PocClient:
                     "weight": self._to_float(cols.get("重量", {}).get("value")),
                     "doc_no": doc_no,
                     "supplier": str(r.get("supplier") or ""),
+                    "status": str(r.get("status") or "").strip(),
                     "via": "详情兜底",
                 })
             if len(details) == n0:

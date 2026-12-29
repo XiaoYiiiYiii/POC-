@@ -1407,7 +1407,21 @@ class FloatWindow:
             "direction": str(p.get("direction") or ctx.get("direction") or ""),
             "warehouse": str(p.get("warehouse") or ctx.get("warehouse") or ""),
             "biz_date": str(p.get("biz_date") or ctx.get("biz_date") or ""),
+            "preview": bool(p.get("preview")),
+            "save": bool(p.get("save", True)),
+            "approve": bool(p.get("approve", False)),
+            "limit": int(p.get("limit") or 0),
         }
+
+    @staticmethod
+    def _float_mode_text(info: dict) -> str:
+        """把继承自主界面的录入选项写清楚（保存/审核/只录前N/预演）。"""
+        if info.get("preview"):
+            return "预演模式（主界面已勾选预演：只填不保存，不点保存/审核/不生成单号）"
+        save_txt = "保存" if info.get("save", True) else "不保存"
+        appr_txt = "审核" if info.get("approve", False) else "不审核"
+        lim = int(info.get("limit") or 0)
+        return f"正式模式（继承主界面：{save_txt}，{appr_txt}" + (f"，只录前 {lim} 条" if lim > 0 else "") + "）"
 
     def _send_command(self, action: str, label: str):
         """浮窗 → 主程序：command.json（action + 时间戳）；同时在主日志留带时间戳的记录。"""
@@ -1431,17 +1445,19 @@ class FloatWindow:
             self._log_line("⏳ 正在停止收尾中，暂不能开始，请稍候…", "warn")
             return
         info = self._pending_info()
-        tip = (f"模式：正式模式（保存草稿，不自动审核）\n"
+        tip = (f"模式：{self._float_mode_text(info)}\n"
                f"方向：{info['direction'] or '—'}\n"
                f"仓库：{info['warehouse'] or '—'}\n"
                f"业务日期：{info['biz_date'] or '—'}\n"
-               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n\n确认开始录入吗？")
-        if not self._confirm("开始录入（正式）", tip):
+               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n\n"
+               "确认后助手会先强制实时查询 POC 当天全部单据，\n"
+               "再弹出「新增/已存在跳过/待确认」确认框。\n确认开始吗？")
+        if not self._confirm("开始录入（继承主界面选项）", tip):
             self._log_line("已取消『开始录入』", "info")
             ipc.append_action_log("开始录入 → 用户取消确认框")
             self._notify_main("log", text="[浮窗] 『开始录入』确认框点了取消，未下发命令")
             return
-        self._send_command("start", "开始录入（正式：保存草稿不审核）")
+        self._send_command("start", "开始录入（继承主界面选项）")
 
     def _on_start_rehearsal(self):
         """次级按钮：预演开始（只填不存）→ 确认后下发 start_rehearsal。"""
@@ -1451,10 +1467,13 @@ class FloatWindow:
             return
         info = self._pending_info()
         tip = (f"模式：预演模式（只填不保存，不点保存/审核/不生成单号）\n"
+               f"主界面其他选项仍继承：保存={'是' if info.get('save') else '否'}、审核={'是' if info.get('approve') else '否'}"
+               + (f"、只录前 {info['limit']} 条" if int(info.get('limit') or 0) > 0 else "") + "\n"
                f"方向：{info['direction'] or '—'}\n"
                f"仓库：{info['warehouse'] or '—'}\n"
                f"业务日期：{info['biz_date'] or '—'}\n"
-               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n\n确认开始预演吗？")
+               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n\n"
+               "确认后仍会先强制实时查重并弹出确认框。\n确认开始预演吗？")
         if not self._confirm("预演开始（只填不存）", tip):
             self._log_line("已取消『预演开始』", "info")
             ipc.append_action_log("预演开始 → 用户取消确认框")

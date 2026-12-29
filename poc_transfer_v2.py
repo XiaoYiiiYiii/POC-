@@ -725,7 +725,7 @@ class TransferV2(InboundV2):
                 item, err, fail_state = aborted
                 mark(item, fail_state, str(err))
                 for r in entered:
-                    mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
+                    mark(r, RowOutcome.FAILED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
                 if fail_state == RowOutcome.ARCHIVE_FAILED:
                     for o in self.outcomes:

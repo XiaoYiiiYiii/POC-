@@ -95,6 +95,7 @@ class RowOutcome:
     PAUSED = "暂停待录入"
     PREVIEW_PASS = "预演通过"
     PREVIEW_FAIL = "预演不通过"
+    CONFIRM = "待确认"
 
     def __init__(self, row):
         self.row = row
@@ -2998,7 +2999,7 @@ class InboundV2:
                 item, err, fail_state = aborted
                 mark(item, fail_state, str(err))
                 for r in entered:
-                    mark(r, RowOutcome.SKIPPED, "同单其他行出错，整单未保存，需重跑")
+                    mark(r, RowOutcome.FAILED, "同单其他行出错，整单未保存，需重跑")
                 self._close_discard()
                 if fail_state == RowOutcome.ARCHIVE_FAILED:
                     # 建档失败硬阻断：暂停本次剩余行，不再带着档案缺口继续开单
@@ -3136,7 +3137,7 @@ class InboundV2:
     def _summary(self):
         counts = {RowOutcome.SUCCESS: 0, RowOutcome.DRAFT: 0, RowOutcome.SKIPPED: 0,
                   RowOutcome.FAILED: 0, RowOutcome.ARCHIVE_FAILED: 0, RowOutcome.PAUSED: 0,
-                  RowOutcome.PREVIEW_PASS: 0, RowOutcome.PREVIEW_FAIL: 0}
+                  RowOutcome.PREVIEW_PASS: 0, RowOutcome.PREVIEW_FAIL: 0, RowOutcome.CONFIRM: 0}
         for o in self.outcomes:
             if o.state in counts:
                 counts[o.state] += 1
