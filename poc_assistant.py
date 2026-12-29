@@ -6391,12 +6391,27 @@ class AssistantApp:
     def _end_run_session(self):
         if getattr(self, "run_control", None) is not None:
             self.run_control.end_session()
+        self._run_flags = None
         self._float_run_started = 0.0
         self._float_stage = ""
         try:
             self.root.title("POC 出入库助手")
         except Exception:
             pass
+
+    def _effective_run_flags(self):
+        """本次任务的录入模式/保存/审核快照：由 start_run 落定，执行线程只读快照不回头读界面勾选。
+        浮窗『开始录入』= 正式模式（保存草稿、不审核）；浮窗『预演开始』= 只填不存；
+        主界面启动时与界面上的 预演/保存/审核 勾选一致。没有快照（补录/调整等旁路）才退回读界面变量。"""
+        rf = getattr(self, "_run_flags", None)
+        if isinstance(rf, dict):
+            pv = bool(rf.get("pv", False))
+            return pv, bool(rf.get("save", False) and not pv), bool(rf.get("approve", False) and not pv)
+        pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+        save = False if pv else bool(getattr(self, "save_var", None) and self.save_var.get())
+        approve = False if pv else bool(getattr(self, "approve_var", None) and self.approve_var.get()
+                                          and getattr(self, "save_var", None) and self.save_var.get())
+        return pv, save, approve
 
     def _wrap_run_session(self, fn):
         def runner(*a, **kw):
@@ -7474,6 +7489,10 @@ class AssistantApp:
         except Exception:
             pass
         self._manual_weight_reminders = []
+        # 录入模式快照：执行线程（_run_inbound/_run_mixed/_run_transfer/_run_outbound）一律读它，
+        # 避免浮窗『开始录入(正式)』时被主界面残留勾选的『预演模式』覆盖成只填不存
+        self._run_flags = {"from_float": bool(_from_float), "pv": bool(_pv),
+                           "save": bool(_save_rt and not _pv), "approve": bool(_approve_rt and not _pv)}
         self._begin_run_tracking(f"{title}")
         self._run_progress = None
         try:
@@ -7750,7 +7769,7 @@ class AssistantApp:
         self._stage_runner_transfer = None
         try:
             date = date or self._target_date()
-            _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+            _pv, _save_rt, _approve_rt = self._effective_run_flags()
             res_in = None
             res_tr = None
             if groups or no_sup:
@@ -8084,12 +8103,12 @@ class AssistantApp:
             from poc_inbound_v2 import InboundV2
             date = date or self._target_date()
             rt = dict(self.cfg["runtime"])
-            _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+            _pv, _save_rt, _approve_rt = self._effective_run_flags()
             rt["dry_run"] = False
             rt["preview_mode"] = _pv
             rt["shot_key_only"] = True
-            rt["save_document"] = False if _pv else self.save_var.get()
-            rt["approve_document"] = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+            rt["save_document"] = _save_rt
+            rt["approve_document"] = _approve_rt
             if _pv:
                 rt["step_delay_ms"] = min(int(rt.get("step_delay_ms", 180) or 180), 40)
                 rt["action_delay_ms"] = min(int(rt.get("action_delay_ms", 300) or 300), 60)
@@ -8138,8 +8157,8 @@ class AssistantApp:
             runner.fail_shot_hook = self._failure_shot
             self._stage_runner_inbound = runner
             counts, total = runner.run(groups, no_sup,
-                                       save=(False if _pv else self.save_var.get()),
-                                       approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
+                                       save=_save_rt,
+                                       approve=_approve_rt,
                                        doc_date=date)
             stopped_ac = bool(getattr(runner, "stopped_after_current", False))
             if not _pv:
@@ -8263,12 +8282,12 @@ class AssistantApp:
             from poc_transfer_v2 import TransferV2
             date = date or self._target_date()
             rt = dict(self.cfg["runtime"])
-            _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+            _pv, _save_rt, _approve_rt = self._effective_run_flags()
             rt["dry_run"] = False
             rt["preview_mode"] = _pv
             rt["shot_key_only"] = True
-            rt["save_document"] = False if _pv else self.save_var.get()
-            rt["approve_document"] = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+            rt["save_document"] = _save_rt
+            rt["approve_document"] = _approve_rt
             if _pv:
                 rt["step_delay_ms"] = min(int(rt.get("step_delay_ms", 180) or 180), 40)
                 rt["action_delay_ms"] = min(int(rt.get("action_delay_ms", 300) or 300), 60)
@@ -8312,8 +8331,8 @@ class AssistantApp:
             runner.fail_shot_hook = self._failure_shot
             self._stage_runner_transfer = runner
             counts, total = runner.run(rows,
-                                       save=(False if _pv else self.save_var.get()),
-                                       approve=(False if _pv else bool(self.approve_var.get() and self.save_var.get())),
+                                       save=_save_rt,
+                                       approve=_approve_rt,
                                        doc_date=date)
             stopped_ac = bool(getattr(runner, "stopped_after_current", False))
             if not _pv:
@@ -8799,7 +8818,7 @@ class AssistantApp:
 
     def _run_outbound(self, rows):
         self._begin_run_tracking("领用出库")
-        _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+        _pv, _save_rt, _approve_rt = self._effective_run_flags()
         if _pv:
             self._run_progress = None
         # 续跑沿用断点任务里的业务日期（重启后助手页签可能已变，不能跟着变）
@@ -8816,13 +8835,13 @@ class AssistantApp:
         # 断点续跑：若调用方未预设进度（例如直接调用），先按条拆任务落盘
         if getattr(self, "_run_progress", None) is None or not getattr(self._run_progress, "data", None):
             try:
-                if self._resume_mod is not None and not bool(getattr(self, "preview_var", None) and self.preview_var.get()):
+                if self._resume_mod is not None and not _pv:
                     tp = self._resume_mod.TaskProgress()
                     date = _biz_date
                     wh = self._task_warehouse()
                     tp.create_run("outbound", "领用出库", rows, action="领用出库",
                                   warehouse=wh, date=date,
-                                  extra={"save": bool(self.save_var.get()) if hasattr(self, "save_var") else None})
+                                  extra={"save": bool(_save_rt)})
                     for task, orig in zip(tp.data["tasks"], rows):
                         orig["_task_id"] = task["id"]
                         task["item"]["_task_id"] = task["id"]
@@ -8840,8 +8859,8 @@ class AssistantApp:
             rt["dry_run"] = False
             rt["preview_mode"] = _pv
             rt["shot_key_only"] = True
-            rt["save_document"] = False if _pv else self.save_var.get()
-            rt["approve_document"] = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+            rt["save_document"] = _save_rt
+            rt["approve_document"] = _approve_rt
             if _pv:
                 rt["step_delay_ms"] = min(int(rt.get("step_delay_ms", 180) or 180), 40)
                 rt["action_delay_ms"] = min(int(rt.get("action_delay_ms", 300) or 300), 60)
