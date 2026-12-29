@@ -946,7 +946,7 @@ class AssistantApp:
         uik.Toggle(r_auto, self.wd_auto_dismiss_var).pack(side="right")
         r_hk = tk.Frame(body4, bg=uik.CARD)
         r_hk.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-        tk.Label(r_hk, text="全局热键（F9 暂停/继续 · F10 单步 · Esc 急停，均可改）",
+        tk.Label(r_hk, text="全局热键（F9 暂停/继续 · F10 单步 · 连按两次 Esc 急停，均可改）",
                  bg=uik.CARD, fg=uik.MUTED, font=uik.F(9)).pack(side="left", padx=(0, 8))
         for lab, var in [("暂停/继续", self.hk_pause_var), ("单步", self.hk_step_var),
                          ("急停", self.hk_stop_var)]:
@@ -959,7 +959,7 @@ class AssistantApp:
                  text="默认 消息超时5000ms / 忙碌上限45秒 / 每2秒探测一次 / 连续3次才进入忙碌等待 / 恢复重试2次；"
                       "进程消失或窗口句柄失效才立即暂停，持续超上限仍无响应才判定真异常（暂停前先重新激活窗口并重连接口）。\n"
                       "预演模式会自动放宽看门狗阈值（消息超时×1.5、忙碌等待×2.5、总超时×2）；正式模式仍按上面严格阈值判定。\n"
-                      "热键为系统级全局热键（运行期间任意窗口聚焦均生效）：F9 暂停/继续、F10 单步、Esc 急停（保留断点）。",
+                      "热键为系统级全局热键（运行期间任意窗口聚焦均生效）：F9 暂停/继续、F10 单步、连按两次 Esc 急停（保留断点；2 秒内连按两次才生效，单次误按不会停）。",
                  bg=uik.CARD, fg=uik.SUBTLE, font=uik.F(8), wraplength=520,
                  justify="left").pack(anchor="w")
 
@@ -6299,7 +6299,7 @@ class AssistantApp:
             kp, ks, ke = self._hotkey_labels()
             if getattr(self, "rc_hint_lbl", None) is not None:
                 self.rc_hint_lbl.configure(
-                    text=f"键位：{kp} 暂停/继续 · {ks} 单步 · {ke} 急停"
+                    text=f"键位：{kp} 暂停/继续 · {ks} 单步 · 连按两次 {ke} 急停"
                          "（运行中任意窗口生效，可改）")
         except Exception:
             pass
@@ -6332,7 +6332,7 @@ class AssistantApp:
         try:
             if not rc.is_active():
                 return
-            rc.trigger(name)
+            rc.trigger(name, via="button")
         except Exception as e:
             self._log(f"[运行控制] 按钮 {name} 触发失败：{e}")
 

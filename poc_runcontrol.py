@@ -110,6 +110,8 @@ class RunControl:
         self._hotkey_stop = threading.Event()
         self._key_lock = threading.Lock()
         self._last_key_time = {}
+        # 急停热键连按两次确认：首次按下的时间戳（0=未待确认）
+        self._stop_arm_at = 0.0
         # 浮窗 stop.flag：abort（急停）/ after_current（本单录完后停止）
         self._ipc = _ipc
         self._flag_sig = None
@@ -244,22 +246,47 @@ class RunControl:
                 pass
 
     def _on_key(self, name):
-        return self.trigger(name)
+        return self.trigger(name, via="hotkey")
 
-    def trigger(self, name):
+    def trigger(self, name, via="hotkey"):
         """热键与界面按钮的统一入口：'pause' | 'step' | 'stop'。
 
-        防误触：同一动作两次有效触发至少间隔 0.5 秒（Esc / F10 生效前的 0.5 秒延迟由此保证）。
+        via='hotkey' 时急停需连按两次（2 秒内）才生效，防止误触单次 Esc；
+        界面上的急停按钮（via='button'）单击立即生效。
+        其余动作：同一动作两次有效触发至少间隔 0.5 秒（防误触）。
         返回 True 表示本次触发被接受。
         """
         if name not in ("pause", "step", "stop"):
             return False
         now = time.time()
+        if name == "stop" and via == "hotkey":
+            if not self._active:
+                return False
+            key_label = str(self._keys.get("stop", "Escape") or "Escape")
+            if key_label.lower() == "escape":
+                key_label = "Esc"
+            with self._key_lock:
+                armed = self._stop_arm_at
+                # 首次按下：待确认；2 秒内再次按下：确认急停
+                if armed and 0.12 <= now - armed <= 2.0:
+                    self._stop_arm_at = 0.0
+                    confirm = True
+                else:
+                    self._stop_arm_at = now
+                    confirm = False
+            if not confirm:
+                self._log_ts("[热键] 已按 %s（1/2）：2 秒内再按一次 %s 才会急停" % (key_label, key_label))
+                return True
+            self._log_ts("[热键] 连按两次 %s 确认急停" % key_label)
+            self._on_stop_key()
+            return True
         with self._key_lock:
             last = self._last_key_time.get(name, 0.0)
             if now - last < 0.5:
                 return False
             self._last_key_time[name] = now
+            if name == "stop":
+                self._stop_arm_at = 0.0
         if name == "pause":
             self._on_pause_key()
         elif name == "stop":
