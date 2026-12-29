@@ -1588,12 +1588,20 @@ class PocClient:
                     # 只在用户主动录入时按助手业务日期对齐列表查询日期，且必须在点【查询】之前完成
                     try:
                         import poc_preflight as _pf
+                        # 先等列表窗真正出现；没出现时 sync_read_dates 会明确报“列表页未打开”，
+                        # 这里按页面未就绪继续重试，绝不回退主窗读日期误判成日期不一致
+                        if _pf._find_list_child(self, list_name) is None:
+                            _pf._wait_open_child(self, list_name, timeout=8.0)
                         _okd, _msgd = _pf.sync_read_dates(self, [list_name], str(sync_date), log, navigate=False)
                     except Exception as _e_dt:
                         _okd, _msgd = False, f"列表查询日期同步异常：{type(_e_dt).__name__}: {_e_dt}"
                     if not _okd:
                         last_elapsed = round(time.time() - t_att, 3)
                         last_reason = _msgd or "列表查询日期同步失败"
+                        if "列表页未打开" in last_reason:
+                            log(f"[页面就绪] 目标页面={list_name} 第{attempt}/{max_attempts}次：{last_reason}"
+                                "（不误判日期，不熔断；本次按页面未就绪重试重新打开）")
+                            continue
                         date_sync_failed = True
                         break
                 # 入口点击后给页面一点启动时间，再点一次【查询】刷新（查不到按钮不算失败，由就绪探测判定）

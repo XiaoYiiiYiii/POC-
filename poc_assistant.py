@@ -102,6 +102,10 @@ class _DateSyncError(RuntimeError):
     """读取 POC 前日期同步失败（含「当前仍为 X 月 X 日，已停止读取」），调用方必须停止读取。"""
 
 
+class _ListNotOpenError(RuntimeError):
+    """POC 目标列表页未打开（点击入口/重试后仍无列表窗口）：不误判日期、不直接熔断，提示把 POC 置前后重连。"""
+
+
 def _latest_sheet_name(names):
     """从页签列表里挑业务日期最大的那一页（如 12月20日）；解析不出日期时退回第一页。"""
     import poc_preflight as _pf
@@ -196,6 +200,7 @@ class AssistantApp:
         self.poc_state = "unknown"      # unknown / ok / fail（fail 时禁止录入）
         self.poc_fail_msg = ""
         self.poc_date_sync_failed = False  # 最近一次读取是否因「POC 日期切换失败」被中止
+        self.poc_list_not_open = False       # 最近一次读取是否因「POC 目标列表页未打开」被中止（不熔断）
         # 四个 POC 行为开关（持久化到 data 下配置）：
         #   启动后自动连接 POC —— 默认关闭；关闭时启动/自动刷新都不碰 POC 任何页面
         #   自动比对 POC     —— 默认取消勾选；勾选后手动读表才自动复用当天缓存/连接比对
@@ -361,6 +366,9 @@ class AssistantApp:
         self._build_ui()
         self._load_path_default()
         self._unpin_self()
+        # 启动自动连接 POC 延后到「断点续跑」检查完成之后，避免和续跑弹窗抢 POC 前台/点击打断
+        self._pending_startup_annotate = False
+        self._resume_dialog = None
         # 启动只读本地 Excel 报表：不自动连接/切换/读取 POC（除非用户显式勾选「启动后自动连接 POC」）
         self.root.after(200, lambda: self.read_list(trigger="startup"))
         self.root.after(700, self._auto_load_balance)
@@ -3814,8 +3822,14 @@ class AssistantApp:
                 self._apply_record_marks(self.poc_details)
         elif trigger == "startup":
             if bool(self.cfg.get("auto_connect_poc", False)) and self.auto_connect_var.get():
-                self._log("[启动] 已勾选『启动后自动连接 POC』，开始连接 POC 比对已录明细…")
-                self.annotate_poc_records()
+                # 不在读表瞬间立刻抢 POC：先让 _check_resume_tasks 弹完续跑选项（若有），
+                # 用户选完/关掉续跑窗后再由 _run_pending_startup_annotate 自动连接比对
+                self._pending_startup_annotate = True
+                self._log("[启动] 已勾选『启动后自动连接 POC』；等待断点续跑检查完成后再连接 POC 比对已录明细…")
+                try:
+                    self.root.after(3200, self._run_pending_startup_annotate)
+                except Exception:
+                    self._run_pending_startup_annotate()
             else:
                 self._log("[启动] 仅读取 E 盘本地副本的 Excel 报表；未勾选『启动后自动连接 POC』，不连接 POC。"
                           "需要核对请手动点『比对 POC 已录』或『开始录入』")
@@ -3881,6 +3895,7 @@ class AssistantApp:
         ok_read = True
         self.poc_read_error = ""
         self.poc_date_sync_failed = False
+        self.poc_list_not_open = False
 
         def _work():
             from poc_outbound import PocInboundClient, PocTransferClient, ANCHORS
@@ -3908,6 +3923,8 @@ class AssistantApp:
                     # 避免多页签并存时日期写到后台/旧页、回读一直不变。
                     ok, msg = pf.sync_read_dates(cl, [list_name], date, self._log)
                     if not ok:
+                        if "列表页未打开" in str(msg or ""):
+                            raise _ListNotOpenError(msg)
                         raise _DateSyncError(msg)
                 elif date and not sync_logged:
                     sync_logged = True
@@ -3926,6 +3943,13 @@ class AssistantApp:
             self._poc_io_busy = True
             poc_com.run_with_com(_work, self._log, "比对/回读")
             self._poc_live_connected = True
+        except _ListNotOpenError as e:
+            ok_read = False
+            self._poc_live_connected = False
+            self.poc_read_error = str(e)
+            self.poc_list_not_open = True
+            self.poc_date_sync_failed = False
+            self._log(f"[列表未打开] {e}")
         except _DateSyncError as e:
             ok_read = False
             self._poc_live_connected = False
@@ -3940,7 +3964,7 @@ class AssistantApp:
         finally:
             self._poc_io_busy = False
         self.poc_read_ok = ok_read
-        self.poc_state = "ok" if ok_read else "fail"
+        self.poc_state = "ok" if ok_read else ("unknown" if self.poc_list_not_open else "fail")
         if not ok_read:
             self._poc_live_connected = False
         try:
@@ -3993,6 +4017,26 @@ class AssistantApp:
         self._log(f"[熔断] POC 未连通（{self.poc_fail_msg}）：已禁用「开始录入」，"
                   f"入库行状态改为「核对失败」，请点『重连 POC』后重新比对")
         self._update_status_bar()
+
+    def _warn_list_not_open(self, msg):
+        """POC 目标列表页未打开：只提示并保留状态，不熔断、不把行标「核对失败」。"""
+        err = str(msg or self.poc_read_error or "POC 列表页未打开")
+        self._log(f"[列表未打开] {err}（未熔断：保留当前清单与核对结果，未写入任何单据；"
+                  "请把 POC 窗口点到最前再点『重连 POC』重试）")
+        try:
+            self._update_status_bar()
+        except Exception:
+            pass
+        def _show():
+            try:
+                messagebox.showwarning(
+                    "POC 列表页未打开",
+                    err + "\n\n未熔断：本次没有写入任何单据，清单与核对结果保持不变。\n"
+                    "请确认 POC 窗口没有被其它软件遮挡、没有弹窗挡着，把 POC 窗口点到最前，"
+                    "再点『重连 POC』重试。")
+            except Exception:
+                pass
+        self._ui(_show)
 
     def promote_recorded(self, items, kind):
         """录入成功的行只在界面上回填为「已录」；合计表的 POC 数一律来自 POC 真实单据，
@@ -4215,6 +4259,10 @@ class AssistantApp:
                 self.poc_details = det
                 self._poc_details_date = date
                 if not getattr(self, "poc_read_ok", False):
+                    if getattr(self, "poc_list_not_open", False):
+                        err = self.poc_read_error
+                        self._warn_list_not_open(err)
+                        return
                     self.root.after(0, lambda: self._set_poc_fence(False))
                     if getattr(self, "poc_date_sync_failed", False):
                         err = self.poc_read_error
@@ -4257,6 +4305,10 @@ class AssistantApp:
                 self.poc_details = det
                 self._poc_details_date = date
                 if not getattr(self, "poc_read_ok", False):
+                    if getattr(self, "poc_list_not_open", False):
+                        err = self.poc_read_error
+                        self._warn_list_not_open(err)
+                        return
                     self.root.after(0, lambda: self._set_poc_fence(False))
                     if getattr(self, "poc_date_sync_failed", False):
                         err = self.poc_read_error
@@ -7601,8 +7653,11 @@ class AssistantApp:
         self.pf_lists = dict(pre.list_dates)
         if not ok and getattr(pre, "date_error", ""):
             err = pre.date_error
-            self._log(f"[停止] {err}")
-            self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
+            if "列表页未打开" in str(err or ""):
+                self._warn_list_not_open(err)
+            else:
+                self._log(f"[停止] {err}")
+                self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
         return ok
 
     def _refresh_poc_details_for(self, date, keep_list=""):
@@ -7614,6 +7669,9 @@ class AssistantApp:
             det = self._fetch_poc_details(date, keep_list=keep_list)
             if not getattr(self, "poc_read_ok", False):
                 err = getattr(self, "poc_read_error", "") or "未知原因"
+                if getattr(self, "poc_list_not_open", False):
+                    self._warn_list_not_open(err)
+                    return
                 self._log(f"[停止读取] POC 明细读取失败：{err}")
                 if getattr(self, "poc_date_sync_failed", False):
                     self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
@@ -8139,6 +8197,9 @@ class AssistantApp:
             if self.match_var.get():
                 self._refresh_poc_details_for(date, keep_list="原料采购入库列表")
             if not getattr(self, "poc_read_ok", False):
+                if getattr(self, "poc_list_not_open", False):
+                    self._log("[列表未打开] POC 列表页未打开，本次不建单（不熔断；把 POC 窗口置前后点『重连 POC』再试）")
+                    return
                 self._log("[熔断] POC 未连通，本次不建单")
                 self._ui(lambda: self._set_poc_fence(False))
                 return
@@ -8316,6 +8377,9 @@ class AssistantApp:
             if self.match_var.get():
                 self._refresh_poc_details_for(date, keep_list="原料其它入库列表")
             if not getattr(self, "poc_read_ok", False):
+                if getattr(self, "poc_list_not_open", False):
+                    self._log("[列表未打开] POC 列表页未打开，本次不建单（不熔断；把 POC 窗口置前后点『重连 POC』再试）")
+                    return
                 self._log("[熔断] POC 未连通，本次不建单")
                 self._ui(lambda: self._set_poc_fence(False))
                 return
@@ -9037,15 +9101,42 @@ class AssistantApp:
 
 
 # ---------- 断点续跑：启动检查 / 续跑确认 ----------
+    def _run_pending_startup_annotate(self):
+        """启动自动连接 POC：等断点续跑检查/弹窗处理完再执行，避免和续跑窗抢 POC 前台与点击。"""
+        if not getattr(self, "_pending_startup_annotate", False):
+            return
+        try:
+            dlg = getattr(self, "_resume_dialog", None)
+            dlg_alive = bool(dlg is not None and dlg.winfo_exists())
+        except Exception:
+            dlg_alive = False
+        if dlg_alive:
+            self._log("[启动] 断点续跑窗口还开着，暂缓自动连接 POC（选完/关掉后自动继续）")
+            return
+        if getattr(self, "_poc_io_busy", False) or getattr(self, "enh_busy", False):
+            try:
+                self.root.after(1500, self._run_pending_startup_annotate)
+            except Exception:
+                pass
+            return
+        self._pending_startup_annotate = False
+        self._log("[启动] 断点续跑检查完成，开始连接 POC 比对已录明细…")
+        try:
+            self.annotate_poc_records()
+        except Exception as e:
+            self._log(f"[启动自动连接] 发起失败：{type(e).__name__}: {e}")
+
     def _check_resume_tasks(self):
         """重开助手时若发现未完成任务：提示『已完成 Y 条 / 共 X 条』，给三个选项：
         从断点继续 / 只重跑失败条目 / 重新开始。"""
         try:
             if self._resume_mod is None or getattr(self, "_adjust_running", False) or getattr(self, "enh_busy", False):
+                self._run_pending_startup_annotate()
                 return
             tp = self._resume_mod.TaskProgress()
             d = tp.active()
             if not d:
+                self._run_pending_startup_annotate()
                 return
             sm = tp.summary(d)
             tasks = d.get("tasks") or []
@@ -9055,6 +9146,7 @@ class AssistantApp:
             dlg.title("发现未完成任务（断点续跑）")
             dlg.transient(self.root)
             dlg.resizable(False, False)
+            self._resume_dialog = dlg
             try:
                 dlg.attributes("-topmost", True)
             except Exception:
@@ -9080,16 +9172,25 @@ class AssistantApp:
                 if need_confirm and not messagebox.askyesno(
                         "重新开始", "将把全部任务重置为『待执行』并从头开跑（已完成的也会重跑）。\n确认重新开始？", parent=dlg):
                     return
+                # 用户选择续跑/重跑/重新开始：由续跑流程接管 POC，取消启动自动比对
+                self._pending_startup_annotate = False
+                self._resume_dialog = None
                 dlg.destroy()
                 self._resume_run(d, mode)
 
+            def _later():
+                self._resume_dialog = None
+                dlg.destroy()
+                self.root.after(250, self._run_pending_startup_annotate)
+
+            dlg.protocol("WM_DELETE_WINDOW", _later)
             ttk.Button(btns, text=f"从断点继续（{sm['pending'] + sm['failed']} 条）",
                        command=lambda: _go("resume")).pack(side="left", padx=(0, 8))
             ttk.Button(btns, text=f"只重跑失败条目（{sm['failed']} 条）",
                        command=lambda: _go("failed")).pack(side="left", padx=(0, 8))
             ttk.Button(btns, text="重新开始",
                        command=lambda: _go("restart", True)).pack(side="left", padx=(0, 8))
-            ttk.Button(btns, text="稍后处理（保留进度）", command=dlg.destroy).pack(side="right")
+            ttk.Button(btns, text="稍后处理（保留进度）", command=_later).pack(side="right")
             self._log(f"[断点续跑] 检测到未完成任务：已完成 {sm['processed']}/{sm['total']} 条"
                       f"（已保存单据 {sm['done']}，已录入待保存 {sm.get('entered', 0)}），"
                       f"失败 {sm['failed']}，待执行 {sm['pending']}，下一条批号={sm.get('next_batch') or '—'}；已弹出续跑选项")

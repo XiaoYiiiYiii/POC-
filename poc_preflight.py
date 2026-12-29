@@ -178,9 +178,9 @@ def _activate_main(client):
 
 
 def _find_list_child(client, list_name):
+    """只找真正的列表子窗；找不到返回 None（绝不回退到主窗，避免把“列表没打开”误判成日期不一致）。"""
     return (getattr(client, "_find_mdi_child", lambda n: None)(list_name)
-            or getattr(client, "_find_non_main_child", lambda n: None)(list_name)
-            or getattr(client, "main", None))
+            or getattr(client, "_find_non_main_child", lambda n: None)(list_name))
 
 
 def _wait_open_child(client, list_name, timeout=12.0):
@@ -226,9 +226,37 @@ def _click_query_safely(client, list_name, log=None):
         return False
 
 
+def _retry_open_list(client, list_name, log=None, attempts=3, wait_each=15.0):
+    """列表窗口没打开时的明确重试打开：激活 POC → 点击顶部入口 → 等列表窗/SDate/EDate 就绪。
+    绝不把“没打开”当成日期不一致，也不回退主窗读日期。返回子窗控件；仍失败返回 None。"""
+    log = log or (lambda m: None)
+    nav = getattr(client, "navigate_to", None)
+    if not callable(nav):
+        return None
+    for i in range(1, max(1, int(attempts)) + 1):
+        if i > 1:
+            log(f"[列表打开] 第 {i}/{attempts} 次重试打开『{list_name}』（重新激活 POC 并点击入口）…")
+        try:
+            _activate_main(client)
+            time.sleep(0.35)
+            nav(list_name)
+        except Exception as e:
+            log(f"[列表打开] 第 {i}/{attempts} 次点击入口失败：{type(e).__name__}: {e}")
+            time.sleep(1.2)
+            continue
+        child = _wait_open_child(client, list_name, timeout=float(wait_each))
+        if child is not None:
+            if i > 1:
+                log(f"[列表打开] 第 {i}/{attempts} 次重试后『{list_name}』已打开")
+            return child
+        log(f"[列表打开] 第 {i}/{attempts} 次点击入口后 {int(wait_each)}s 内未等到『{list_name}』列表窗")
+        time.sleep(1.0)
+    return None
+
+
 def _close_and_reopen_list(client, list_name, log=None):
-    """关掉已打开的入库/出库列表窗口，重新点击顶部入口打开新页，默认回到最新查询日期。
-    只关列表类子窗，不碰未保存单据窗；一轮最多重开一次，避免反复关开。"""
+    """关掉已打开的入库/出库列表窗口，重新点击顶部入口打开新页。
+    只关列表类子窗，不碰未保存单据窗；重开时明确重试，不会把“未打开”误判成日期问题。"""
     log = log or (lambda m: None)
     closed = []
     try:
@@ -243,19 +271,12 @@ def _close_and_reopen_list(client, list_name, log=None):
         log(f"[日期同步] 关闭旧列表窗口异常（继续重新打开）：{type(e).__name__}: {e}")
     log(f"[日期同步] 『{list_name}』旧窗口日期不对齐，关闭旧窗口重新点击入口"
         + (f"（已关闭：{'、'.join(closed)}）" if closed else "（无旧窗口）"))
-    _activate_main(client)
-    time.sleep(0.25)
-    try:
-        client.navigate_to(list_name)
-    except Exception as e:
-        log(f"[日期同步] 重新打开『{list_name}』失败：{type(e).__name__}: {e}")
-        return None
-    child = _wait_open_child(client, list_name, timeout=12.0)
+    child = _retry_open_list(client, list_name, log=log, attempts=3, wait_each=15.0)
     if child is None:
-        log(f"[日期同步] 重新打开『{list_name}』后未等到列表窗")
+        log(f"[列表打开] 『{list_name}』关闭旧窗后重试打开 3 次仍无列表窗")
         return None
-    time.sleep(0.8)  # 等新页控件绘制完成
     _activate_main(client)
+    time.sleep(0.6)
     # 新打开的页签不会自动加载数据，点一次【查询】按默认最新日期刷新（只点查询按钮，不碰搜索栏）
     _click_query_safely(client, list_name, log=log)
     time.sleep(1.2)  # 让新页默认查询刷新完
@@ -298,6 +319,8 @@ def sync_read_dates(client, list_names, date_str, log=None, navigate=True):
       2. 已一致 → 不重复切换，直接允许读取；
       3. 不一致 → 关闭已有入库/出库列表窗口，重新点击顶部入口打开新页（默认最新日期），
          再回读控件 + 单号日期校验；只关开一次，不反复重开；
+         列表窗口没打开（或打不开）时明确按“POC 列表页未打开”重试打开并报错，绝不回退主窗、
+         不把“未打开”误判成“日期不一致”；
       4. 仍不一致 → 返回 (False, "POC 日期切换失败，当前仍为 X 月 X 日，已停止读取")，
          调用方必须停止读取，禁止拿旧日期的数据去比对/录入新日期的报表。
 
@@ -313,17 +336,24 @@ def sync_read_dates(client, list_names, date_str, log=None, navigate=True):
     for list_name in list_names or []:
         opened_fresh = False
         if navigate:
-            opened_fresh = ((getattr(client, "_find_mdi_child", lambda n: None)(list_name) is None)
-                            and (getattr(client, "_find_non_main_child", lambda n: None)(list_name) is None))
+            opened_fresh = _find_list_child(client, list_name) is None
             # 目标列表已在工作区打开→直接激活复用，不关闭不重开；只有确实没打开才导航打开一次。
-            ensure = getattr(client, "ensure_list_open_reuse", None)
-            if callable(ensure):
-                ensure(list_name, log=log)
-            else:
-                client.navigate_to(list_name)
+            try:
+                ensure = getattr(client, "ensure_list_open_reuse", None)
+                if callable(ensure):
+                    ensure(list_name, log=log)
+                else:
+                    client.navigate_to(list_name)
+            except Exception as e:
+                log(f"[列表打开] 『{list_name}』首次点击入口异常：{type(e).__name__}: {e}")
             if opened_fresh:
                 # 新开页签不会自动加载列表，先等控件出来并点一次【查询】，让它按默认最新日期加载
-                if _wait_open_child(client, list_name, timeout=12.0) is not None:
+                child = _wait_open_child(client, list_name, timeout=12.0)
+                if child is None:
+                    # 没打开：明确重试打开，绝不把它当成“日期不一致”，也不回退主窗读日期
+                    log(f"[列表打开] 『{list_name}』首次打开未等到列表窗，按“列表未打开”重试打开（不判日期）…")
+                    child = _retry_open_list(client, list_name, log=log, attempts=3, wait_each=15.0)
+                if child is not None:
                     _activate_main(client)
                     time.sleep(0.5)
                     _click_query_safely(client, list_name, log=log)
@@ -332,8 +362,12 @@ def sync_read_dates(client, list_names, date_str, log=None, navigate=True):
                 time.sleep(0.6)
         child = _find_list_child(client, list_name)
         if child is None:
-            msg = f"POC 日期切换失败，打不开列表『{list_name}』，当前仍为未知日期，已停止读取"
-            log(f"[日期同步] 『{list_name}』{msg}")
+            if navigate:
+                msg = (f"POC 列表页未打开：『{list_name}』重试打开仍无列表窗口，已停止读取"
+                       "（请确认 POC 窗口未被其它软件遮挡/无弹窗挡住后点『重连 POC』）")
+            else:
+                msg = f"POC 列表页未打开：『{list_name}』当前不在工作区，已停止读取"
+            log(f"[列表打开] 『{list_name}』{msg}")
             return False, msg
         _activate_main(client)
         time.sleep(0.5)
@@ -349,8 +383,9 @@ def sync_read_dates(client, list_names, date_str, log=None, navigate=True):
         # 日期不对齐：按用户要求直接关闭旧窗口、重新点击入口；新打开的列表默认就是最新日期。
         child = _close_and_reopen_list(client, list_name, log=log)
         if child is None:
-            msg = f"POC 日期切换失败，重新打开『{list_name}』失败，已停止读取"
-            log(f"[日期同步] 『{list_name}』{msg}")
+            msg = (f"POC 列表页未打开：关闭旧窗口后重试打开『{list_name}』仍无列表窗，已停止读取"
+                   "（请确认 POC 窗口未被其它软件遮挡/无弹窗挡住后点『重连 POC』）")
+            log(f"[列表打开] 『{list_name}』{msg}")
             return False, msg
         final = read_list_date_controls(client, list_name) or {}
         after_disp = fmt_range(final.get("start"), final.get("end"))
