@@ -2846,9 +2846,82 @@ class InboundV2:
             return ""
 
     # ---------- 主流程 ----------
-    def run(self, groups, no_sup, save=True, approve=False, doc_date=""):
+    def _norm_sup(self, s):
+        s = str(s or "").strip()
+        try:
+            s = u.norm_name(s)
+        except Exception:
+            s = re.sub(r"\s+", "", s)
+        return s
+
+    def _doc_supplier_matches(self, sup, doc_sup):
+        """原单供应商与当前分组厂家是否同一厂家（支持映射、包含关系、红字组归一后的名称）。"""
+        ds = str(doc_sup or "").strip()
+        if not ds:
+            return False
+        raw = str(sup or "").strip()
+        if not raw:
+            return False
+        mapping = (self.supplier_map or {}).get("map", {}) or {}
+        target = raw
+        rn = self._norm_sup(raw)
+        for k, v in mapping.items():
+            if self._norm_sup(k) == rn and str(v or "").strip():
+                target = str(v).strip()
+                break
+        tn = self._norm_sup(target)
+        dn = self._norm_sup(ds)
+        if not tn or not dn:
+            return False
+        if tn == dn:
+            return True
+        if min(len(tn), len(dn)) >= 2 and (tn in dn or dn in tn):
+            return True
+        return False
+
+    def _pick_existing_doc(self, sup, existing_docs):
+        """当天同一厂家已有采购入库单则返回最早的一张用于弃审追加；作废/删除/关闭单不参与。"""
+        cands = []
+        for d in (existing_docs or []):
+            if not isinstance(d, dict):
+                continue
+            doc_no = str(d.get("doc_no") or "").strip()
+            if not doc_no:
+                continue
+            st = str(d.get("status") or "").strip()
+            if any(w in st for w in ("作废", "删除", "关闭", "失效")):
+                continue
+            if not self._doc_supplier_matches(sup, d.get("supplier")):
+                continue
+            cands.append(d)
+        if not cands:
+            return None
+        cands.sort(key=lambda x: str(x.get("doc_no") or ""))
+        if len(cands) > 1:
+            self.log("  [并单] 同厂家当天有 " + str(len(cands)) + " 张原单（" +
+                     "、".join(f"{x.get('doc_no')}({x.get('supplier')})" for x in cands) +
+                     "），按最早单号并入 " + str(cands[0].get("doc_no")))
+        return cands[0]
+
+    def _detail_batch_piece_keys(self):
+        """读取当前单据明细的 批号|件数 多重集合，用于并单保存后确认新增行确实落进了原单。"""
+        out = []
+        try:
+            cells = self.c._detail_cells() or {}
+        except Exception:
+            return out
+        for _no, cols in cells.items():
+            b = str((cols.get("批号", {}) or {}).get("value") or "").strip().upper()
+            if not b:
+                continue
+            p = self._num((cols.get("件数", {}) or {}).get("value"))
+            out.append("%s|%.2f" % (b, 0.0 if p is None else p))
+        return out
+
+    def run(self, groups, no_sup, save=True, approve=False, doc_date="", existing_docs=None):
         if doc_date:
             self.doc_date = doc_date
+        self.existing_docs = list(existing_docs or [])
         try:
             self.c.tuner.set_mode("preview" if self.preview_mode else "normal")
         except Exception:
@@ -2926,13 +2999,41 @@ class InboundV2:
                 if len(per_row) == 1:
                     sup_r = per_row.pop()
             sup = sup_r
+            merge_doc = None if self.preview_mode else self._pick_existing_doc(
+                sup, getattr(self, "existing_docs", []))
+            merge_no = str(merge_doc.get("doc_no") or "").strip() if merge_doc else ""
             doc_opened = False
+            before_detail_keys = None
             try:
-                self._rc_next(f"开单 {sup}")
-                self._call_quiet("开单", self.c.open_new_inbound, "")
-                self.c._force_front(self.c.doc_hwnd, maximize=True)
-                self._sleep(0.6)
-                doc_opened = True
+                if merge_no:
+                    self._rc_next(f"打开原单并单 {merge_no}")
+                    self.log(f"  [并单] 同厂家「{sup}」当天已有采购入库单 {merge_no}"
+                             f"（状态={merge_doc.get('status') or '—'}）→ 打开原单→弃审(如已审核)→"
+                             f"追加 {len(rows)} 条明细→保存→审核（不另开新单）")
+                    target = None
+                    last_open_err = None
+                    for attempt in (1, 2):
+                        try:
+                            self._rc_next(f"打开原单 {merge_no}（第{attempt}次）")
+                            target = self._call_quiet("打开原单", self.c.open_existing_doc, merge_no)
+                            if target:
+                                break
+                        except Exception as oe:
+                            last_open_err = oe
+                            self.log(f"  [并单] 第{attempt}次打开原单 {merge_no} 失败：{type(oe).__name__}: {oe}")
+                            self._sleep(1.0)
+                    if not target:
+                        raise RuntimeError(f"打开原单 {merge_no} 失败：{last_open_err or '列表找不到该单'}")
+                    self.c._force_front(self.c.doc_hwnd, maximize=True)
+                    self._sleep(0.6)
+                    doc_opened = True
+                    before_detail_keys = self._detail_batch_piece_keys()
+                else:
+                    self._rc_next(f"开单 {sup}")
+                    self._call_quiet("开单", self.c.open_new_inbound, "")
+                    self.c._force_front(self.c.doc_hwnd, maximize=True)
+                    self._sleep(0.6)
+                    doc_opened = True
                 # 控件记忆：首次进入该方向单据页扫描一次，之后复用；结构变化自动更新
                 if not getattr(self, "memory_scanned", False):
                     try:
@@ -2941,39 +3042,48 @@ class InboundV2:
                         self.log(f"  [控件记忆] 单据页扫描跳过：{me}")
                     self.memory_scanned = True
             except Exception as e:
+                if merge_no and self.c.doc_hwnd:
+                    try:
+                        self._close_discard()
+                    except Exception:
+                        pass
                 for r in rows:
-                    mark(r, RowOutcome.FAILED, f"开单失败：{e}")
-                _check_stop("开单", e)
+                    mark(r, RowOutcome.FAILED, f"{'打开原单' if merge_no else '开单'}失败：{e}")
+                _check_stop("打开原单" if merge_no else "开单", e)
                 if stop_all:
                     break
                 continue
 
-            # 新增空白单后第一件事：把日期强制写成选定业务日期（不依赖系统默认）
-            if self.doc_date:
-                try:
-                    from poc_preflight import ensure_doc_date
-                    self._call_quiet("写单据日期", ensure_doc_date,
-                                     self.c, self.c.doc_hwnd, self.doc_date, self.log)
-                except Exception as e:
-                    self.log(f"  [日期未对齐] {e}")
+            if not merge_no:
+                # 新增空白单后第一件事：把日期强制写成选定业务日期（不依赖系统默认）
+                if self.doc_date:
+                    try:
+                        from poc_preflight import ensure_doc_date
+                        self._call_quiet("写单据日期", ensure_doc_date,
+                                         self.c, self.c.doc_hwnd, self.doc_date, self.log)
+                    except Exception as e:
+                        self.log(f"  [日期未对齐] {e}")
+                        self._close_discard()
+                        for r in rows:
+                            mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
+                        _check_stop("单据日期", e)
+                        if stop_all:
+                            break
+                        continue
+
+                status, poc_name, why = self._call_quiet("写表头", self.set_supplier, sup)
+                if status != "ok":
+                    self.log(f"  [供应商未定] {why}")
                     self._close_discard()
                     for r in rows:
-                        mark(r, RowOutcome.FAILED, f"单据日期没写成本次业务日期：{e}")
-                    _check_stop("单据日期", e)
-                    if stop_all:
-                        break
+                        mark(r, RowOutcome.SKIPPED, f"供应商未匹配：{why}")
                     continue
-
-            status, poc_name, why = self._call_quiet("写表头", self.set_supplier, sup)
-            if status != "ok":
-                self.log(f"  [供应商未定] {why}")
-                self._close_discard()
-                for r in rows:
-                    mark(r, RowOutcome.SKIPPED, f"供应商未匹配：{why}")
-                continue
-            self.log(f"  供应商 = {poc_name}（{why}）")
-            if not self._call_quiet("写表头", self.set_operator):
-                self.log("  [提示] 入库员(操作人) 需人工核对")
+                self.log(f"  供应商 = {poc_name}（{why}）")
+                if not self._call_quiet("写表头", self.set_operator):
+                    self.log("  [提示] 入库员(操作人) 需人工核对")
+            else:
+                poc_name = str(merge_doc.get("supplier") or "")
+                self.log(f"  [并单] 已打开原单 {merge_no}（供应商={poc_name or '—'}），保留原单号追加明细；表头沿用原单")
 
             aborted = None
             entered = []
@@ -3030,8 +3140,8 @@ class InboundV2:
             saved, doc_no = False, ""
             try:
                 self._call_quiet("提交明细编辑", self.commit_grid_edit)
-                # 保存前再校验一次单据日期，不一致禁止保存
-                if self.doc_date:
+                # 新增单保存前再校验一次单据日期，不一致禁止保存；并单沿用原单表头日期
+                if self.doc_date and not merge_no:
                     from poc_preflight import ensure_doc_date
                     self._call_quiet("写单据日期", ensure_doc_date,
                                      self.c, self.c.doc_hwnd, self.doc_date, self.log)
@@ -3051,9 +3161,31 @@ class InboundV2:
                         if doc_no:
                             break
                         self._sleep(0.4)
+                    if merge_no:
+                        doc_no = doc_no or merge_no
                     saved = bool(doc_no)
                     if not saved:
                         self.log("  [保存失败] 点『保存』后没生成单号，本单不审核、不当作成功")
+                    elif merge_no:
+                        # 原单号保存前就存在，不能只看单号；确认新增的明细行确实落进原单
+                        self._sleep(0.5)
+                        from collections import Counter
+                        after_keys = self._detail_batch_piece_keys()
+                        diff = Counter(after_keys) - Counter(before_detail_keys or [])
+                        need = Counter()
+                        for r in rows:
+                            try:
+                                pcs = float(r.get("pieces") or 0)
+                            except Exception:
+                                pcs = 0.0
+                            need["%s|%.2f" % (str(r.get("batch_no") or "").strip().upper(), pcs)] += 1
+                        missing = need - diff
+                        if missing:
+                            saved = False
+                            self.log("  [并单保存确认失败] 原单 " + str(merge_no) + " 明细里未找到本次追加行：" +
+                                     "、".join(f"{k}×{v}" for k, v in missing.items()) + "；不审核、不记成功")
+                        else:
+                            self.log(f"  [并单保存确认] 原单 {merge_no} 已确认新增 {len(rows)} 条明细落表")
                 if saved and approve:
                     # 审核前最后再断言一次日期（只读，不改写）
                     if self.doc_date:
@@ -3074,16 +3206,23 @@ class InboundV2:
             if saved:
                 state = RowOutcome.SUCCESS if approve else RowOutcome.DRAFT
                 for r in rows:
-                    mark(r, state, "件数/重量/存货名称/供应商/入库员校验通过", doc_no)
+                    mark(r, state,
+                         (f"并入原单 {merge_no} 保存/审核通过" if merge_no else "件数/重量/存货名称/供应商/入库员校验通过"),
+                         doc_no)
                 self.docnos.append(doc_no)
             else:
                 for r in rows:
-                    mark(r, RowOutcome.FAILED, "保存未成功：POC 没生成单号（已中止审核）")
+                    mark(r, RowOutcome.FAILED,
+                         ("保存未成功：原单明细未确认新增行（已中止审核）" if merge_no
+                          else "保存未成功：POC 没生成单号（已中止审核）"))
                 if _check_stop("保存单据", RuntimeError("保存未成功：POC 没生成单号")):
                     self._close_discard()
                     break
-            self._call_quiet("关闭单据", self.c.close_doc)
-            self._sleep(0.8)
+            if saved:
+                self._call_quiet("关闭单据", self.c.close_doc)
+            else:
+                self._close_discard()
+            self._sleep(0.6)
             self.c.doc_hwnd = None
 
         if stop_all:

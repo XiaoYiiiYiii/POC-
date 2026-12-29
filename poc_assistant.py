@@ -3940,9 +3940,10 @@ class AssistantApp:
         except Exception:
             return None
 
-    def _fetch_poc_details(self, date="", keep_list=""):
+    def _fetch_poc_details(self, date="", keep_list="", only_kinds=None):
         """连接 POC 只读遍历采购/调拨已有单据明细，返回明细列表（含 kind 标记）。
         传了 date 就只保留单号日期等于该业务日期的单据，避免把前一天的单据当今天核对；
+        only_kinds：只查指定方向（如只查 purchase），避免扫无关的空列表/其它方向浪费前置时间；
         同时（默认开启「读取前自动同步 POC 日期」时）读取前先核对 POC 列表查询日期，
         与业务日期不一致就自动切换并回读校验，切换失败直接停止读取，绝不拿旧日期数据比对。
         整段跑在已初始化 COM 的线程里；任何异常都判「POC 未连通」，由调用方熔断。"""
@@ -3953,6 +3954,12 @@ class AssistantApp:
         self.poc_read_error = ""
         self.poc_date_sync_failed = False
         self.poc_list_not_open = False
+        want_kinds = None
+        if only_kinds:
+            try:
+                want_kinds = {str(k or "").strip().lower() for k in only_kinds if str(k or "").strip()}
+            except Exception:
+                want_kinds = None
 
         def _work():
             from poc_outbound import PocInboundClient, PocTransferClient, ANCHORS
@@ -3966,6 +3973,8 @@ class AssistantApp:
                 order = [PocTransferClient, PocInboundClient]
             elif keep_list == "原料其它入库列表":
                 order = [PocInboundClient, PocTransferClient]
+            if want_kinds:
+                order = [c for c in order if kind_map[c] in want_kinds]
             by_kind = {"purchase": [], "transfer": []}
 
             def _scan_kind(cl, kind):
@@ -4025,58 +4034,102 @@ class AssistantApp:
                         fb_reason[doc] += "；" + reason
 
                 # ① OCR 自报存疑/遮挡/低置信度的行
+                def _valid_doc(d):
+                    d = str(d or "").strip()
+                    return bool(d) and bool(lo.parse_doc_no(d, 1.0)[3])
+
+                def _resolve_doc(r):
+                    """OCR 单号非法时用 UIA 列表同批号且件数/重量一致的行校正，避免对幻影单号反复点详情。"""
+                    raw = str(r.get("doc_no") or "").strip()
+                    if _valid_doc(raw):
+                        return raw, None
+                    ur = self._find_list_uia_row_by_batch(cl, r.get("batch")) if r.get("batch") else None
+                    if not ur:
+                        return "", None
+                    udoc = str(ur.get("doc_no") or "").strip()
+                    if _valid_doc(udoc) and lo.qty_equal(r.get("pieces"), r.get("weight"),
+                                                         ur.get("pieces"), ur.get("weight")):
+                        return udoc, ur
+                    return "", ur
+
                 for r in rows_ocr:
                     if not r.get("fallback"):
                         continue
-                    dno = str(r.get("doc_no") or "").strip()
-                    if (not dno) or (not lo.parse_doc_no(dno, 1.0)[3]):
-                        ur = self._find_list_uia_row_by_batch(cl, r.get("batch")) if r.get("batch") else None
-                        if ur is not None:
-                            dno = str(ur.get("doc_no") or "").strip()
-                    _add_fb(dno, "OCR存疑(" + ",".join(r.get("fallback_reasons") or []) + ")")
-                # ② 报表行与 OCR 行三要素比对：批号命中但件数/重量不符 → 只回退这一行
+                    raw_doc = str(r.get("doc_no") or "").strip()
+                    reasons = [str(x) for x in (r.get("fallback_reasons") or [])]
+                    dno, ur = _resolve_doc(r)
+                    if dno:
+                        if dno != raw_doc:
+                            r["doc_no"] = dno
+                            self._log(f"[列表OCR] 单号 {raw_doc or '空'} 非法/疑似误识别 → 按UIA同批号行校正为 {dno}")
+                        # 仅“单号存疑”且 UIA 行件数/重量/状态都能对上：截图行已可信，不用点详情
+                        if (ur is not None and set(reasons) <= {"单号存疑"}
+                                and lo.qty_equal(r.get("pieces"), r.get("weight"),
+                                                 ur.get("pieces"), ur.get("weight"))
+                                and str(ur.get("status") or "").strip()):
+                            if not str(r.get("status") or "").strip():
+                                r["status"] = ur.get("status")
+                            r["fallback"] = False
+                            r["fallback_reasons"] = []
+                            r["uia_doc_fixed"] = True
+                            self._log(f"[列表OCR] 单据 {dno} 批号 {r.get('batch')}：单号已由UIA校正，"
+                                      f"件数/重量/状态一致，无需回退详情")
+                            continue
+                        _add_fb(dno, "OCR存疑(" + ",".join(reasons) + ")")
+                    else:
+                        _add_fb("", "OCR存疑(" + ",".join(reasons) + ")")
+                # ② 报表行与 OCR 行三要素比对：先做“批号+件数+重量”精确配对，
+                # 剩余报表行再看同批号未配对 OCR 行是否数量不符；避免同批号多行（如 Z13 27/14）
+                # 因遍历顺序把已精确匹配的 14 件行误判成数量异常去点详情。
                 used_idx = set()
+                exact_done = set()
 
-                def _ocr_for(x):
+                def _ocr_same_batch(x, idx):
                     b = cl._norm_batch(x.get("batch_no"))
-                    cands = [(i, r) for i, r in enumerate(rows_ocr)
-                             if not r.get("void") and cl._norm_batch(r.get("batch")) == b]
-                    if not cands:
-                        return None
-                    for i, r in cands:
-                        if i not in used_idx and lo.qty_equal(x.get("pieces"), x.get("weight"),
-                                                              r.get("pieces"), r.get("weight")):
-                            used_idx.add(i)
-                            return r
-                    for i, r in cands:
-                        if i not in used_idx:
-                            used_idx.add(i)
-                            return r
-                    return cands[0][1]
 
-                for x in report:
-                    r = _ocr_for(x)
-                    if r is None:
-                        if page.get("page_ok"):
-                            continue  # 截图判定：整页校验通过且列表查无批号 → 新增
-                        ur = self._find_list_uia_row_by_batch(cl, x.get("batch_no"))
-                        if ur and str(ur.get("doc_no") or "").strip():
-                            _add_fb(ur.get("doc_no"), "整页校验未通过且OCR未匹配到该批号")
+                    def _gen():
+                        for i, r in enumerate(rows_ocr):
+                            if i in used_idx or i == idx or r.get("void"):
+                                continue
+                            if cl._norm_batch(r.get("batch")) == b:
+                                yield i, r
+                    return _gen()
+
+                for xi, x in enumerate(report):
+                    for i, r in _ocr_same_batch(x, -1):
+                        if lo.qty_equal(x.get("pieces"), x.get("weight"), r.get("pieces"), r.get("weight")):
+                            used_idx.add(i)
+                            exact_done.add(xi)
+                            break
+                for xi, x in enumerate(report):
+                    if xi in exact_done:
                         continue
-                    if not lo.qty_equal(x.get("pieces"), x.get("weight"), r.get("pieces"), r.get("weight")):
-                        _add_fb(r.get("doc_no"),
-                                f"数字不一致(OCR {r.get('pieces')}件/{r.get('weight')}kg)")
-                    elif r.get("fallback"):
-                        # 已在 ① 加入回退；这里只补充原因
-                        _add_fb(r.get("doc_no"), "OCR存疑")
+                    cands = list(_ocr_same_batch(x, -1))
+                    if cands:
+                        i, r = cands[0]
+                        used_idx.add(i)
+                        dno = str(r.get("doc_no") or "").strip()
+                        if not _valid_doc(dno):
+                            d2, _ur = _resolve_doc(r)
+                            if d2:
+                                dno = d2
+                                r["doc_no"] = d2
+                        _add_fb(dno, f"数字不一致(OCR {r.get('pieces')}件/{r.get('weight')}kg)")
+                    elif not page.get("page_ok"):
+                        ur = self._find_list_uia_row_by_batch(cl, x.get("batch_no"))
+                        if ur and _valid_doc(ur.get("doc_no")):
+                            _add_fb(ur.get("doc_no"), "整页校验未通过且OCR未匹配到该批号")
                 # ③ 整页校验未通过但逐行未定位出问题行：该页所有 OCR 行回退详情
                 if not page.get("page_ok"):
                     if not fb_order and not unlocatable:
                         self._log(f"[列表OCR] {list_name} 整页校验未通过且逐行未定位出问题行 → 回退详情确认")
                         for r in rows_ocr:
                             if not r.get("void"):
-                                _add_fb(r.get("doc_no"), "整页校验未通过")
-                    if any((not r.get("void")) and (not str(r.get("doc_no") or "").strip()) for r in rows_ocr):
+                                d_fix, _u = _resolve_doc(r)
+                                if d_fix:
+                                    r["doc_no"] = d_fix
+                                _add_fb(d_fix, "整页校验未通过")
+                    if any((not r.get("void")) and (not _resolve_doc(r)[0]) for r in rows_ocr):
                         unlocatable = True
                 if unlocatable:
                     self._log(f"[列表OCR] {list_name} 存在无法定位单号的问题行 → 回退整页详情回读")
@@ -4516,7 +4569,7 @@ class AssistantApp:
                             "重连失败", "连上了 POC，但读取已录明细仍失败：\n"
                                         f"{getattr(self, 'poc_read_error', '')}"))
                     return
-                core.save_details_cache(det, date=date)
+                self._save_poc_details_cache(det, date)
                 self.root.after(0, lambda: self._set_poc_fence(True))
                 self.root.after(0, lambda: self._apply_record_marks(det))
             except Exception as e:
@@ -4529,7 +4582,36 @@ class AssistantApp:
 
         threading.Thread(target=self._com_thread(work, "重连POC"), daemon=True).start()
 
-    def annotate_poc_records(self, on_done=None, keep_list=""):
+    def _save_poc_details_cache(self, details, date):
+        """按方向部分刷新时保留另一方向的缓存明细，避免只查采购把调拨缓存清空。"""
+        try:
+            details = list(details or [])
+            have = {str(d.get("kind") or "").strip() for d in details if str(d.get("kind") or "").strip()}
+            if have and len(have) < 2:
+                old = core.load_details_cache(date) or []
+                kept = [d for d in old if str(d.get("kind") or "").strip() not in have]
+                core.save_details_cache(kept + details, date=date)
+            else:
+                core.save_details_cache(details, date=date)
+        except Exception:
+            pass
+
+    def _compare_kinds_for_rows(self, kinds=None):
+        """只查当前清单实际存在的入库方向，避免扫无关的空列表/其它方向浪费前置时间。"""
+        try:
+            ks = {str(x.get("kind") or "").strip().lower() for x in (self.rows or [])
+                  if str(x.get("kind") or "").strip().lower() in ("purchase", "transfer")}
+            if kinds:
+                allow = {str(k or "").strip().lower() for k in kinds}
+                ks &= allow
+                if not ks:
+                    ks = allow & {"purchase", "transfer"}
+            out = sorted(ks)
+            return out or None
+        except Exception:
+            return None
+
+    def annotate_poc_records(self, on_done=None, keep_list="", only_kinds=None):
         """手动入口（『比对 POC 已录』按钮 / 『开始录入』前置比对）：后台连接 POC 读取已有明细并回填标记。
         读取前会按「读取前自动同步 POC 日期」开关把 POC 列表查询日期对齐到业务日期；
         日期切换失败则明确弹窗提示并停止读取（绝不拿旧日期数据比对）。
@@ -4539,7 +4621,8 @@ class AssistantApp:
             return
         self.mark_btn.configure(state="disabled")
         self._fresh_compare_done = None
-        self._log("开始比对 POC 已有入库单据…")
+        _okinds = list(only_kinds) if only_kinds else self._compare_kinds_for_rows()
+        self._log("开始比对 POC 已有入库单据…" + (f"（仅查方向：{'、'.join(_okinds)}）" if _okinds else ""))
 
         def work():
             ok = False
@@ -4548,7 +4631,7 @@ class AssistantApp:
                 date = self._target_date()
                 date_box["date"] = date
                 self._log(f"比对口径：业务日期 {date}（其余日期的单据不计入）")
-                det = self._fetch_poc_details(date, keep_list=keep_list)
+                det = self._fetch_poc_details(date, keep_list=keep_list, only_kinds=_okinds)
                 self.poc_details = det
                 self._poc_details_date = date
                 if not getattr(self, "poc_read_ok", False):
@@ -4561,7 +4644,7 @@ class AssistantApp:
                         err = self.poc_read_error
                         self._ui(lambda m=err: messagebox.showerror("POC 日期切换失败", m))
                     return
-                core.save_details_cache(det, date=date)
+                self._save_poc_details_cache(det, date)
                 self.root.after(0, lambda: self._set_poc_fence(True))
 
                 def _apply_and_mark():
@@ -7701,6 +7784,12 @@ class AssistantApp:
                 _o["_fresh_done"] = True
                 _o["_snapshot_ok"] = True
                 keep_list = "原料采购入库列表" if key in ("inbound_purchase", "inbound_mixed") else "原料其它入库列表"
+                _fresh_kinds = self._compare_kinds_for_rows(kinds)
+                if _fresh_kinds == ["transfer"]:
+                    keep_list = "原料其它入库列表"
+                if _fresh_kinds:
+                    self._log(f"[开始录入] 本次清单只涉及 {'、'.join(_fresh_kinds)}，跳无关方向的空列表扫描")
+                _o["_fresh_kinds"] = list(_fresh_kinds) if _fresh_kinds else []
 
                 def _resume():
                     self.start_run(via=via, action=_act, opts=_o)
@@ -7708,9 +7797,10 @@ class AssistantApp:
                 if _from_float:
                     def _resume_float():
                         threading.Thread(target=_resume, daemon=True).start()
-                    self._ui(lambda on_done=_resume_float: self.annotate_poc_records(on_done=on_done, keep_list=keep_list))
+                    self._ui(lambda on_done=_resume_float, _fk=_fresh_kinds: self.annotate_poc_records(
+                        on_done=on_done, keep_list=keep_list, only_kinds=_fk))
                 else:
-                    self.annotate_poc_records(on_done=_resume, keep_list=keep_list)
+                    self.annotate_poc_records(on_done=_resume, keep_list=keep_list, only_kinds=_fresh_kinds)
                 return
             if not getattr(self, "poc_read_ok", False):
                 _say("实时查重失败",
@@ -7864,10 +7954,12 @@ class AssistantApp:
                 _dn = str(d.get("doc_no") or "").strip()
                 if _k and _dn:
                     baseline_docs.setdefault(_k, set()).add(_dn)
+            baseline_rows = _ra.snapshot_detail_keys(getattr(self, "poc_details", []) or [])
             self._active_manifest = _ra.make_manifest(
                 manifest_rows, date=target_date, key=key, title=title,
                 flags={"pv": _pv, "save": _save_rt, "approve": _approve_rt, "limit": limit},
-                baseline_docs=baseline_docs)
+                baseline_docs=baseline_docs, baseline_rows=baseline_rows)
+            self._log(f"[申报快照] POC 录前明细基线 {len(baseline_rows)} 行（用于录后识别新单/原单追加）")
             # 对账范围还应包含未入选但属于同一方向的待新增行？不：limit 截掉的不在申报范围
             self._log(f"[申报快照] 共 {self._active_manifest['count']} 条 / "
                       f"{self._active_manifest['pieces']:g} 件 / {self._active_manifest['weight']:.2f} kg；"
@@ -8027,7 +8119,7 @@ class AssistantApp:
                 return
             self.poc_details = det
             self._poc_details_date = date
-            core.save_details_cache(det, date=date)
+            self._save_poc_details_cache(det, date)
             self._apply_record_marks(det)
             self._log(f"POC 已录明细重新读取完成：{len(det)} 条")
         except Exception as e:
@@ -8384,19 +8476,49 @@ class AssistantApp:
     def _runner_kind(self, runner):
         return "transfer" if runner.__class__.__name__ == "TransferV2" else "purchase"
 
-    def _verify_outcome_in_post(self, o, row, post_rows, new_docs, approve_expected):
-        """保存/审核后回读 POC 列表：单号存在、批号匹配、件数重量一致、单据状态与选项一致才算成功。"""
+    def _poc_docs_for_merge(self, kind="purchase"):
+        """从最新实时查重明细汇总当天已有采购入库单（单号/供应商/状态/批号），供同厂家并入原单。"""
+        docs = {}
+        for d in (getattr(self, "poc_details", []) or []):
+            k = str(d.get("kind") or "").strip().lower()
+            if k != kind:
+                continue
+            doc_no = str(d.get("doc_no") or "").strip()
+            if not doc_no:
+                continue
+            it = docs.setdefault(doc_no, {"doc_no": doc_no, "supplier": "", "status": "", "batches": []})
+            sup = str(d.get("supplier") or "").strip()
+            if sup and not it["supplier"]:
+                it["supplier"] = sup
+            st = str(d.get("status") or "").strip()
+            if st and not it["status"]:
+                it["status"] = st
+            b = str(d.get("batch") or "").strip()
+            if b:
+                it["batches"].append(b)
+        return sorted(docs.values(), key=lambda x: x["doc_no"])
+
+    def _verify_outcome_in_post(self, o, row, post_rows, new_docs, approve_expected, new_keys=None):
+        """保存/审核后回读 POC 列表：单号存在、批号匹配、件数重量一致、单据状态与选项一致才算成功。
+        new_docs：本次 POC 新增单号或原单追加涉及单号；new_keys：本次实际新增/追加上去的明细行身份键集合。"""
         doc = str(getattr(o, "doc_no", "") or "").strip()
         batch = getattr(o, "batch", "") or row.get("batch_no") or ""
         if not doc:
             return False, "POC 未生成单号", None
         if doc not in set(new_docs or ()):
-            return False, f"单号 {doc} 不在本次 POC 列表新增单号中（未保存成功或并非本次新建）", None
+            return False, f"单号 {doc} 不在本次 POC 新增/追加涉及单号中（未保存成功或并非本次新录）", None
         cands = [d for d in (post_rows or [])
                  if str(d.get("doc_no") or "").strip() == doc
                  and _ra.norm_batch(d.get("batch")) == _ra.norm_batch(batch)]
+        if new_keys is not None:
+            nks = set(new_keys)
+            cands = [d for d in cands if _ra.detail_row_key(d) in nks]
+            # 若该单号是旧单，必须命中本次新增/追加明细键（防止把旧明细误当成功）
+            if not cands:
+                return (False, f"单号 {doc} 本次 POC 新增/追加明细中查不到批号 {batch}"
+                               f"（可能未保存成功或仍是旧明细）", None)
         if not cands:
-            return False, f"POC 列表新增单号 {doc} 中查不到批号 {batch}", None
+            return False, f"POC 列表新增/追加单号 {doc} 中查不到批号 {batch}", None
         hit = next((d for d in cands if _ra.qty_equal_report_detail(row, d)), None)
         if hit is None:
             d = cands[0]
@@ -8421,10 +8543,17 @@ class AssistantApp:
         if not manifest:
             return None
         _pv, _save_rt, _approve_rt = self._effective_run_flags()
+        mkinds = sorted({str(x.get("kind") or "").strip().lower()
+                         for x in manifest.get("rows", [])
+                         if str(x.get("kind") or "").strip().lower() in ("purchase", "transfer")})
         self._log("[录后核对] 保存/审核结束：重新读取 POC 当天列表，逐单核对单号/批号/件数/重量/单据状态…")
         post, post_ok = [], False
         try:
-            post = self._fetch_poc_details(date)
+            try:
+                post = self._fetch_poc_details(date, only_kinds=(mkinds or None))
+            except TypeError:
+                # 兼容被替换成单参数签名的测试/封装
+                post = self._fetch_poc_details(date)
             post_ok = bool(getattr(self, "poc_read_ok", False))
         except Exception as e:
             self._log(f"[录后核对] 读取 POC 最新列表异常：{type(e).__name__}: {e}")
@@ -8433,7 +8562,7 @@ class AssistantApp:
             self.poc_details = post
             self._poc_details_date = date
             try:
-                core.save_details_cache(post, date=date)
+                self._save_poc_details_cache(post, date)
             except Exception:
                 pass
             # 先用最新 POC 列表刷新全部行状态（含已录·审核通过/已录·待审核 区分）
@@ -8442,17 +8571,34 @@ class AssistantApp:
             self._log(f"[录后核对] 无法读取 POC 最新列表：{getattr(self, 'poc_read_error', '') or '未知原因'}；"
                       "本次保存/审核结果一律不能记成功")
 
-        post_by_kind, actual_new_docs = {}, {"purchase": set(), "transfer": set()}
+        post_by_kind, actual_new_docs, actual_new_details = {}, {"purchase": set(), "transfer": set()}, {"purchase": [], "transfer": []}
         baseline = manifest.get("baseline_docs") or {}
+        baseline_rows = manifest.get("baseline_rows") or []
         if post_ok:
             for d in post:
                 k = str(d.get("kind") or "").strip()
                 if k in ("purchase", "transfer") and str(d.get("batch") or "").strip():
                     post_by_kind.setdefault(k, []).append(d)
-            for k in ("purchase", "transfer"):
-                pdoc = {str(d.get("doc_no") or "").strip() for d in post if str(d.get("kind") or "").strip() == k
-                        and str(d.get("doc_no") or "").strip()}
-                actual_new_docs[k] = pdoc - set(baseline.get(k) or ())
+            if baseline_rows:
+                # 明细行快照差集：既覆盖新开单，也覆盖“打开原单→弃审→追加明细→保存→审核”的并单
+                added = _ra.new_details_since(post, baseline_rows)
+                for d in added:
+                    k = str(d.get("kind") or "").strip()
+                    doc_no = str(d.get("doc_no") or "").strip()
+                    if k in ("purchase", "transfer") and doc_no and str(d.get("batch") or "").strip():
+                        actual_new_details[k].append(d)
+                        actual_new_docs[k].add(doc_no)
+            else:
+                # 兼容旧清单（无明细基线）：按单号差集识别
+                for k in ("purchase", "transfer"):
+                    pdoc = {str(d.get("doc_no") or "").strip() for d in post if str(d.get("kind") or "").strip() == k
+                            and str(d.get("doc_no") or "").strip()}
+                    ndocs = pdoc - set(baseline.get(k) or ())
+                    actual_new_docs[k] = ndocs
+                    actual_new_details[k] = [d for d in post
+                                             if str(d.get("kind") or "").strip() == k
+                                             and str(d.get("doc_no") or "").strip() in ndocs
+                                             and str(d.get("batch") or "").strip()]
 
         outcomes = []
         for r in runners:
@@ -8469,9 +8615,11 @@ class AssistantApp:
             if not post_ok:
                 ok, reason, hit = False, "录后 POC 列表回读失败，未确认成功", None
             else:
+                _rk = self._runner_kind_by_row(row)
                 ok, reason, hit = self._verify_outcome_in_post(
-                    o, row, post_by_kind.get(self._runner_kind_by_row(row), []),
-                    actual_new_docs.get(self._runner_kind_by_row(row), set()), _approve_rt)
+                    o, row, post_by_kind.get(_rk, []),
+                    actual_new_docs.get(_rk, set()), _approve_rt,
+                    new_keys={_ra.detail_row_key(d) for d in actual_new_details.get(_rk, [])})
             if ok:
                 o.verified = True
                 o.verify_msg = reason
@@ -8480,7 +8628,9 @@ class AssistantApp:
                 row["run_category"] = "new"
                 row["doc_no"] = str(o.doc_no or "").strip()
                 row.pop("failure_reason", None)
-                self._log(f"[录后回读] 行{row.get('row')} {row.get('batch_no')}：POC 新增单号 {o.doc_no} "
+                _rk2 = self._runner_kind_by_row(row)
+                _merge_tag = "并入原单" if str(o.doc_no or "").strip() in set(baseline.get(_rk2) or ()) else "POC 新增单号"
+                self._log(f"[录后回读] 行{row.get('row')} {row.get('batch_no')}：{_merge_tag} {o.doc_no} "
                           f"件数/重量一致，状态={o.status_label} → 成功（{row['record_state']}）")
                 try:
                     import poc_ledger
@@ -8574,11 +8724,11 @@ class AssistantApp:
             extra_docs = sorted(actual_all - success_docs)
             miss_docs = sorted(success_docs - actual_all)
             if extra_docs:
-                problems.append(f"账不平：POC 列表实际新增 {len(extra_docs)} 张单号未记成功：{'、'.join(extra_docs)}")
+                problems.append(f"账不平：POC 实际新增/追加涉及 {len(extra_docs)} 张单号未记成功：{'、'.join(extra_docs)}")
             if miss_docs:
-                problems.append(f"账不平：成功单号 {len(miss_docs)} 张不在 POC 本次新增列表：{'、'.join(miss_docs)}")
-            post_new_rows = [d for d in post if str(d.get("doc_no") or "").strip() in actual_all
-                             and str(d.get("kind") or "").strip() in ("purchase", "transfer")]
+                problems.append(f"账不平：成功单号 {len(miss_docs)} 张不在 POC 本次新增/追加列表：{'、'.join(miss_docs)}")
+            post_new_rows = [d for d in (actual_new_details.get("purchase", []) + actual_new_details.get("transfer", []))
+                             if str(d.get("doc_no") or "").strip() and str(d.get("kind") or "").strip() in ("purchase", "transfer")]
             succ_rows = [x for x in manifest.get("rows", []) if x.get("run_category") == "new"]
             ss = _ra.sum_rows(succ_rows)
             ps = _ra.sum_rows(post_new_rows)
@@ -8586,7 +8736,7 @@ class AssistantApp:
                     or abs(ss["weight"] - ps["weight"]) > 0.01):
                 problems.append(
                     f"账不平：成功 {ss['count']}条/{ss['pieces']:g}件/{ss['weight']:.2f}kg（单号 {len(success_docs)} 张）"
-                    f" ≠ POC 列表实际新增 {len(actual_all)} 张单/{ps['count']}行/{ps['pieces']:g}件/{ps['weight']:.2f}kg")
+                    f" ≠ POC 实际新增/追加 {len(actual_all)} 张单/{ps['count']}行/{ps['pieces']:g}件/{ps['weight']:.2f}kg")
                 for x in succ_rows:
                     if x not in diff_rows:
                         diff_rows.append(x)
@@ -8609,7 +8759,7 @@ class AssistantApp:
                 f"本次新增 {s['new']['count']}条/{s['new']['pieces']:g}件/{s['new']['weight']:.2f}kg + "
                 f"失败 {s['failed']['count']}条/{s['failed']['pieces']:g}件/{s['failed']['weight']:.2f}kg + "
                 f"待确认 {s['pending']['count']}条/{s['pending']['pieces']:g}件/{s['pending']['weight']:.2f}kg；"
-                f"POC 实际新增单号 {len(actual_all)} 张与成功单号 {len(success_docs)} 张一致")
+                f"POC 实际新增/追加单号 {len(actual_all)} 张与成功单号 {len(success_docs)} 张一致")
         else:
             self._log("[账不平/任务失败] " + "；".join(problems))
             if diff_rows:
@@ -8748,7 +8898,7 @@ class AssistantApp:
             _card(1, 1, "#FFFBEB", "#F59E0B", "！待确认（不自动重录）", "#B45309", pd_n, pd_p, pd_w)
             if audit is not None:
                 tk.Label(win, text=f"申报合计：{tot['count']} 条 / {tot['pieces']:.2f} 件 / {tot['weight']:.2f} kg"
-                                   f"　POC 实际新增单号 {len(audit.get('actual_new_docs') or [])} 张 / 成功单号 {len(audit.get('success_docs') or [])} 张",
+                                   f"　POC 实际新增/追加单号 {len(audit.get('actual_new_docs') or [])} 张 / 成功单号 {len(audit.get('success_docs') or [])} 张",
                          bg="#F8FAFC", fg=uik.TEXT, font=uik.F(9), anchor="w", padx=10, pady=4).pack(fill="x", padx=16, pady=(0, 6))
             tk.Label(win, text="失败 / 待确认条目及差异行：", bg="#FFFFFF", fg=uik.TEXT,
                      font=uik.F(11, "bold")).pack(anchor="w", padx=16)
@@ -8891,7 +9041,8 @@ class AssistantApp:
             counts, total = runner.run(groups, no_sup,
                                        save=_save_rt,
                                        approve=_approve_rt,
-                                       doc_date=date)
+                                       doc_date=date,
+                                       existing_docs=self._poc_docs_for_merge("purchase"))
             stopped_ac = bool(getattr(runner, "stopped_after_current", False))
             self._collect_manual_weight(runner, "采购入库")
             if _pv:

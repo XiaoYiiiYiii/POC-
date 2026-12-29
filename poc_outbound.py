@@ -5896,7 +5896,12 @@ class PocInboundClient(PocClient):
 
     def __init__(self, cfg: dict, anchors: dict, full_cfg: dict = None):
         super().__init__(cfg, anchors, full_cfg)
-        self.doc_anc = anchors.get("in_doc", {})
+        self.doc_anc = dict(anchors.get("in_doc", {}) or {})
+        # 采购入库单工具栏坐标兜底：配置里在 purchase_doc.toolbar，补进 doc_anc 的 toolbar_* 键
+        _tb = (anchors.get("purchase_doc", {}) or {}).get("toolbar") or {}
+        for _k in ("save", "delete", "approve", "unapprove", "preview", "print"):
+            if _tb.get(_k) is not None and f"toolbar_{_k}" not in self.doc_anc:
+                self.doc_anc[f"toolbar_{_k}"] = tuple(_tb.get(_k))
         self.vendor_ok = False
 
     def validate_outbound_header(self, win=None):
@@ -6814,42 +6819,63 @@ class PocInboundClient(PocClient):
         return None
 
     def open_existing_doc(self, doc_no: str = None) -> dict:
-        """打开列表里已有入库单（默认今日第一张）；若已审核先弃审。返回命中行信息。"""
+        """打开列表里已有入库单（默认今日第一张）；若已审核先弃审。返回命中行信息。
+        页面已在列表时不再整页导航，直接定位该行；列表可视区没有时翻页按单号找。"""
         import pyautogui
-        self.navigate_to(self.LIST_NAME)
-        time.sleep(1.0)
-        _child = self._find_mdi_child(self.LIST_NAME) or self.main
+        _child = self._find_mdi_child(self.LIST_NAME)
+        if _child is None:
+            self.navigate_to(self.LIST_NAME)
+            time.sleep(0.8)
+            _child = self._find_mdi_child(self.LIST_NAME) or self.main
         if _child is not None:
             # 从别的列表切过来时本页签可能在后台，不前置的话点击会落到前台另一张表上、开不了单据窗
             self._force_front(_child.NativeWindowHandle, maximize=False)
-            time.sleep(0.4)
+            time.sleep(0.3)
         rows = self._list_doc_rows()
         if not rows:
             raise RuntimeError("列表里没有可打开的入库单")
         target = None
         if doc_no:
+            want = str(doc_no).strip()
             for r in rows:
-                if str(r["doc_no"] or "").strip() == str(doc_no).strip():
+                if str(r.get("doc_no") or "").strip() == want:
                     target = r
                     break
+            if target is None:
+                try:
+                    target = self._find_list_row_by_doc(want)
+                except Exception as fe:
+                    print(f"  [并单] 翻页查找原单 {want} 失败：{fe}")
         else:
             target = rows[0]
         if target is None:
             raise RuntimeError(f"列表里找不到单据 {doc_no}")
-        rect = target["detail_rect"]
+        rect = target.get("detail_rect")
         if rect is None:
             raise RuntimeError("未取到详情链接矩形")
         pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-        time.sleep(2.0)
-        self.doc_hwnd = self._find_child_hwnd(self.DOC_TITLE)
+        # 轮询等单据窗出现（最长 4 秒），避免固定 2 秒不够/过慢
+        end = time.time() + 4.0
+        self.doc_hwnd = None
+        while time.time() < end:
+            self.doc_hwnd = self._find_child_hwnd(self.DOC_TITLE)
+            if self.doc_hwnd:
+                break
+            time.sleep(0.3)
         if not self.doc_hwnd:
             raise RuntimeError("点详情后未打开单据窗")
         self._force_front(self.doc_hwnd, maximize=False)
-        time.sleep(0.4)
+        time.sleep(0.35)
         self.current_doc = target["doc_no"]
-        if target["status"] and "审核通过" in str(target["status"]):
+        st = str(target.get("status") or "").strip()
+        is_approved = (any(w in st for w in ("审核通过", "已审核", "已审"))
+                       and not any(w in st for w in ("待审核", "未审核", "未审", "弃审")))
+        if is_approved:
             print(f"  单据 {target['doc_no']} 已审核，先弃审")
             self.unapprove()
+            target["status_before_unapprove"] = st
+            target["status"] = "待审核(已弃审)"
+            time.sleep(0.4)
         return target
 
     def _adjust_row(self, cols: dict, item: dict):

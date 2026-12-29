@@ -234,7 +234,45 @@ def build_manifest_scope(rows, limit=0):
     return selected_new, manifest_rows
 
 
-def make_manifest(rows, date="", key="", title="", flags=None, baseline_docs=None):
+def detail_row_key(d):
+    """POC 明细行身份键：方向|单号|批号|件数|重量（录后回读/新增明细基线比较共用）。"""
+    if not isinstance(d, dict):
+        return ""
+    doc_no = str(d.get("doc_no") or "").strip()
+    batch = norm_batch(d.get("batch") or d.get("batch_no"))
+    if not doc_no or not batch:
+        return ""
+    kind = str(d.get("kind") or "").strip().lower()
+    pcs = _num(d.get("pieces"))
+    wt = _num(d.get("weight"))
+    return "%s|%s|%s|%.4f|%.2f" % (
+        kind, doc_no, batch, 0.0 if pcs is None else pcs, 0.0 if wt is None else wt)
+
+
+def snapshot_detail_keys(details):
+    """把当前 POC 明细列表压成可比较的多重集合键列表（用于识别录后新增/追加的明细行）。"""
+    return [k for k in (detail_row_key(d) for d in (details or [])) if k]
+
+
+def new_details_since(post_details, baseline_keys):
+    """POC 录后明细减去录前基线（按多重集合差），返回本次实际新增/追加的明细行。
+    支持原单弃审追加：单号仍是原单号，也会把新增的那几行识别出来。"""
+    from collections import Counter
+    base = Counter(list(baseline_keys or []))
+    out = []
+    for d in (post_details or []):
+        key = detail_row_key(d)
+        if not key:
+            continue
+        if base[key] > 0:
+            base[key] -= 1
+        else:
+            out.append(d)
+    return out
+
+
+def make_manifest(rows, date="", key="", title="", flags=None, baseline_docs=None,
+                  baseline_rows=None):
     rows = list(rows or [])
     for x in rows:
         x["run_category"] = ""
@@ -246,6 +284,7 @@ def make_manifest(rows, date="", key="", title="", flags=None, baseline_docs=Non
         "rows": rows,
         "count": s["count"], "pieces": s["pieces"], "weight": s["weight"],
         "baseline_docs": {k: set(v or []) for k, v in (baseline_docs or {}).items()},
+        "baseline_rows": list(baseline_rows or []),
     }
 
 
