@@ -499,6 +499,15 @@ class FloatWindow:
         self.alpha = max(0.40, min(1.0, self.alpha))
         self.locked = bool(self.prefs.get("locked", False))
         self.minimized = bool(self.prefs.get("minimized", False))
+        self.topmost = bool(self.prefs.get("topmost", True))
+        self.log_expanded = bool(self.prefs.get("log_expanded", False))
+        self.today_expanded = bool(self.prefs.get("today_expanded", False))
+        self.more_open = False
+        self._tip_win = None
+        self._more_menu = None
+        self._ctx_menu = None
+        self._ctx_widgets = []
+        self._last_notice_ts = 0.0
         self.drag = {"on": False, "dx": 0, "dy": 0}
         self.state = {}
         self._last_alive_check = 0.0
@@ -521,13 +530,19 @@ class FloatWindow:
             else:
                 self.strip.pack_forget()
                 self.body.pack(fill="both", expand=True)
-            self.lock_btn.configure(text=("🔓 解锁" if self.locked else "🔒 锁定"))
+            self.title_lbl.configure(text=("POC 日志浮窗 🔒" if self.locked else "POC 日志浮窗"))
         except Exception:
             pass
         self._apply_prefs_geometry()
         self._apply_alpha()
+        self._apply_topmost()
         self.root.after(100, self._initial_refresh)
         self.root.after(300, self._tick)
+        # 更多菜单上次开着 → 打开时自动恢复展开
+        self.more_open = bool(self.prefs.get("more_open", False))
+        if self.more_open:
+            self.root.after(500, self._open_more_menu)
+        self.root.after(400, self._watch_more_state)
 
     # ---------------- 窗口外壳 ----------------
     def _setup_window(self):
@@ -570,11 +585,31 @@ class FloatWindow:
         except Exception:
             pass
 
+    def _apply_topmost(self):
+        try:
+            self.root.attributes("-topmost", bool(self.topmost))
+        except Exception:
+            pass
+
     def _keep_top(self):
+        if not getattr(self, "topmost", True):
+            return
+        if getattr(self, "_ctx_menu_open", False):
+            return
         try:
             self.root.attributes("-topmost", True)
         except Exception:
             pass
+        # 悬停提示 / 更多面板也是置顶窗，主窗重新置顶后要把它们再提回最上层，否则被浮窗本体盖住
+        for _attr in ("_tip_win", "_more_panel"):
+            tip = getattr(self, _attr, None)
+            if tip is not None:
+                try:
+                    if tip.winfo_exists():
+                        tip.lift()
+                        tip.attributes("-topmost", True)
+                except Exception:
+                    pass
 
     def _apply_prefs_geometry(self):
         W = WIN_W
@@ -598,12 +633,14 @@ class FloatWindow:
         self.prefs["x"], self.prefs["y"] = x, y
 
     def _expanded_height(self):
+        """总高度：默认折叠布局要求 ≤480px；展开日志时按实际所需（日志区 ≤400px）放宽。"""
         try:
             self.root.update_idletasks()
-            h = max(420, int(self.root.winfo_reqheight()))
+            h = int(self.root.winfo_reqheight())
         except Exception:
-            h = 760
-        return h
+            h = 420
+        cap = 800 if getattr(self, "log_expanded", False) else 480
+        return max(340, min(cap, h))
 
     def _apply_alpha(self):
         try:
@@ -618,6 +655,9 @@ class FloatWindow:
             self.prefs["alpha"] = round(self.alpha, 3)
             self.prefs["locked"] = bool(self.locked)
             self.prefs["minimized"] = bool(self.minimized)
+            self.prefs["topmost"] = bool(self.topmost)
+            self.prefs["log_expanded"] = bool(self.log_expanded)
+            self.prefs["today_expanded"] = bool(self.today_expanded)
             _save_prefs(self.prefs)
         except Exception:
             pass
@@ -683,172 +723,533 @@ class FloatWindow:
         self.body = tk.Frame(root, bg=BG)
         self.body.pack(fill="both", expand=True)
 
-        # 标题栏
+        # 标题栏（只有 ⋯ 更多 / 最小化；锁定、置顶、透明度在右键菜单）
         hdr = tk.Frame(self.body, bg=BG)
-        hdr.pack(fill="x", padx=PAD, pady=(8, 4))
+        hdr.pack(fill="x", padx=PAD, pady=(6, 2))
         self.title_lbl = tk.Label(hdr, text="POC 日志浮窗", bg=BG, fg="#F0C36D",
-                                  font=self._font(11, True), anchor="w")
+                                  font=self._font(10, True), anchor="w")
         self.title_lbl.pack(side="left")
         self._bind_drag(hdr)
         self._bind_drag(self.title_lbl)
         self.min_btn = self._hdr_btn(hdr, "—", self._toggle_min)
-        self.min_btn.pack(side="right", padx=(4, 0))
-        self.lock_btn = self._hdr_btn(hdr, "🔒 锁定", self._toggle_lock)
-        self.lock_btn.pack(side="right", padx=(4, 0))
+        self.min_btn.pack(side="right", padx=(2, 0))
+        self.more_btn = self._hdr_btn(hdr, "⋯ 更多", self._open_more_menu)
+        self.more_btn.pack(side="right", padx=(2, 0))
 
-        # ============ 状态卡片 ============
+        # ============ 状态卡片（压缩为两行 + 一行合并小字 + 操作速度滑条） ============
         card = tk.Frame(self.body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        card.pack(fill="x", padx=PAD, pady=(2, 6))
+        card.pack(fill="x", padx=PAD, pady=(0, 4))
+        self._ctx_widgets.append(card)
 
-        # 今日统计
-        self.today_head = tk.Label(card, text="今日统计", bg=CARD, fg=MUTED, font=self._font(8),
-                                   anchor="w")
-        self.today_head.pack(fill="x", padx=10, pady=(7, 0))
-        self.today_n_lbl = tk.Label(card, text="成功 0 · 失败 0 · 跳过 0", bg=CARD, fg=TEXT,
-                                    font=self._font(10, True), anchor="w")
-        self.today_n_lbl.pack(fill="x", padx=10, pady=(2, 0))
-        self.today_p_lbl = tk.Label(card, text="件数  0 / 0 / 0 · 成功率 —", bg=CARD, fg="#B6C0D2",
-                                    font=self._font(8), anchor="w")
-        self.today_p_lbl.pack(fill="x", padx=10, pady=(1, 4))
-
-        tk.Frame(card, bg=BORDER, height=1).pack(fill="x", padx=10)
-
-        # POC 连接
-        poc_row = tk.Frame(card, bg=CARD)
-        poc_row.pack(fill="x", padx=10, pady=(5, 2))
-        self.poc_dot = tk.Label(poc_row, text="●", bg=CARD, fg=DIS, font=self._font(12, True))
+        # 第一行：POC 连接灯 + 当前状态（空闲 / 录入中 x/total）
+        row1 = tk.Frame(card, bg=CARD)
+        row1.pack(fill="x", padx=8, pady=(6, 1))
+        self.poc_dot = tk.Label(row1, text="●", bg=CARD, fg=DIS, font=self._font(10, True))
         self.poc_dot.pack(side="left")
-        self.poc_lbl = tk.Label(poc_row, text="POC 未连接", bg=CARD, fg=TEXT,
-                                font=self._font(10, True), anchor="w")
-        self.poc_lbl.pack(side="left", padx=(4, 0))
+        self.poc_lbl = tk.Label(row1, text="POC 未连接", bg=CARD, fg=TEXT,
+                                font=self._font(9, True), anchor="w")
+        self.poc_lbl.pack(side="left", padx=(3, 0))
+        self.state_lbl = tk.Label(row1, text="空闲", bg=CARD, fg="#B6C0D2",
+                                  font=self._font(9, True), anchor="e")
+        self.state_lbl.pack(side="right")
+        self._ctx_widgets += [row1, self.poc_dot, self.poc_lbl, self.state_lbl]
 
-        # 仓库 / 方向 / 日期
-        self.ctx_lbl = tk.Label(card, text="仓库：—\n方向：—\n业务日期：—", bg=CARD, fg="#B6C0D2",
-                                font=self._font(8), anchor="w", justify="left")
-        self.ctx_lbl.pack(fill="x", padx=10, pady=(1, 3))
+        # 第二行：成功 X · 失败 Y · 跳过 Z（悬停看件数/成功率明细，点击展开明细行，状态记忆）
+        row2 = tk.Frame(card, bg=CARD)
+        row2.pack(fill="x", padx=8, pady=(0, 1))
+        self.today_n_lbl = tk.Label(row2, text="成功 0 · 失败 0 · 跳过 0", bg=CARD, fg=TEXT,
+                                    font=self._font(9, True), anchor="w")
+        self.today_n_lbl.pack(side="left")
+        self.today_tip_lbl = tk.Label(row2, text="▾ 明细", bg=CARD, fg=SUBTLE,
+                                      font=self._font(7), cursor="hand2")
+        self.today_tip_lbl.pack(side="right")
+        self.today_detail_lbl = tk.Label(card, text="", bg=CARD, fg="#8B95A7",
+                                         font=self._font(7), anchor="w")
+        self._ctx_widgets += [row2, self.today_n_lbl, self.today_tip_lbl, self.today_detail_lbl]
+        self.today_n_lbl.configure(cursor="hand2")
+        for w in (row2, self.today_n_lbl, self.today_tip_lbl):
+            w.bind("<Button-1>", lambda e: self._toggle_today())
+        self._bind_tip(row2, lambda: self._today_detail_text(), refs=(self.today_n_lbl, self.today_tip_lbl))
+        self._bind_tip(self.today_n_lbl, lambda: self._today_detail_text())
+        self._bind_tip(self.today_tip_lbl, lambda: self._today_detail_text())
+        self._today_detail_full = ""
 
-        # 三灯：看门狗 / 查重 / 数据源
-        lamps = tk.Frame(card, bg=CARD)
-        lamps.pack(fill="x", padx=10, pady=(0, 4))
-        self.lamp_wd = self._make_lamp(lamps, "看门狗")
-        self.lamp_dd = self._make_lamp(lamps, "查重")
-        self.lamp_ds = self._make_lamp(lamps, "数据源")
+        # 第三行：仓库 / 方向 / 业务日期 / 看门狗 / 查重 / 云端版本 合并一行小字，超出省略号，悬停全文
+        row3 = tk.Frame(card, bg=CARD)
+        row3.pack(fill="x", padx=8, pady=(0, 2))
+        self.lamp_dot_wd = tk.Label(row3, text="●", bg=CARD, fg=DIS, font=self._font(7))
+        self.lamp_dot_wd.pack(side="left")
+        self.lamp_dot_dd = tk.Label(row3, text="●", bg=CARD, fg=DIS, font=self._font(7))
+        self.lamp_dot_dd.pack(side="left")
+        self.lamp_dot_ds = tk.Label(row3, text="●", bg=CARD, fg=DIS, font=self._font(7))
+        self.lamp_dot_ds.pack(side="left")
+        self.ctx_line_lbl = tk.Label(row3, text="仓库 — · 方向 — · 业务日期 —", bg=CARD, fg="#9AA9BF",
+                                     font=self._font(7), anchor="w")
+        self.ctx_line_lbl.pack(side="left", padx=(3, 0), fill="x", expand=True)
+        self._ctx_widgets += [row3, self.lamp_dot_wd, self.lamp_dot_dd, self.lamp_dot_ds, self.ctx_line_lbl]
+        self._ctx_line_full = ""
+        for w in (row3, self.lamp_dot_wd, self.lamp_dot_dd, self.lamp_dot_ds, self.ctx_line_lbl):
+            self._bind_tip(w, lambda: self._ctx_line_full)
+        self.lamp_wd = {"dot": self.lamp_dot_wd, "lbl": None, "name": "看门狗"}
+        self.lamp_dd = {"dot": self.lamp_dot_dd, "lbl": None, "name": "查重"}
+        self.lamp_ds = {"dot": self.lamp_dot_ds, "lbl": None, "name": "数据源"}
+        try:
+            self._ctx_font = tkfont.Font(family=FONT_FAMILY, size=7)
+        except Exception:
+            self._ctx_font = None
 
-        tk.Frame(card, bg=BORDER, height=1).pack(fill="x", padx=10)
+        tk.Frame(card, bg=BORDER, height=1).pack(fill="x", padx=8, pady=(1, 0))
 
         # 操作速度滑条 0.1 ~ 3.0s
         sp_row = tk.Frame(card, bg=CARD)
-        sp_row.pack(fill="x", padx=10, pady=(5, 1))
-        tk.Label(sp_row, text="操作速度", bg=CARD, fg=MUTED, font=self._font(8)).pack(side="left")
+        sp_row.pack(fill="x", padx=8, pady=(4, 0))
+        tk.Label(sp_row, text="操作速度", bg=CARD, fg=MUTED, font=self._font(7)).pack(side="left")
         self.speed_val_lbl = tk.Label(sp_row, text="0.30s", bg=CARD, fg="#9CC4FF",
-                                      font=self._font(8, True))
+                                      font=self._font(7, True))
         self.speed_val_lbl.pack(side="right")
         self.speed_scale = NeonSlider(card, from_=ipc.SPEED_MIN, to=ipc.SPEED_MAX, value=0.30,
                                       resolution=0.05, accent="#58A6FF",
                                       on_change=self._on_speed_move, on_release=self._on_speed_release)
-        self.speed_scale.pack(fill="x", padx=10, pady=(0, 2))
+        self.speed_scale.pack(fill="x", padx=8, pady=(0, 4))
         self._speed_var = self.speed_scale
+        self._ctx_widgets += [sp_row, self.speed_scale]
 
-        # 透明度滑条 40% ~ 100%
-        al_row = tk.Frame(card, bg=CARD)
-        al_row.pack(fill="x", padx=10, pady=(2, 1))
-        tk.Label(al_row, text="不透明度", bg=CARD, fg=MUTED, font=self._font(8)).pack(side="left")
-        self.alpha_val_lbl = tk.Label(al_row, text=f"{int(self.alpha * 100)}%", bg=CARD, fg=MUTED,
-                                      font=self._font(8))
-        self.alpha_val_lbl.pack(side="right")
-        self.alpha_scale = NeonSlider(card, from_=40, to=100, value=self.alpha * 100,
-                                      resolution=1, accent="#9AA9BF",
-                                      on_change=self._on_alpha_move)
-        self.alpha_scale.pack(fill="x", padx=10, pady=(0, 6))
-        self._alpha_var = self.alpha_scale
-
-        # ============ 启动控制区（空闲：开始录入 / 预演开始；运行中：暂停（F9）；暂停：继续） ============
-        start_card = tk.Frame(self.body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        start_card.pack(fill="x", padx=PAD, pady=(0, 4))
-        self.start_info_lbl = tk.Label(
-            start_card, text="方向：— ｜ 仓库：—\n业务日期：— ｜ 待录 0 条 / 0 件",
-            bg=CARD, fg="#B6C0D2", font=self._font(8), anchor="w", justify="left")
-        self.start_info_lbl.pack(fill="x", padx=10, pady=(6, 3))
-        self.btn_start = tk.Button(start_card, text="▶ 开始录入", bg=GREEN, fg="#FFFFFF",
+        # ============ 主操作区（只留三个按钮：开始/暂停/继续 + 急停 + 本单录完后停止） ============
+        ops = tk.Frame(self.body, bg=BG)
+        ops.pack(fill="x", padx=PAD, pady=(0, 4))
+        self.btn_start = tk.Button(ops, text="▶ 开始录入", bg=GREEN, fg="#FFFFFF",
                                    activebackground=GREEN_D, activeforeground="#FFFFFF",
-                                   disabledforeground=DIS, font=self._font(10, True), relief="flat", bd=0,
+                                   disabledforeground=DIS, font=self._font(9, True), relief="flat", bd=0,
                                    highlightthickness=0, cursor="hand2", command=self._on_start_main,
-                                   height=1, pady=6)
-        self.btn_start.pack(fill="x", padx=8, pady=(0, 4))
-        self.btn_rehearsal = tk.Button(start_card, text="预演开始（只填不存）", bg=CARD2, fg="#9FE3BE",
-                                       activebackground=GRAY_D, activeforeground="#FFFFFF",
-                                       disabledforeground=DIS, font=self._font(9, True), relief="flat", bd=0,
-                                       highlightthickness=0, cursor="hand2", command=self._on_start_rehearsal,
-                                       height=1, pady=4)
-        self.btn_rehearsal.pack(fill="x", padx=8, pady=(0, 6))
+                                   height=1, pady=5)
+        self.btn_start.pack(fill="x", pady=(0, 4))
+        sub = tk.Frame(ops, bg=BG)
+        sub.pack(fill="x")
+        sub.grid_columnconfigure(0, weight=1, uniform="s")
+        sub.grid_columnconfigure(1, weight=1, uniform="s")
+        self.btn_abort = tk.Button(sub, text="■ 急停", bg=RED, fg="#FFFFFF", activebackground=RED_D,
+                                   activeforeground="#FFFFFF", disabledforeground=DIS,
+                                   font=self._font(9, True), relief="flat", bd=0, highlightthickness=0,
+                                   cursor="hand2", command=self._on_abort, height=1, pady=5)
+        self.btn_abort.grid(row=0, column=0, sticky="nsew", padx=(0, 2))
+        self.btn_after = tk.Button(sub, text="⏹ 本单录完后停止", bg=YELLOW, fg="#1B1B1B",
+                                   activebackground=YELLOW_D, activeforeground="#1B1B1B",
+                                   disabledforeground=DIS, font=self._font(9, True), relief="flat", bd=0,
+                                   highlightthickness=0, cursor="hand2", command=self._on_after_current,
+                                   height=1, pady=5)
+        self.btn_after.grid(row=0, column=1, sticky="nsew", padx=(2, 0))
 
-        # ============ 操作按钮 ============
-        btns = tk.Frame(self.body, bg=BG)
-        btns.pack(fill="x", padx=PAD, pady=(0, 4))
-        btns.grid_columnconfigure(0, weight=1, uniform="b")
-        btns.grid_columnconfigure(1, weight=1, uniform="b")
-
-        def grid_btn(row, col, text, bg, bg_d, fg, cmd, colspan=1, pady=(0, 5), fsize=9):
-            b = tk.Button(btns, text=text, bg=bg, fg=fg, activebackground=bg_d, activeforeground=fg,
-                          font=self._font(fsize, True), relief="flat", bd=0, highlightthickness=0,
-                          cursor="hand2", command=cmd, height=1, padx=4, pady=5)
-            b.grid(row=row, column=col, columnspan=colspan, sticky="nsew",
-                   padx=(0, 3) if col == 0 and colspan == 1 else ((3, 0) if colspan == 1 else (0, 0)),
-                   pady=pady)
-            return b
-
-        self.btn_abort = grid_btn(0, 0, "■ 急停", RED, RED_D, "#FFFFFF", self._on_abort)
-        self.btn_after = grid_btn(0, 1, "⏹ 本单录完后停止", YELLOW, YELLOW_D, "#1B1B1B", self._on_after_current)
-        self.btn_calib = grid_btn(1, 0, "◎ 校准窗口", BLUE, BLUE_D, "#FFFFFF", lambda: self._cmd("calibrate_window", "校准窗口"))
-        self.btn_reconn = grid_btn(1, 1, "↻ 重连 POC", BLUE, BLUE_D, "#FFFFFF", lambda: self._cmd("reconnect_poc", "重连 POC"))
-        self.btn_save = grid_btn(2, 0, "💾 保存日志", GREEN, GREEN_D, "#FFFFFF", self._on_save_log)
-        self.btn_open = grid_btn(2, 1, "📁 打开日志文件夹", GRAY, GRAY_D, TEXT, self._on_open_log_dir)
-        self.btn_clean = grid_btn(3, 0, "🧹 清理日志", GRAY, GRAY_D, TEXT, self._on_clean_logs)
-        self.btn_exit_float = grid_btn(3, 1, "✕ 退出浮窗", GRAY, GRAY_D, TEXT, self._on_exit_float)
-        grid_btn(4, 0, "📦 导出本次出错截屏与日志（zip）", BLUE, BLUE_D, "#FFFFFF",
-                 self._on_export_zip, colspan=2)
-        grid_btn(5, 0, "⟳ 重启 POC 连接", YELLOW, YELLOW_D, "#1B1B1B",
-                 lambda: self._cmd("restart_poc_connection", "重启 POC 连接"), colspan=2)
-        grid_btn(6, 0, "⏻ 退出助手", RED, RED_D, "#FFFFFF", self._on_exit_assistant, colspan=2)
-        grid_btn(7, 0, "？ 连接没反应？", ORANGE, ORANGE_D, "#1B1B1B", self._on_diagnose,
-                 colspan=2, pady=(0, 2))
-
-        # ============ 当前动作 + 实时日志 ============
+        # ============ 当前动作 + 实时日志（默认固定约 150px：大字动作 + 最近 3 行，可展开至日志区 ≤400px） ============
         log_card = tk.Frame(self.body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        log_card.pack(fill="both", expand=True, padx=PAD, pady=(0, 6))
+        log_card.pack(fill="x", padx=PAD, pady=(0, 4))
+        self.log_card = log_card
+        self._ctx_widgets.append(log_card)
         self.action_lbl = tk.Label(log_card, text="空闲 · 等待开始", bg=CARD, fg=TEXT,
-                                   font=self._font(12, True), anchor="w", justify="left",
-                                   wraplength=WIN_W - 36)
-        self.action_lbl.pack(fill="x", padx=10, pady=(8, 3))
-
+                                   font=self._font(11, True), anchor="w", justify="left",
+                                   wraplength=WIN_W - 32)
+        self.action_lbl.pack(fill="x", padx=8, pady=(8, 3))
         lh = tk.Frame(log_card, bg=CARD)
-        lh.pack(fill="x", padx=10, pady=(0, 3))
-        tk.Label(lh, text="执行日志", bg=CARD, fg=MUTED, font=self._font(8)).pack(side="left")
-        clr = tk.Label(lh, text="清空显示", bg=CARD, fg="#9CC4FF", font=self._font(8), cursor="hand2")
+        lh.pack(fill="x", padx=8, pady=(0, 2))
+        tk.Label(lh, text="执行日志", bg=CARD, fg=MUTED, font=self._font(7)).pack(side="left")
+        clr = tk.Label(lh, text="清空显示", bg=CARD, fg="#9CC4FF", font=self._font(7), cursor="hand2")
         clr.pack(side="right")
         clr.bind("<Button-1>", lambda e: self._on_clear_display())
+        self.log_toggle_lbl = tk.Label(lh, text="展开日志 ▾", bg=CARD, fg="#9CC4FF",
+                                       font=self._font(7), cursor="hand2")
+        self.log_toggle_lbl.pack(side="right", padx=(0, 8))
+        self.log_toggle_lbl.bind("<Button-1>", lambda e: self._toggle_log_expand())
+        self._ctx_widgets += [lh, clr, self.log_toggle_lbl]
 
         logwrap = tk.Frame(log_card, bg=LOGBG)
-        logwrap.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self._log_widget = tk.Text(logwrap, height=14, width=34, wrap="word", bg=LOGBG, fg=TEXT,
-                                   insertbackground=TEXT, relief="flat", bd=0, highlightthickness=0,
-                                   font=self._font(8), spacing1=1, spacing3=1, padx=6, pady=5)
-        sb = tk.Scrollbar(logwrap, orient="vertical", command=self._log_widget.yview)
-        self._log_widget.configure(yscrollcommand=sb.set, state="disabled")
+        logwrap.pack(fill="x", padx=6, pady=(0, 8))
+        self._log_rows = 18 if self.log_expanded else 3
+        self._log_widget = tk.Text(logwrap, height=self._log_rows, width=34, wrap="word",
+                                   bg=LOGBG, fg=TEXT, insertbackground=TEXT, relief="flat", bd=0,
+                                   highlightthickness=0, font=self._font(7), spacing1=1, spacing3=1,
+                                   padx=5, pady=4)
+        self._log_sb = tk.Scrollbar(logwrap, orient="vertical", command=self._log_widget.yview)
+        self._log_widget.configure(yscrollcommand=self._log_sb.set, state="disabled")
         self._log_widget.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        if self.log_expanded:
+            self._log_sb.pack(side="right", fill="y")
         self._log_widget.tag_configure("info", foreground="#E8ECF3")
         self._log_widget.tag_configure("warn", foreground="#F2C766")
         self._log_widget.tag_configure("err", foreground="#FF7B72")
         self._log_widget.tag_configure("ok", foreground="#6EE7A0")
         self._log_widget.tag_configure("ts", foreground="#7B8698")
         self._log_widget.tag_configure("diag", foreground="#FFB86B")
-        self._log_widget.tag_configure("bold", font=self._font(8, True))
+        self._log_widget.tag_configure("bold", font=self._font(7, True))
+        self._ctx_widgets.append(self._log_widget)
 
-        # 底部信息
+        # 底部信息（一行小字）
         self.foot_lbl = tk.Label(self.body, text="v—", bg=BG, fg=SUBTLE, font=self._font(7),
                                  anchor="w")
-        self.foot_lbl.pack(fill="x", padx=PAD, pady=(0, 5))
+        self.foot_lbl.pack(fill="x", padx=PAD, pady=(0, 4))
+        self._ctx_widgets.append(self.foot_lbl)
+
+        # 右键菜单 + 更多菜单 + 各控件右键绑定
+        self._build_ctx_menu()
+        self._build_more_menu()
+        for w in [self.body, hdr, self.title_lbl, self.strip, self.strip_lbl, self.strip_dot,
+                  self.speed_val_lbl, self.action_lbl] + list(self._ctx_widgets):
+            self._bind_ctx_menu(w)
+        self._apply_log_expand_ui()
+        self._apply_today_ui()
+
+    # ---------------- 悬停提示 / 右键菜单 / ⋯ 更多菜单 ----------------
+    def _bind_tip(self, widget, getter, refs=None):
+        try:
+            widget.bind("<Enter>", lambda e, g=getter: self._show_tip(widget, str(g() or "").strip()), add="+")
+            widget.bind("<Leave>", lambda e: self._hide_tip(), add="+")
+        except Exception:
+            pass
+
+    def _show_tip(self, widget, text):
+        if not text:
+            return
+        try:
+            if getattr(self, "_tip_hide_job", None):
+                self.root.after_cancel(self._tip_hide_job)
+                self._tip_hide_job = None
+        except Exception:
+            pass
+        self._destroy_tip()
+        try:
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+            win.configure(bg=BORDER)
+            lbl = tk.Label(win, text=text, bg=CARD2, fg=TEXT, font=self._font(8), justify="left",
+                           wraplength=270, padx=8, pady=5)
+            lbl.pack(padx=1, pady=1)
+            win.update_idletasks()
+            w = win.winfo_reqwidth()
+            h = win.winfo_reqheight()
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            # 优先贴在浮窗左侧（浮窗默认停屏幕右侧，贴左不挡窗口内容）；放不下再退到下方
+            rx = self.root.winfo_x()
+            x = rx - w - 6
+            y = widget.winfo_rooty()
+            if x < 4:
+                x = widget.winfo_rootx()
+                y = widget.winfo_rooty() + widget.winfo_height() + 4
+            if x + w > sw - 4:
+                x = sw - w - 4
+            if x < 4:
+                x = 4
+            if y + h > sh - 4:
+                y = widget.winfo_rooty() - h - 4
+            win.geometry(f"+{int(x)}+{int(y)}")
+            win.lift()
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+            self._tip_win = win
+        except Exception:
+            self._tip_win = None
+
+    def _hide_tip(self):
+        # 父容器→子控件切换时 Tk 可能先发子 Enter 再发父 Leave：延迟销毁避免提示被自己人误杀
+        try:
+            if getattr(self, "_tip_hide_job", None):
+                self.root.after_cancel(self._tip_hide_job)
+            self._tip_hide_job = self.root.after(150, self._destroy_tip)
+        except Exception:
+            self._destroy_tip()
+
+    def _destroy_tip(self):
+        self._tip_hide_job = None
+        w = getattr(self, "_tip_win", None)
+        self._tip_win = None
+        if w is not None:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+
+    def _style_menu(self, m):
+        try:
+            m.configure(bg=CARD2, fg=TEXT, activebackground=BLUE, activeforeground="#FFFFFF",
+                        disabledforeground=SUBTLE, bd=0, relief="flat",
+                        font=self._font(9), tearoff=0)
+        except Exception:
+            pass
+
+    def _build_more_menu(self):
+        # 「⋯ 更多」改为自绘深色弹出面板（原生 tk.Menu 在 <ButtonPress> 弹出会被同一次点击的松开立刻关掉）
+        self._more_panel = None
+        self._more_rehearsal_lbl = None
+        self.more_open = False
+
+    def _close_more_menu(self):
+        p = getattr(self, "_more_panel", None)
+        self._more_panel = None
+        if p is not None:
+            try:
+                p.grab_release()
+            except Exception:
+                pass
+            try:
+                p.destroy()
+            except Exception:
+                pass
+        self._save_more_state(False)
+
+    def _watch_more_state(self):
+        """轮询弹出面板是否还在，若已关闭则把 more_open=False 落盘。"""
+        try:
+            p = getattr(self, "_more_panel", None)
+            if p is not None and self.more_open:
+                if not p.winfo_exists():
+                    self._more_panel = None
+                    self._save_more_state(False)
+        except Exception:
+            pass
+        try:
+            self.root.after(350, self._watch_more_state)
+        except Exception:
+            pass
+
+    def _on_more_panel_click(self, e):
+        try:
+            p = self._more_panel
+            if p is None:
+                return
+            if not (0 <= e.x < p.winfo_width() and 0 <= e.y < p.winfo_height()):
+                self._close_more_menu()
+        except Exception:
+            pass
+
+    def _open_more_menu(self):
+        if getattr(self, "_more_panel", None) is not None:
+            # 再点一次 = 收起
+            self._close_more_menu()
+            return
+        try:
+            ph = self._phase()
+            panel = tk.Toplevel(self.root)
+            self._more_panel = panel
+            panel.overrideredirect(True)
+            try:
+                panel.attributes("-topmost", True)
+            except Exception:
+                pass
+            panel.configure(bg=BORDER, cursor="hand2")
+            inner = tk.Frame(panel, bg=CARD2)
+            inner.pack(padx=1, pady=1)
+            self._more_rehearsal_lbl = None
+
+            def make_item(text, cmd, enabled=True):
+                lbl = tk.Label(inner, text=text, bg=CARD2,
+                               fg=(TEXT if enabled else SUBTLE), font=self._font(9),
+                               anchor="w", padx=10, pady=5, cursor=("hand2" if enabled else "arrow"))
+                lbl.pack(fill="x")
+                if enabled:
+                    def on_click(_e, c=cmd):
+                        self._close_more_menu()
+                        try:
+                            c()
+                        except Exception:
+                            pass
+                    def on_enter(_e, w=lbl):
+                        try:
+                            w.configure(bg=BLUE, fg="#FFFFFF")
+                        except Exception:
+                            pass
+                    def on_leave(_e, w=lbl):
+                        try:
+                            w.configure(bg=CARD2, fg=TEXT)
+                        except Exception:
+                            pass
+                    lbl.bind("<Button-1>", on_click)
+                    lbl.bind("<Enter>", on_enter)
+                    lbl.bind("<Leave>", on_leave)
+                return lbl
+
+            def make_head(text):
+                tk.Label(inner, text=text, bg=CARD2, fg=SUBTLE, font=self._font(7),
+                         anchor="w", padx=10).pack(fill="x", pady=(4, 1))
+
+            def make_sep():
+                tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", padx=8, pady=3)
+
+            make_head("── 日志 ──")
+            make_item("💾 保存日志", self._on_save_log)
+            make_item("📁 打开日志文件夹", self._on_open_log_dir)
+            make_item("🧹 清理日志", self._on_clean_logs)
+            make_item("📦 导出本次出错截屏与日志（zip）", self._on_export_zip)
+            make_sep()
+            make_head("── 维护 ──")
+            self._more_rehearsal_lbl = make_item("预演开始（只填不存）", self._on_more_rehearsal,
+                                                 enabled=(ph == "idle"))
+            make_item("◎ 校准窗口", lambda: self._cmd("calibrate_window", "校准窗口"))
+            make_item("↻ 重连 POC", lambda: self._cmd("restart_poc_connection", "重连 POC"))
+            make_item("？ 连接没反应？", self._on_diagnose)
+            make_sep()
+            make_item("✕ 退出浮窗", self._on_more_close)
+            make_item("⏹ 退出助手", self._on_more_exit_assistant)
+
+            panel.update_idletasks()
+            pw, phh = panel.winfo_reqwidth(), panel.winfo_reqheight()
+            btn = self.more_btn
+            rx = btn.winfo_rootx() + btn.winfo_width()
+            x = rx - pw
+            sw = self.root.winfo_screenwidth()
+            x = max(4, min(sw - pw - 4, x))
+            y = btn.winfo_rooty() + btn.winfo_height() + 2
+            panel.geometry(f"+{int(x)}+{int(y)}")
+            panel.bind("<Button-1>", self._on_more_panel_click, add="+")
+            panel.bind("<Escape>", lambda e: self._close_more_menu(), add="+")
+            try:
+                panel.grab_set()
+            except Exception:
+                pass
+            try:
+                panel.focus_force()
+            except Exception:
+                pass
+            self._save_more_state(True)
+        except Exception:
+            self._close_more_menu()
+
+    def _save_more_state(self, opened: bool):
+        self.more_open = bool(opened)
+        try:
+            self.prefs["more_open"] = bool(opened)
+            _save_prefs(self.prefs)
+        except Exception:
+            pass
+
+    def _on_more_rehearsal(self):
+        self._on_start_rehearsal()
+
+    def _on_more_close(self):
+        self._on_exit_float()
+
+    def _on_more_exit_assistant(self):
+        self._on_exit_assistant()
+
+    def _build_ctx_menu(self):
+        m = tk.Menu(self.root, tearoff=0)
+        self._style_menu(m)
+        self._ctx_alpha_var = tk.IntVar(value=int(round(self.alpha * 100)))
+        sub = tk.Menu(m, tearoff=0)
+        self._style_menu(sub)
+        for pct in (100, 95, 90, 85, 80, 70, 60, 50):
+            sub.add_radiobutton(label=f"{pct}%", value=pct, variable=self._ctx_alpha_var,
+                                command=lambda p=pct: self._set_alpha_pct(p))
+        m.add_cascade(label="透明度", menu=sub)
+        self._ctx_alpha_idx = 0
+        self._ctx_alpha_menu = sub
+        self._ctx_lock_var = tk.BooleanVar(value=bool(self.locked))
+        m.add_checkbutton(label="锁定（防误触拖动）", variable=self._ctx_lock_var,
+                          command=self._toggle_lock)
+        self._ctx_top_var = tk.BooleanVar(value=bool(getattr(self, "topmost", True)))
+        m.add_checkbutton(label="窗口置顶", variable=self._ctx_top_var,
+                          command=self._toggle_topmost)
+        self._ctx_menu = m
+        self._ctx_lock_var_obj = self._ctx_lock_var
+        self._ctx_top_var_obj = self._ctx_top_var
+
+    def _show_ctx_menu(self, e):
+        m = getattr(self, "_ctx_menu", None)
+        if m is None:
+            return
+        # 右键菜单打开期间暂停"定时置顶"，否则主窗重新置顶会把菜单顶掉（菜单 1 秒内自己消失）
+        self._ctx_menu_open = True
+        try:
+            self._ctx_alpha_var.set(int(round(self.alpha * 100)))
+            self._ctx_lock_var.set(bool(self.locked))
+            self._ctx_top_var.set(bool(getattr(self, "topmost", True)))
+            m.tk_popup(e.x_root, e.y_root)
+        except Exception:
+            pass
+        finally:
+            self._ctx_menu_open = False
+            try:
+                m.grab_release()
+            except Exception:
+                pass
+
+    def _bind_ctx_menu(self, w):
+        try:
+            w.bind("<Button-3>", self._show_ctx_menu, add="+")
+        except Exception:
+            pass
+
+    def _toggle_topmost(self):
+        self.topmost = bool(self._ctx_top_var.get()) if hasattr(self, "_ctx_top_var") else (not self.topmost)
+        self._apply_topmost()
+        self._save_pos()
+
+    def _set_alpha_pct(self, pct):
+        try:
+            pct = int(pct)
+        except Exception:
+            return
+        self.alpha = max(0.40, min(1.0, pct / 100.0))
+        self._apply_alpha()
+        try:
+            self._ctx_alpha_var.set(int(round(self.alpha * 100)))
+        except Exception:
+            pass
+        self._save_pos()
+
+    # ---------------- 今日统计 / 日志区 展开折叠（状态记忆） ----------------
+    def _today_detail_text(self):
+        if self._today_detail_full:
+            return self._today_detail_full
+        return "件数 成功 0 / 失败 0 / 跳过 0 · 成功率 —"
+
+    def _toggle_today(self):
+        self.today_expanded = not self.today_expanded
+        self._apply_today_ui()
+        self._save_pos()
+        self._apply_prefs_geometry()
+
+    def _apply_today_ui(self):
+        try:
+            if self.today_expanded:
+                self.today_detail_lbl.configure(text=self._today_detail_full or self._today_detail_text())
+                if not self.today_detail_lbl.winfo_ismapped():
+                    self.today_detail_lbl.pack(fill="x", padx=8, pady=(0, 2), after=self.today_n_lbl.master)
+                self.today_tip_lbl.configure(text="▴ 收起")
+            else:
+                try:
+                    self.today_detail_lbl.pack_forget()
+                except Exception:
+                    pass
+                self.today_tip_lbl.configure(text="▾ 明细")
+        except Exception:
+            pass
+
+    def _toggle_log_expand(self):
+        self.log_expanded = not self.log_expanded
+        self._apply_log_expand_ui()
+        self._save_pos()
+        self._apply_prefs_geometry()
+
+    def _apply_log_expand_ui(self):
+        try:
+            rows = 18 if self.log_expanded else 3
+            self._log_widget.configure(height=rows)
+            if self.log_expanded:
+                if not self._log_sb.winfo_ismapped():
+                    self._log_sb.pack(side="right", fill="y")
+            else:
+                try:
+                    self._log_sb.pack_forget()
+                except Exception:
+                    pass
+                self._log_widget.see("end")
+            self.log_toggle_lbl.configure(text=("收起日志 ▴" if self.log_expanded else "展开日志 ▾"))
+        except Exception:
+            pass
 
     def _hdr_btn(self, parent, text, cmd):
         b = tk.Label(parent, text=text, bg=BG, fg="#B6C0D2", font=self._font(8), cursor="hand2",
@@ -917,7 +1318,12 @@ class FloatWindow:
     def _toggle_lock(self):
         self.locked = not self.locked
         try:
-            self.lock_btn.configure(text=("🔓 解锁" if self.locked else "🔒 锁定"))
+            if hasattr(self, "_ctx_lock_var"):
+                self._ctx_lock_var.set(bool(self.locked))
+        except Exception:
+            pass
+        try:
+            self.title_lbl.configure(text=("POC 日志浮窗 🔒" if self.locked else "POC 日志浮窗"))
         except Exception:
             pass
         self._save_pos()
@@ -937,13 +1343,8 @@ class FloatWindow:
         self._apply_prefs_geometry()
 
     def _on_alpha_move(self, v):
-        try:
-            self.alpha = max(0.40, min(1.0, float(v) / 100.0))
-            self._apply_alpha()
-            self.alpha_val_lbl.configure(text=f"{int(round(self.alpha * 100))}%")
-            self._save_pos()          # 透明度立即落盘，重启浮窗后保持
-        except Exception:
-            pass
+        """保留旧入口（兼容）：透明度现在走右键菜单，滑条已移除。"""
+        self._set_alpha_pct(v)
 
     def _on_speed_move(self, v):
         try:
@@ -1073,32 +1474,43 @@ class FloatWindow:
         except Exception:
             pass
 
+    _DIR_SHORT = {"采购+调拨入库（合并·默认）": "采购+调拨", "采购入库": "采购入库",
+                  "领用出库": "领用出库", "调拨入库(转入)": "调拨入库", "全部出入库": "全部"}
+
     def _tick_start_controls(self):
+        """主操作区三个按钮：开始/暂停/继续 + 急停 + 本单录完后停止（任何折叠状态都可见可点）。"""
         ph = self._phase()
         info = self._pending_info()
-        try:
-            self.start_info_lbl.configure(
-                text=f"方向：{info['direction'] or '—'} ｜ 仓库：{info['warehouse'] or '—'}\n"
-                     f"业务日期：{info['biz_date'] or '—'} ｜ 待录 {info['n']} 条 / {_fmt_pcs(info['pcs'])} 件")
-        except Exception:
-            pass
         if ph == "idle":
-            self._set_btn(self.btn_start, "▶ 开始录入", GREEN, GREEN_D, "#FFFFFF", normal=True)
-            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", CARD2, GRAY_D, "#9FE3BE", normal=True)
+            dshort = self._DIR_SHORT.get(info["direction"], (info["direction"] or "—")[:8])
+            txt = f"▶ 开始录入 · {dshort} {info['n']}条/{_fmt_pcs(info['pcs'])}件"
+            self._set_btn(self.btn_start, txt, GREEN, GREEN_D, "#FFFFFF", normal=True)
         elif ph == "running":
             self._set_btn(self.btn_start, "⏸ 暂停（F9）", BLUE, BLUE_D, "#FFFFFF", normal=True)
-            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", GRAY_D, GRAY_D, DIS, normal=False)
         elif ph == "paused":
             self._set_btn(self.btn_start, "▶ 继续", GREEN, GREEN_D, "#FFFFFF", normal=True)
-            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", GRAY_D, GRAY_D, DIS, normal=False)
         else:       # stopping
             self._set_btn(self.btn_start, "⏳ 停止中…", GRAY, GRAY_D, DIS, normal=False)
-            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", GRAY_D, GRAY_D, DIS, normal=False)
         can_stop = ph in ("running", "paused")
-        self._set_btn(self.btn_abort, "■ 急停", RED if can_stop else GRAY, RED_D if can_stop else GRAY_D,
-                      "#FFFFFF" if can_stop else DIS, normal=can_stop)
-        self._set_btn(self.btn_after, "⏹ 本单录完后停止", YELLOW if can_stop else GRAY,
-                      YELLOW_D if can_stop else GRAY_D, "#1B1B1B" if can_stop else DIS, normal=can_stop)
+        # 三按钮任何折叠状态都直接可见可点：急停/本单后停始终可点（空闲时代码侧会忽略并日志提示）
+        self._set_btn(self.btn_abort, "■ 急停", RED, RED_D, "#FFFFFF", normal=True)
+        self._set_btn(self.btn_after, "⏹ 本单录完后停止", YELLOW, YELLOW_D, "#1B1B1B", normal=True)
+
+    def _fit_ctx_text(self, text: str) -> str:
+        """合并小字超出宽度时截断加省略号（全文在悬停提示里）。"""
+        max_w = WIN_W - 2 * PAD - 68
+        f = getattr(self, "_ctx_font", None)
+        if f is None:
+            return text[:40]
+        try:
+            if f.measure(text) <= max_w:
+                return text
+            t = text
+            while t and f.measure(t + "…") > max_w:
+                t = t[:-1]
+            return (t + "…") if t else "…"
+        except Exception:
+            return text[:40]
 
     # ---------------- 按钮动作 ----------------
     def _on_abort(self):
@@ -1344,6 +1756,12 @@ class FloatWindow:
                 top.focus_force()
             except Exception:
                 pass
+            # 键盘兜底：Esc = 取消，Enter = 确定（用户在弹窗外按键盘也能关掉确认框）
+            try:
+                top.bind("<Escape>", no)
+                top.bind("<Return>", ok)
+            except Exception:
+                pass
             self.root.wait_window(top)
         except Exception:
             return False
@@ -1412,11 +1830,32 @@ class FloatWindow:
 
         # 标题
         try:
-            self.title_lbl.configure(text=f"POC 日志浮窗 · v{st.get('version', ipc.APP_VERSION)}")
+            self.title_lbl.configure(text=("POC 日志浮窗 🔒" if self.locked else "POC 日志浮窗"))
         except Exception:
             pass
 
-        # 今日统计
+        phase0 = self._phase()
+        state = str(st.get("state") or "idle")
+        action = str(st.get("action") or "").strip()
+
+        # 第一行右：当前状态（空闲 / 录入中 x/total / 已暂停 / 停止中…）
+        if phase0 == "running":
+            _m = re.search(r"(\d+\s*/\s*\d+)", action)
+            st_txt = ("录入中 " + _m.group(1).replace(" ", "")) if _m else "录入中"
+        elif phase0 == "paused":
+            st_txt = "已暂停"
+        elif phase0 == "stopping":
+            st_txt = "停止中…"
+        else:
+            st_txt = "空闲"
+        try:
+            self.state_lbl.configure(
+                text=st_txt,
+                fg={"idle": "#B6C0D2", "running": "#9CC4FF", "paused": WARN, "stopping": BAD}.get(phase0, TEXT))
+        except Exception:
+            pass
+
+        # 今日统计：第二行 成功/失败/跳过；件数、成功率放悬停提示（+ 点击可展开明细行，状态记忆）
         td = st.get("today") or {}
         sn = int(td.get("success_n") or 0)
         fn = int(td.get("fail_n") or 0)
@@ -1427,12 +1866,17 @@ class FloatWindow:
         total = sn + fn + kn
         rate = f"{(100.0 * sn / total):.1f}%" if total else "—"
         try:
-            self.today_head.configure(text=f"今日统计 · {td.get('date') or datetime.now().strftime('%Y-%m-%d')}")
-            self.today_n_lbl.configure(
-                text=f"成功 {sn} · 失败 {fn} · 跳过 {kn}",
-                fg=TEXT)
-            self.today_p_lbl.configure(
-                text=f"件数 {_fmt_pcs(sp)} / {_fmt_pcs(fp)} / {_fmt_pcs(kp)} · 成功率 {rate}")
+            self.today_n_lbl.configure(text=f"成功 {sn} · 失败 {fn} · 跳过 {kn}", fg=TEXT)
+        except Exception:
+            pass
+        self._today_detail_full = (
+            f"今日统计 {td.get('date') or datetime.now().strftime('%Y-%m-%d')}\n"
+            f"件数：成功 {_fmt_pcs(sp)} / 失败 {_fmt_pcs(fp)} / 跳过 {_fmt_pcs(kp)}\n"
+            f"成功率：{rate}（共 {total} 单）")
+        try:
+            if self.today_expanded:
+                self.today_detail_lbl.configure(
+                    text=f"件数 {_fmt_pcs(sp)} / {_fmt_pcs(fp)} / {_fmt_pcs(kp)} · 成功率 {rate}")
         except Exception:
             pass
 
@@ -1449,25 +1893,27 @@ class FloatWindow:
             pass
         self._poc_ok = (lvl == "ok")
 
-        # 仓库/方向/日期
+        # 第三行：仓库/方向/业务日期 + 看门狗/查重/云端版本 合并一行小字（超出省略号，悬停全文）
         ctx = st.get("ctx") or {}
+        lamps = st.get("lamps") or {}
+        lv = {k: (lamps.get(k) or {}) for k in ("watchdog", "dedupe", "datasource")}
+        wh = str(ctx.get("warehouse") or "—")
+        dr = str(ctx.get("direction") or "—")
+        bd = str(ctx.get("biz_date") or "—")
+        wd_t = str(lv["watchdog"].get("text") or "—")
+        dd_t = str(lv["dedupe"].get("text") or "—")
+        ds_t = str(lv["datasource"].get("text") or "—")
+        self._ctx_line_full = (
+            f"仓库：{wh}\n方向：{dr}\n业务日期：{bd}\n"
+            f"看门狗：{wd_t} ｜ 查重：{dd_t} ｜ 数据源：{ds_t}")
+        one = f"{wh}·{dr}·{bd}·看门狗{wd_t}·{dd_t}·{ds_t}"
         try:
-            self.ctx_lbl.configure(
-                text=f"仓库：{ctx.get('warehouse') or '—'}\n"
-                     f"方向：{ctx.get('direction') or '—'}\n"
-                     f"业务日期：{ctx.get('biz_date') or '—'}")
+            self.lamp_dot_wd.configure(fg=_light(lv["watchdog"].get("level")))
+            self.lamp_dot_dd.configure(fg=_light(lv["dedupe"].get("level")))
+            self.lamp_dot_ds.configure(fg=_light(lv["datasource"].get("level")))
+            self.ctx_line_lbl.configure(text=self._fit_ctx_text(one))
         except Exception:
             pass
-
-        # 三灯
-        lamps = st.get("lamps") or {}
-        for key, wdg in (("watchdog", self.lamp_wd), ("dedupe", self.lamp_dd), ("datasource", self.lamp_ds)):
-            lm = lamps.get(key) or {}
-            try:
-                wdg["dot"].configure(fg=_light(lm.get("level")))
-                wdg["lbl"].configure(text=f"{wdg['name']} {lm.get('text') or '—'}")
-            except Exception:
-                pass
 
         # 操作速度（用户刚拖过 3 秒内不回写，防打架）
         try:
