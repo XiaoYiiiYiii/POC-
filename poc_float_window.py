@@ -762,6 +762,26 @@ class FloatWindow:
         self.alpha_scale.pack(fill="x", padx=10, pady=(0, 6))
         self._alpha_var = self.alpha_scale
 
+        # ============ 启动控制区（空闲：开始录入 / 预演开始；运行中：暂停（F9）；暂停：继续） ============
+        start_card = tk.Frame(self.body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        start_card.pack(fill="x", padx=PAD, pady=(0, 4))
+        self.start_info_lbl = tk.Label(
+            start_card, text="方向：— ｜ 仓库：—\n业务日期：— ｜ 待录 0 条 / 0 件",
+            bg=CARD, fg="#B6C0D2", font=self._font(8), anchor="w", justify="left")
+        self.start_info_lbl.pack(fill="x", padx=10, pady=(6, 3))
+        self.btn_start = tk.Button(start_card, text="▶ 开始录入", bg=GREEN, fg="#FFFFFF",
+                                   activebackground=GREEN_D, activeforeground="#FFFFFF",
+                                   disabledforeground=DIS, font=self._font(10, True), relief="flat", bd=0,
+                                   highlightthickness=0, cursor="hand2", command=self._on_start_main,
+                                   height=1, pady=6)
+        self.btn_start.pack(fill="x", padx=8, pady=(0, 4))
+        self.btn_rehearsal = tk.Button(start_card, text="预演开始（只填不存）", bg=CARD2, fg="#9FE3BE",
+                                       activebackground=GRAY_D, activeforeground="#FFFFFF",
+                                       disabledforeground=DIS, font=self._font(9, True), relief="flat", bd=0,
+                                       highlightthickness=0, cursor="hand2", command=self._on_start_rehearsal,
+                                       height=1, pady=4)
+        self.btn_rehearsal.pack(fill="x", padx=8, pady=(0, 6))
+
         # ============ 操作按钮 ============
         btns = tk.Frame(self.body, bg=BG)
         btns.pack(fill="x", padx=PAD, pady=(0, 4))
@@ -952,20 +972,151 @@ class FloatWindow:
         self._log_line(f"→ {label}", "info")
         self._notify_main(name, text=f"[浮窗] 点击『{label}』", **kw)
 
+    # ---------------- 启动控制（command.json 统一命令通道） ----------------
+    def _phase(self) -> str:
+        """归一化阶段：idle / running / paused / stopping（主程序写回 state.json.phase）。"""
+        st = self.state or {}
+        ph = str(st.get("phase") or "").strip().lower()
+        if ph in ("idle", "running", "paused", "stopping"):
+            return ph
+        s = str(st.get("state") or "idle").strip().lower()
+        if s in ("idle", ""):
+            return "idle"
+        if s in ("paused", "step", "pause_pending"):
+            return "paused"
+        if s in ("stop_pending", "stopping", "stopped"):
+            return "stopping"
+        return "running"
+
+    def _pending_info(self) -> dict:
+        st = self.state or {}
+        p = st.get("pending") or {}
+        ctx = st.get("ctx") or {}
+        try:
+            n = int(p.get("n") or 0)
+        except Exception:
+            n = 0
+        try:
+            pcs = float(p.get("pcs") or 0)
+        except Exception:
+            pcs = 0.0
+        return {
+            "n": n, "pcs": pcs,
+            "title": str(p.get("title") or ""),
+            "direction": str(p.get("direction") or ctx.get("direction") or ""),
+            "warehouse": str(p.get("warehouse") or ctx.get("warehouse") or ""),
+            "biz_date": str(p.get("biz_date") or ctx.get("biz_date") or ""),
+        }
+
+    def _send_command(self, action: str, label: str):
+        """浮窗 → 主程序：command.json（action + 时间戳）；同时在主日志留带时间戳的记录。"""
+        ok = ipc.write_command(action, src="float", ui=label)
+        ipc.append_action_log(f"command.json → action={action}（{label}）")
+        self._log_line(f"→ {label}（command.json action={action} {'已下发' if ok else '写入失败'}）",
+                       "info" if ok else "err")
+        self._notify_main("log", text=f"[浮窗] 点击『{label}』→ command.json action={action}")
+        return ok
+
+    def _on_start_main(self):
+        """绿色通栏主按钮：空闲=开始录入（确认后下发 start）；运行中=暂停（F9）；暂停=继续。"""
+        ph = self._phase()
+        if ph == "running":
+            self._send_command("pause", "暂停（F9）")
+            return
+        if ph == "paused":
+            self._send_command("resume", "继续")
+            return
+        if ph != "idle":
+            self._log_line("⏳ 正在停止收尾中，暂不能开始，请稍候…", "warn")
+            return
+        info = self._pending_info()
+        tip = (f"模式：正式模式（保存草稿，不自动审核）\n"
+               f"方向：{info['direction'] or '—'}\n"
+               f"仓库：{info['warehouse'] or '—'}\n"
+               f"业务日期：{info['biz_date'] or '—'}\n"
+               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n\n确认开始录入吗？")
+        if not self._confirm("开始录入（正式）", tip):
+            self._log_line("已取消『开始录入』", "info")
+            ipc.append_action_log("开始录入 → 用户取消确认框")
+            self._notify_main("log", text="[浮窗] 『开始录入』确认框点了取消，未下发命令")
+            return
+        self._send_command("start", "开始录入（正式：保存草稿不审核）")
+
+    def _on_start_rehearsal(self):
+        """次级按钮：预演开始（只填不存）→ 确认后下发 start_rehearsal。"""
+        ph = self._phase()
+        if ph != "idle":
+            self._log_line("运行中/停止中不能重复开始（预演按钮已置灰）", "warn")
+            return
+        info = self._pending_info()
+        tip = (f"模式：预演模式（只填不保存，不点保存/审核/不生成单号）\n"
+               f"方向：{info['direction'] or '—'}\n"
+               f"仓库：{info['warehouse'] or '—'}\n"
+               f"业务日期：{info['biz_date'] or '—'}\n"
+               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n\n确认开始预演吗？")
+        if not self._confirm("预演开始（只填不存）", tip):
+            self._log_line("已取消『预演开始』", "info")
+            ipc.append_action_log("预演开始 → 用户取消确认框")
+            self._notify_main("log", text="[浮窗] 『预演开始』确认框点了取消，未下发命令")
+            return
+        self._send_command("start_rehearsal", "预演开始（只填不存）")
+
+    def _set_btn(self, btn, text, bg, bg_d, fg, normal=True):
+        cfg = (text, bg, bg_d, fg, bool(normal))
+        if getattr(btn, "_last_cfg", None) == cfg:
+            return
+        try:
+            btn.configure(text=text, bg=bg, activebackground=bg_d, fg=fg, activeforeground=fg,
+                          disabledforeground=DIS, state=("normal" if normal else "disabled"),
+                          cursor=("hand2" if normal else "arrow"))
+            btn._last_cfg = cfg
+        except Exception:
+            pass
+
+    def _tick_start_controls(self):
+        ph = self._phase()
+        info = self._pending_info()
+        try:
+            self.start_info_lbl.configure(
+                text=f"方向：{info['direction'] or '—'} ｜ 仓库：{info['warehouse'] or '—'}\n"
+                     f"业务日期：{info['biz_date'] or '—'} ｜ 待录 {info['n']} 条 / {_fmt_pcs(info['pcs'])} 件")
+        except Exception:
+            pass
+        if ph == "idle":
+            self._set_btn(self.btn_start, "▶ 开始录入", GREEN, GREEN_D, "#FFFFFF", normal=True)
+            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", CARD2, GRAY_D, "#9FE3BE", normal=True)
+        elif ph == "running":
+            self._set_btn(self.btn_start, "⏸ 暂停（F9）", BLUE, BLUE_D, "#FFFFFF", normal=True)
+            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", GRAY_D, GRAY_D, DIS, normal=False)
+        elif ph == "paused":
+            self._set_btn(self.btn_start, "▶ 继续", GREEN, GREEN_D, "#FFFFFF", normal=True)
+            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", GRAY_D, GRAY_D, DIS, normal=False)
+        else:       # stopping
+            self._set_btn(self.btn_start, "⏳ 停止中…", GRAY, GRAY_D, DIS, normal=False)
+            self._set_btn(self.btn_rehearsal, "预演开始（只填不存）", GRAY_D, GRAY_D, DIS, normal=False)
+        can_stop = ph in ("running", "paused")
+        self._set_btn(self.btn_abort, "■ 急停", RED if can_stop else GRAY, RED_D if can_stop else GRAY_D,
+                      "#FFFFFF" if can_stop else DIS, normal=can_stop)
+        self._set_btn(self.btn_after, "⏹ 本单录完后停止", YELLOW if can_stop else GRAY,
+                      YELLOW_D if can_stop else GRAY_D, "#1B1B1B" if can_stop else DIS, normal=can_stop)
+
     # ---------------- 按钮动作 ----------------
     def _on_abort(self):
-        ok = ipc.write_stop_flag("abort", src="float", extra="浮窗急停")
-        ipc.append_action_log("急停 → stop.flag(abort)")
-        self._log_line("■ 急停：已写 stop.flag(abort)，助手将在 1 秒内停在下一个检查点（保留断点）",
+        ok = ipc.write_command("abort", src="float", ui="急停")
+        # stop.flag 兜底：运行检查点直接读文件，主程序假死时 1 秒内照样生效
+        ipc.write_stop_flag("abort", src="float", extra="浮窗急停")
+        ipc.append_action_log("急停 → command.json(abort) + stop.flag(abort)")
+        self._log_line("■ 急停：已写 command.json(abort)（并写 stop.flag 兜底），助手将在 1 秒内停在下一个检查点（保留断点）",
                        "err" if ok else "warn")
-        self._notify_main("log", text="[浮窗] 点击『急停』→ 已写 stop.flag(mode=abort)，等同 Esc")
+        self._notify_main("log", text="[浮窗] 点击『急停』→ command.json action=abort（等同 Esc，保留断点）")
 
     def _on_after_current(self):
-        ok = ipc.write_stop_flag("after_current", src="float", extra="浮窗：本单录完后停止")
-        ipc.append_action_log("本单录完后停止 → stop.flag(after_current)")
-        self._log_line("⏹ 本单录完后停止：已写 stop.flag(after_current)，当前单据录完保存后停止",
+        ok = ipc.write_command("stop_after_current", src="float", ui="本单录完后停止")
+        ipc.write_stop_flag("after_current", src="float", extra="浮窗：本单录完后停止")
+        ipc.append_action_log("本单录完后停止 → command.json(stop_after_current) + stop.flag(after_current)")
+        self._log_line("⏹ 本单录完后停止：已写 command.json(stop_after_current)，当前单据录完保存后停止",
                        "warn" if ok else "err")
-        self._notify_main("log", text="[浮窗] 点击『本单录完后停止』→ 已写 stop.flag(mode=after_current)")
+        self._notify_main("log", text="[浮窗] 点击『本单录完后停止』→ command.json action=stop_after_current")
 
     def _today_log_path(self):
         st = self.state or {}
@@ -1134,7 +1285,12 @@ class FloatWindow:
                 top.attributes("-topmost", True)
             except Exception:
                 pass
-            w, h = 280, 150
+            w = 286
+            try:
+                lines = max(1, str(text or "").count("\n") + 1)
+            except Exception:
+                lines = 4
+            h = max(150, 104 + lines * 17)
             try:
                 x = self.root.winfo_x() - w - 8
                 y = self.root.winfo_y() + 60
@@ -1339,6 +1495,23 @@ class FloatWindow:
         short = action if len(action) <= 26 else action[:25] + "…"
         try:
             self.strip_lbl.configure(text=short)
+        except Exception:
+            pass
+
+        # 启动控制区（开始/预演/暂停/继续 → 按 phase 置灰）
+        try:
+            self._tick_start_controls()
+        except Exception:
+            pass
+        # 主程序给浮窗的即时提示（如"已有任务在运行，已忽略重复开始"）写进日志区
+        try:
+            nt = st.get("notice")
+            if isinstance(nt, dict) and nt.get("text"):
+                ts_n = float(nt.get("ts") or 0)
+                if ts_n and ts_n != getattr(self, "_last_notice_ts", 0.0):
+                    self._last_notice_ts = ts_n
+                    if ts_n > time.time() - 30:
+                        self._log_line(f"⚠ {nt.get('text')}", "warn")
         except Exception:
             pass
 

@@ -302,6 +302,39 @@ class RunControl:
         self._log_ts("单步（F10）：执行下一步动作后暂停")
         self._notify("step", "单步")
 
+    # ---------- 外部请求：暂停 / 继续（浮窗 command.json；不依赖热键防误触） ----------
+    def request_pause(self, reason="浮窗暂停"):
+        """显式请求暂停（不管当前是否已暂停）；下一个检查点生效，看门狗计时冻结。返回 True=已接受。"""
+        with self._lock:
+            if not self._active:
+                return False
+            if self._paused or self._pause_requested:
+                return True
+            self._pause_requested = True
+            self._step_requested = False
+            if self._state in ("running", "after_current_pending", "after_current_done"):
+                self._state = "pause_pending"
+            self._resume.clear()
+        self._log_ts("暂停请求（%s）：将在下一个检查点生效（看门狗计时冻结）" % reason)
+        self._notify("pause_pending", "暂停请求")
+        return True
+
+    def request_resume(self, reason="浮窗继续"):
+        """显式请求继续（已暂停/暂停请求中有效）。返回 True=已接受。"""
+        with self._lock:
+            if not self._active:
+                return False
+            if not (self._paused or self._pause_requested):
+                return False
+            self._pause_requested = False
+            self._step_requested = False
+            self._paused = False
+            self._state = "after_current_pending" if self._after_current else "running"
+            self._resume.set()
+        self._log_ts("继续（%s）" % reason)
+        self._notify("running", "继续")
+        return True
+
     # ---------- 外部请求（浮窗 stop.flag / 浮窗按钮） ----------
     def request_stop(self, mode="abort", reason="", via="float"):
         """请求停止本次任务。返回 True=已被接受（有活动任务）；False=当前没有运行中的任务。
@@ -375,10 +408,27 @@ class RunControl:
             pass
 
     def _poll_stop_flag(self):
-        """在检查点里直接读 stop.flag：不依赖主界面消息循环，界面卡死也能在 1 秒内停。"""
+        """在检查点里直接读 stop.flag / command.json：不依赖主界面消息循环，界面卡死也能在 1 秒内停。"""
         ipc = self._ipc
         if ipc is None or not self._active:
             return
+        # command.json 统一通道兜底：急停 / 本单录完后停止 直接在此读取（桥接线程同时也在轮询）
+        try:
+            cmd = ipc.read_command()
+        except Exception:
+            cmd = None
+        if isinstance(cmd, dict):
+            act = str(cmd.get("action") or "").strip().lower()
+            if act in ("abort", "stop_after_current"):
+                csig = (("cmd:abort" if act == "abort" else "cmd:after_current"), str(cmd.get("ts") or ""))
+                if csig != self._flag_sig:
+                    self._flag_sig = csig
+                    if act == "stop_after_current":
+                        if not self.after_current_requested():
+                            self.request_stop("after_current", reason="浮窗：本单录完后停止",
+                                              via="float_command")
+                    elif not self._stop_requested:
+                        self.request_stop("abort", reason="浮窗急停（command.json）", via="float_command")
         flag = None
         try:
             flag = ipc.read_stop_flag()

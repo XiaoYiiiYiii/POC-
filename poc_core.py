@@ -224,9 +224,98 @@ def _candidate_dirs(cfg: dict) -> list:
     return out
 
 
-def _probe_sheets(path: str):
-    """只读试打开，返回页签名列表；不可读（占位/锁文件/损坏）返回 None。"""
-    if os.path.basename(path).startswith("~$"):
+# ---------------------------------------------------------------- 云盘临时文件 / 占用重试
+class CloudFileBusyError(IOError):
+    """云盘/同步目录文件被占用或仍在下载（.part 临时文件 / WinError 5 / WinError 32），
+    重试耗尽后抛出；由界面转成状态栏提示，不弹阻塞式错误框。"""
+
+
+CLOUD_RETRY_TIMES = 5        # 读到 .part 或拒绝访问：等待 2 秒重试，最多 5 次
+CLOUD_RETRY_WAIT = 2.0
+
+
+def is_part_path(path) -> bool:
+    """是否为下载/复制中的临时文件（~$ 锁文件、*.part、*.part.xlsx、*.xlsx.part.xlsx）。"""
+    fn = os.path.basename(str(path or "")).lower()
+    if not fn:
+        return False
+    if fn.startswith("~$"):
+        return True
+    return ".part" in fn
+
+
+def formal_source_path(path) -> str:
+    """把被污染成 xxx.xlsx.part.xlsx 的路径还原成正式文件名 xxx.xlsx（只用于显示/清洗配置）。"""
+    p = str(path or "")
+    d, fn = os.path.split(p)
+    low = fn.lower()
+    while True:
+        if low.endswith(".part.xlsx"):
+            fn = fn[:-len(".part.xlsx")]
+        elif low.endswith(".part"):
+            fn = fn[:-len(".part")]
+        else:
+            break
+        low = fn.lower()
+    if not fn:
+        return p
+    return os.path.join(d, fn) if d else fn
+
+
+def is_transient_fs_error(e) -> bool:
+    """云盘/同步文件夹被占用、拒绝访问类瞬时错误（WinError 5/32/33 或 PermissionError）。"""
+    if isinstance(e, CloudFileBusyError):
+        return True
+    if isinstance(e, PermissionError):
+        return True
+    we = getattr(e, "winerror", None)
+    if we in (5, 32, 33):
+        return True
+    en = getattr(e, "errno", None)
+    return en in (13, 16, 26)       # EACCES / EBUSY / ETXTBSY
+
+
+def _find_part_files(cfg: dict) -> list:
+    """候选目录里是否存在 .part 临时文件（说明云盘/同步正在下载新版本）。"""
+    pat = (cfg.get("excel_name_pattern") or "库存报表").strip()
+    out = []
+    try:
+        dirs = list(_candidate_dirs(cfg))
+        if os.path.isdir(cfg.get("excel_path") or ""):
+            dirs.append(cfg["excel_path"])
+        for d in set(dirs):
+            if not d or not os.path.isdir(d):
+                continue
+            for fn in os.listdir(d):
+                if ".part" in fn.lower() and (not pat or pat in fn):
+                    out.append(os.path.join(d, fn))
+    except Exception:
+        pass
+    return out
+
+
+def _replace_with_retry(src: str, dst: str, tries: int = CLOUD_RETRY_TIMES, wait: float = 1.0) -> None:
+    """os.replace 被占用/拒绝访问时短眠重试；仍失败抛出 CloudFileBusyError。"""
+    last = None
+    for i in range(max(1, int(tries))):
+        try:
+            os.replace(src, dst)
+            return
+        except Exception as e:
+            if not is_transient_fs_error(e):
+                raise
+            last = e
+            time.sleep(wait)
+    raise CloudFileBusyError(f"目标文件被占用，替换失败（重试 {tries} 次）：{dst}（{last}）")
+
+
+def _probe_sheets(path: str, allow_part: bool = False):
+    """只读试打开，返回页签名列表；不可读（占位/锁文件/损坏）返回 None。
+    allow_part=True 仅供本模块下载/复制临时文件自检使用；正式数据源候选一律排除 .part。"""
+    bn = os.path.basename(path)
+    if bn.startswith("~$"):
+        return None
+    if not allow_part and is_part_path(path):
         return None
     # 实体预检：WPS 云盘按需下载的占位文件头不是 PK，且读取时会抛"云操作不成功"，
     # 先在 openpyxl 之前用文件头排除，避免触发云下载异常、拖慢扫描。
@@ -238,6 +327,13 @@ def _probe_sheets(path: str):
     except Exception:
         return None
     try:
+        if allow_part and not str(path).lower().endswith((".xlsx", ".xlsm")):
+            # .part 临时文件扩展名不是 xlsx，openpyxl 按扩展名校验会拒绝，改用文件对象打开
+            with open(path, "rb") as fh:
+                wb = openpyxl.load_workbook(fh, read_only=True)
+                names = list(wb.sheetnames)
+                wb.close()
+                return names
         wb = openpyxl.load_workbook(path, read_only=True)
         names = wb.sheetnames
         wb.close()
@@ -264,6 +360,8 @@ def _latest_readable(cfg: dict, want_sheet: str = None):
                 continue
             for root, _dirs, files in os.walk(d):
                 for fn in files:
+                    if is_part_path(fn):
+                        continue        # 下载/复制中的 .part 临时文件绝不作为数据源候选
                     if os.path.splitext(fn)[1].lower() in exts and (not pat or pat in fn):
                         out.append(os.path.join(root, fn))
         return out
@@ -291,8 +389,11 @@ def _latest_readable(cfg: dict, want_sheet: str = None):
 
 
 def resolve_source_path(cfg: dict) -> str:
-    """数据源路径：文件直读；目录/文件不可读时，回退候选目录最新可读副本。"""
+    """数据源路径：文件直读；目录/文件不可读时，回退候选目录最新可读副本。
+    路径里带 .part 的一律还原为正式文件名（只允许读取改名完成的 xlsx）。"""
     p = (cfg.get("excel_path") or "").strip()
+    if p and is_part_path(p):
+        p = formal_source_path(p)
     want = cfg.get("sheet_name", "")
     if os.path.isdir(p):
         fb = _latest_readable(cfg, want)
@@ -333,6 +434,8 @@ def latest_downloaded(cfg: dict) -> str:
             continue
         for root, _dirs, files in os.walk(d):
             for fn in files:
+                if is_part_path(fn):
+                    continue
                 if os.path.splitext(fn)[1].lower() in exts and (not pat or pat in fn):
                     cands.append(os.path.join(root, fn))
     if not cands:
@@ -426,6 +529,8 @@ def source_signature(cfg: dict, fast: bool = False) -> dict:
         pat = (cfg.get("excel_name_pattern") or "库存报表").strip()
         exts = (".xlsx", ".xlsm")
         main = (cfg.get("excel_path") or "").strip()
+        if main and is_part_path(main):
+            main = formal_source_path(main)
         cands = []
         if os.path.isfile(main) and os.path.splitext(main)[1].lower() in exts:
             cands.append(main)
@@ -442,7 +547,7 @@ def source_signature(cfg: dict, fast: bool = False) -> dict:
             seen_d.add(d)
             for root, _ds, files in os.walk(d):
                 for fn in files:
-                    if fn.startswith("~$"):
+                    if is_part_path(fn):
                         continue
                     if os.path.splitext(fn)[1].lower() not in exts:
                         continue
@@ -482,27 +587,72 @@ def _pk_head(path: str) -> bool:
         return False
 
 
-def prepare_local_copy(cfg: dict) -> str:
+def prepare_local_copy(cfg: dict, status_cb=None) -> str:
     """读取前把真实源文件复制到本地临时目录（默认 E:\\poc_cache），返回本地副本路径。
+
+    云盘/同步目录文件可能被 WPS 或同步进程占用（WinError 5/32），或新版本仍在下载（.part）：
+    此时等待 2 秒重试，最多 5 次；期间通过 status_cb（或 cfg["_wait_status_cb"]）提示
+    「等待云盘下载完成」；超过次数抛 CloudFileBusyError（由界面转状态栏提示，不弹阻塞框）。
 
     是否重新复制只看源文件「修改时间 + 大小」（并校验源路径）：
       - 副本存在且签名一致、文件头正常 → 直接复用副本，不重复复制；
       - 签名变化 → 复制到 .part 临时文件 → 校验大小/文件头 → os.replace 原子替换。
     绝不修改源文件；WPS 云盘目录只读不写。"""
     cfg = cfg or {}
+    cb = status_cb or cfg.get("_wait_status_cb")
+    last_err = None
+    for attempt in range(1, CLOUD_RETRY_TIMES + 1):
+        try:
+            res = _prepare_local_copy_once(cfg)
+            if cb is not None:
+                try:
+                    cb("")
+                except Exception:
+                    pass
+            return res
+        except Exception as e:
+            if not is_transient_fs_error(e) and not isinstance(e, FileNotFoundError):
+                raise
+            if isinstance(e, FileNotFoundError) and not _find_part_files(cfg):
+                raise               # 目录里根本没有 .part：不是“正在下载”，直接报错不等
+            last_err = e
+            if attempt >= CLOUD_RETRY_TIMES:
+                break
+            if cb is not None:
+                try:
+                    cb(f"等待云盘下载完成…（第 {attempt}/{CLOUD_RETRY_TIMES} 次重试，"
+                       f"{int(CLOUD_RETRY_WAIT)} 秒后重试）")
+                except Exception:
+                    pass
+            time.sleep(CLOUD_RETRY_WAIT)
+    raise CloudFileBusyError(
+        f"等待云盘下载完成超时：云盘文件被占用或仍是 .part 临时文件，"
+        f"已按 2 秒间隔重试 {CLOUD_RETRY_TIMES} 次仍失败（{last_err}）")
+
+
+def _prepare_local_copy_once(cfg: dict) -> str:
     sig = source_signature(cfg)
     src = sig["source_path"]
+    if is_part_path(src):
+        raise CloudFileBusyError(f"数据源仍是 .part 临时文件（云盘尚未下载完成）：{src}")
+    # 同目录存在同名 .part（云端正在下载新版本）→ 视为“尚未下载完成”，等它改名完成再复制
+    for pf in (src + ".part", src + ".part.xlsx", formal_source_path(src) + ".part"):
+        if os.path.exists(pf):
+            raise CloudFileBusyError(f"云端正在下载新版本（存在临时文件 {os.path.basename(pf)}）")
     cache_dir = local_copy_dir(cfg, create=True)
     dst = os.path.join(cache_dir, os.path.basename(src))
     meta = local_copy_status(cfg)
-    same = (
-        os.path.exists(dst)
-        and os.path.abspath(meta.get("source_path") or "") == src
-        and meta.get("source_mtime_ns") == sig["source_mtime_ns"]
-        and meta.get("source_size") == sig["source_size"]
-        and os.path.getsize(dst) == sig["source_size"]
-        and _pk_head(dst)
-    )
+    try:
+        same = (
+            os.path.exists(dst)
+            and os.path.abspath(meta.get("source_path") or "") == src
+            and meta.get("source_mtime_ns") == sig["source_mtime_ns"]
+            and meta.get("source_size") == sig["source_size"]
+            and os.path.getsize(dst) == sig["source_size"]
+            and _pk_head(dst)
+        )
+    except Exception:
+        same = False
     if same:
         try:
             meta["reused"] = True
@@ -514,12 +664,30 @@ def prepare_local_copy(cfg: dict) -> str:
             pass
         return dst
 
-    part = os.path.join(cache_dir, os.path.basename(src) + ".part.xlsx")
+    # 临时文件不叫 .part.xlsx（避免被任何 *.xlsx 扫描当成候选数据源），就叫 .part
+    part = dst + ".part"
     try:
-        shutil.copyfile(src, part)
+        try:
+            shutil.copyfile(src, part)
+        except Exception as e:
+            if is_transient_fs_error(e):
+                raise CloudFileBusyError(f"读取源文件被占用/拒绝访问：{src}（{e}）") from e
+            raise
         if os.path.getsize(part) != sig["source_size"] or not _pk_head(part):
-            raise IOError(f"本地副本校验失败（大小或文件头不符）: {part}")
-        os.replace(part, dst)
+            raise CloudFileBusyError(f"本地副本校验失败（源文件可能仍在写入/大小变化）: {src}")
+        try:
+            os.replace(part, dst)
+        except Exception as e:
+            if not is_transient_fs_error(e):
+                raise
+            # 目标副本被占用（例如上一次读取的句柄未释放）：换一个唯一副本名，不阻塞读取
+            alt = os.path.join(cache_dir, f"{os.path.splitext(os.path.basename(src))[0]}"
+                                           f"_{os.getpid()}_{int(time.time())}.xlsx")
+            try:
+                os.replace(part, alt)
+                dst = alt
+            except Exception:
+                raise CloudFileBusyError(f"本地副本替换被占用：{dst}（{e}）") from e
     finally:
         try:
             if os.path.exists(part):
@@ -626,8 +794,9 @@ def cloud_download(cfg: dict, fname: str = "", fver=None, expected_size=None,
     if not dl:
         raise RuntimeError("云端未返回下载直链（分享链接可能失效或已关闭下载）")
 
-    # 临时文件必须仍以 .xlsx 结尾，否则 openpyxl 会按扩展名拒绝打开
-    tmp = dest + ".part.xlsx"
+    # 先下载为 .part 临时文件（绝不以 .xlsx 结尾，避免被任何候选扫描当成正式数据源），
+    # 下载完成、句柄释放并校验可读后，再 os.replace 原子改名为正式 xlsx；助手只读改名完成的正式文件。
+    tmp = dest + ".part"
     try:
         req2 = urllib.request.Request(dl, headers={"User-Agent": "Mozilla/5.0",
                                                    "Referer": f"https://www.kdocs.cn/l/{sid}"})
@@ -646,11 +815,12 @@ def cloud_download(cfg: dict, fname: str = "", fver=None, expected_size=None,
                 raise RuntimeError("下载文件不是有效的 xlsx（缺少 ZIP 文件头）")
         if expected_size and int(expected_size) != total:
             # 云端版本在下载期间又变了：先判断 xlsx 是否完整可读，可读则保留并在下轮再拉
-            if not _probe_sheets(tmp):
+            if not _probe_sheets(tmp, allow_part=True):
                 raise RuntimeError(f"下载大小 {total} 与云端 {expected_size} 不一致且文件不可读")
-        if not _probe_sheets(tmp):
+        if not _probe_sheets(tmp, allow_part=True):
             raise RuntimeError("下载的表格无法被 openpyxl 打开")
-        os.replace(tmp, dest)
+        time.sleep(0.05)        # 给杀毒/同步进程一点时间释放对新文件的扫描句柄
+        _replace_with_retry(tmp, dest)
     finally:
         try:
             if os.path.exists(tmp):
@@ -950,6 +1120,9 @@ def _load_ws(cfg: dict, sheet_name: str = None):
     try:
         # E 盘本地副本优先：WPS 云盘/云端缓存先按 mtime+size 决定是否复制，再只解析本地副本
         local_path = prepare_local_copy(cfg)
+    except CloudFileBusyError:
+        # 云盘仍在下/被占用：已经把「等待云盘下载完成」提示抛给上层，不再回退 COM 读半成品
+        raise
     except Exception as e:
         local_path = None
         prep_err = e
@@ -969,7 +1142,26 @@ def _load_ws(cfg: dict, sheet_name: str = None):
 
     if local_path is None:
         raise FileNotFoundError(f"本地副本不可读，且 COM 未匹配到客户端已打开的工作簿（{prep_err}）")
-    wb = openpyxl.load_workbook(local_path, data_only=True)
+    wb = None
+    for _try in range(CLOUD_RETRY_TIMES):
+        try:
+            # 云盘文件被 WPS / 同步进程占用时：读的是 E 盘本地副本，复制失败同样重试
+            wb = openpyxl.load_workbook(local_path, data_only=True)
+            break
+        except Exception as _e:
+            if not is_transient_fs_error(_e) or _try >= CLOUD_RETRY_TIMES - 1:
+                if is_transient_fs_error(_e):
+                    raise CloudFileBusyError(
+                        f"读取本地副本被占用/拒绝访问（已重试 {CLOUD_RETRY_TIMES} 次）：{local_path}（{_e}）") from _e
+                raise
+            cb = cfg.get("_wait_status_cb")
+            if cb is not None:
+                try:
+                    cb(f"等待云盘下载完成…（第 {_try + 1}/{CLOUD_RETRY_TIMES} 次重试，"
+                       f"{int(CLOUD_RETRY_WAIT)} 秒后重试）")
+                except Exception:
+                    pass
+            time.sleep(CLOUD_RETRY_WAIT)
     actual, hit = _match_sheet(wb.sheetnames, want)
     ws = _pick_ws(wb, actual)
     ws._resolved_sheet = actual

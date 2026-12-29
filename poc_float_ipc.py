@@ -27,14 +27,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLOAT_ROOT = os.path.join(HERE, "_poc_data", "float")
 STATE_FILE = os.path.join(FLOAT_ROOT, "state.json")
 STOP_FLAG = os.path.join(FLOAT_ROOT, "stop.flag")
+COMMAND_FILE = os.path.join(FLOAT_ROOT, "command.json")
 CMD_DIR = os.path.join(FLOAT_ROOT, "cmd")
 DAILY_STATS_FILE = os.path.join(FLOAT_ROOT, "daily_stats.json")
 ACTIONS_LOG = os.path.join(FLOAT_ROOT, "float_actions.log")
 
 APP_NAME = "POC 出入库助手"
-APP_VERSION = "2026.12.28"
+APP_VERSION = "2026.12.29"
 SPEED_MIN = 0.1
 SPEED_MAX = 3.0
+
+# 浮窗 → 主程序的统一控制命令（command.json 的 action 字段）
+COMMAND_ACTIONS = ("start", "start_rehearsal", "pause", "resume", "abort", "stop_after_current")
 
 
 def ensure_dir(path: str = FLOAT_ROOT) -> str:
@@ -125,6 +129,52 @@ def clear_stop_flag() -> bool:
     try:
         if os.path.exists(STOP_FLAG):
             os.remove(STOP_FLAG)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- command.json（统一命令通道）
+def write_command(action: str, src: str = "float", **extra) -> bool:
+    """浮窗 → 主程序：统一控制命令。
+    action: start / start_rehearsal / pause / resume / abort / stop_after_current（带 ts 时间戳）。
+    主程序在空闲等待与每个动作间隙轮询读取（桥接线程 0.2s + 运行检查点兜底），1 秒内响应；
+    执行后由主程序删除该文件。"""
+    act = str(action or "").strip().lower()
+    if act not in COMMAND_ACTIONS:
+        return False
+    ensure_dir()
+    payload = {"action": act, "src": src, "ts": time.time(), "time": now_str(),
+               "pid": os.getpid()}
+    payload.update(extra or {})
+    return _atomic_write_json(COMMAND_FILE, payload)
+
+
+def read_command():
+    """返回 {"action","ts","time",...} 或 None（不存在/损坏）。"""
+    try:
+        if not os.path.exists(COMMAND_FILE):
+            return None
+        with open(COMMAND_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and str(d.get("action") or ""):
+            return d
+        # 内容异常：超过 3 秒仍无法解析就删掉，避免卡住
+        if time.time() - os.path.getmtime(COMMAND_FILE) > 3:
+            clear_command()
+    except Exception:
+        try:
+            if time.time() - os.path.getmtime(COMMAND_FILE) > 3:
+                clear_command()
+        except Exception:
+            pass
+    return None
+
+
+def clear_command() -> bool:
+    try:
+        if os.path.exists(COMMAND_FILE):
+            os.remove(COMMAND_FILE)
         return True
     except Exception:
         return False
@@ -260,10 +310,12 @@ class FloatBridge:
     - 每 0.25s（有变化时）/ 1s（心跳）把 state_provider() 的字典原子写入 state.json
     """
 
-    def __init__(self, log=None, state_provider=None, on_stop_flag=None, handlers=None):
+    def __init__(self, log=None, state_provider=None, on_stop_flag=None, handlers=None,
+                 on_command=None):
         self.log_cb = log or (lambda *_a, **_k: None)
         self.state_provider = state_provider
         self.on_stop_flag = on_stop_flag
+        self.on_command = on_command
         self.handlers = dict(handlers or {})
         self._stop = None
         self._thread = None
@@ -271,6 +323,7 @@ class FloatBridge:
         self._last_sig = ""
         self._last_flag_sig = None
         self._flag_handled_sig = None
+        self._last_cmd_sig = None
 
     # ---- 生命周期 ----
     def start(self):
@@ -305,6 +358,10 @@ class FloatBridge:
         while self._stop is not None and not self._stop.is_set():
             try:
                 self._poll_stop()
+            except Exception:
+                pass
+            try:
+                self._poll_command()
             except Exception:
                 pass
             try:
@@ -347,6 +404,30 @@ class FloatBridge:
     def note_after_current_cleared(self):
         """主程序已消费 after_current（已删 stop.flag）：清掉本地去重签名。"""
         self._last_flag_sig = None
+
+    # ---- command.json（开始/预演/暂停/继续/急停/本单后停 统一通道） ----
+    def _poll_command(self):
+        cmd = read_command()
+        if not cmd:
+            self._last_cmd_sig = None
+            return
+        act = str(cmd.get("action") or "").strip().lower()
+        sig = f"{act}|{cmd.get('ts')}|{cmd.get('id', '')}"
+        if sig == self._last_cmd_sig:
+            clear_command()
+            return
+        self._last_cmd_sig = sig
+        cb = self.on_command
+        try:
+            if cb is None:
+                self.log(f"[浮窗] 收到命令 {act}，但主程序未注册命令处理（已忽略并删除 command.json）")
+            else:
+                cb(act, cmd)
+        except Exception as e:
+            self.log(f"[浮窗] 处理命令 {act or '?'} 失败：{type(e).__name__}: {e}")
+        finally:
+            # 执行后删除命令文件（start 在起线程/拒绝后也算已处理）
+            clear_command()
 
     # ---- cmd 队列 ----
     def _poll_cmds(self):

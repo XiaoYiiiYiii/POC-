@@ -687,17 +687,55 @@ class AssistantApp:
                 }
             except Exception:
                 pass
+            # 浮窗启动控制区用的纯字典快照（待录条数/件数/方向/仓库/日期），桥接线程只读它不碰 Tk 变量
+            try:
+                self._refresh_float_opts()
+            except Exception:
+                pass
             try:
                 if hasattr(self, "status_sync_lbl"):
-                    ov = None
-                    if getattr(self, "_log_manager", None) is not None:
-                        ov = self._log_manager.cache_overview(run_id=self._run_id or None)
-                    self.status_sync_lbl.configure(
-                        text=(f"上次同步 {ov.get('newest', '')}" if ov and ov.get("newest") else ""))
+                    tip = str(getattr(self, "_cloud_wait_tip", "") or "")
+                    if tip:
+                        # 云盘等待/读表失败提示优先于「上次同步」显示在状态栏右侧
+                        lvl = str(getattr(self, "_cloud_wait_level", "warn") or "warn")
+                        self.status_sync_lbl.configure(
+                            text=tip, fg=(uik.DANGER if lvl == "err" else "#B45309"))
+                    else:
+                        ov = None
+                        if getattr(self, "_log_manager", None) is not None:
+                            ov = self._log_manager.cache_overview(run_id=self._run_id or None)
+                        self.status_sync_lbl.configure(
+                            text=(f"上次同步 {ov.get('newest', '')}" if ov and ov.get("newest") else ""),
+                            fg=uik.SUBTLE)
             except Exception:
                 pass
         except Exception:
             pass
+
+    def _set_cloud_wait_tip(self, text: str, level: str = "warn"):
+        """状态栏提示（不弹框）：『等待云盘下载完成…』/ 读表失败原因；空串=清除恢复「上次同步」。"""
+        self._cloud_wait_tip = str(text or "")
+        self._cloud_wait_level = str(level or "warn")
+
+        def _apply():
+            try:
+                lbl = getattr(self, "status_sync_lbl", None)
+                if lbl is None:
+                    return
+                if self._cloud_wait_tip:
+                    lbl.configure(text=self._cloud_wait_tip,
+                                  fg=(uik.DANGER if self._cloud_wait_level == "err" else "#B45309"))
+                else:
+                    self._update_status_bar()
+            except Exception:
+                pass
+        if threading.current_thread() is threading.main_thread():
+            _apply()
+        else:
+            try:
+                self.root.after(0, _apply)
+            except Exception:
+                pass
 
     def _update_cloud_badges(self):
         """导航与顶栏的云端同步徽标：只显示真实云端缓存 meta，不写示例版本号。"""
@@ -2942,7 +2980,9 @@ class AssistantApp:
         页签直接取本地报表文件（与读表口径一致），避免 WPS 里开着的旧簿把页签带偏。"""
         try:
             # 页签同样从 E 盘本地副本枚举，避免直接打开 WPS 云盘目录里的文件
-            names = core.list_sheets(core.prepare_local_copy(self.cfg))
+            _cfg_s = dict(self.cfg)
+            _cfg_s["_wait_status_cb"] = lambda msg: self._set_cloud_wait_tip(msg, "warn")
+            names = core.list_sheets(core.prepare_local_copy(_cfg_s))
         except Exception as e:
             self._log(f"页签重算失败: {e}")
             return False
@@ -3015,6 +3055,7 @@ class AssistantApp:
             self._log(f"未在同步目录找到可读报表: {e}")
             messagebox.showerror("错误", f"未在同步目录找到可读报表:\n{e}")
             return
+        f = core.formal_source_path(f)      # 数据源路径只显示正式文件名，不显示 .part
         self.path_var.set(f)
         # 页签填充失败不阻断重读：刷新后必须自动读表并刷新表格，无需再点读取清单
         try:
@@ -3039,10 +3080,21 @@ class AssistantApp:
 
     def _sync_cfg(self, save_path: bool = True):
         path = self.path_var.get().strip()
+        # 数据源路径只允许正式文件名：历史上可能被写成 xxx.xlsx.part.xlsx，这里自动清洗
+        if path and core.is_part_path(path):
+            formal = core.formal_source_path(path)
+            self._log(f"[数据源] 路径是云盘 .part 临时文件，已自动改回正式文件名：{path} → {formal}")
+            path = formal
+            try:
+                self.path_var.set(path)
+            except Exception:
+                pass
         # 自动读取（read_list）触发时不覆盖数据源目录/文件配置：否则解析出的
         # 具体文件路径会被写回，把目录扫描固化成某个旧副本。仅浏览/拉取时更新。
         if save_path and path and os.path.exists(path):
             self.cfg["excel_path"] = path
+        elif self.cfg.get("excel_path") and core.is_part_path(self.cfg.get("excel_path")):
+            self.cfg["excel_path"] = core.formal_source_path(self.cfg.get("excel_path"))
         want = self.sheet_var.get().strip()
         if want:
             try:
@@ -3283,6 +3335,8 @@ class AssistantApp:
     def _cfg_snapshot_for_switch(self, auto_open):
         """主线程读取 Tk 变量快照，供可选的后台 POC 页面检测线程使用。"""
         path = self.path_var.get().strip()
+        if path and core.is_part_path(path):
+            path = core.formal_source_path(path)
         sheet = self.sheet_var.get().strip()
         ep = self.poc_export_var.get().strip()
         rp = self.req_var.get().strip()
@@ -3291,6 +3345,8 @@ class AssistantApp:
             snap_cfg = _copy.deepcopy(dict(self.cfg))
         except Exception:
             snap_cfg = dict(self.cfg)
+        if snap_cfg.get("excel_path") and core.is_part_path(snap_cfg.get("excel_path")):
+            snap_cfg["excel_path"] = core.formal_source_path(snap_cfg.get("excel_path"))
         if path and os.path.exists(path):
             snap_cfg["excel_path"] = path
         snap_cfg["sheet_name"] = sheet
@@ -3307,10 +3363,17 @@ class AssistantApp:
         t0 = time.perf_counter()
         self._log_source()          # 准备/复用 E 盘本地副本，并记录源与副本信息
         read_cfg = dict(self.cfg)
+        read_cfg["_wait_status_cb"] = lambda msg: self._set_cloud_wait_tip(msg, "warn")
         if trigger == "auto":
             # 自动刷新严格本地解析：禁止回退 COM（COM/消息泵只留给自动化线程）
             read_cfg["_no_com"] = True
-        all_rows = core.read_all_rows(read_cfg)
+        try:
+            all_rows = core.read_all_rows(read_cfg)
+        except Exception as _re:
+            if isinstance(_re, core.CloudFileBusyError) or core.is_transient_fs_error(_re):
+                self._set_cloud_wait_tip(str(_re)[:160], "err")
+            raise
+        self._set_cloud_wait_tip("")
         if trigger == "auto":
             self.cfg["_resolved_sheet"] = read_cfg.get("_resolved_sheet", "")
             self.cfg["_sheet_hit"] = read_cfg.get("_sheet_hit", True)
@@ -3374,6 +3437,8 @@ class AssistantApp:
         try:
             snap_cfg = dict(self.cfg)
             p = self.path_var.get().strip()
+            if p and core.is_part_path(p):
+                p = core.formal_source_path(p)
             if p and os.path.exists(p):
                 snap_cfg["excel_path"] = p
             snap_cfg["sheet_name"] = self.sheet_var.get().strip()
@@ -3660,12 +3725,17 @@ class AssistantApp:
 
     # ---------- 清单读取 ----------
     def _log_source(self):
-        """准备/复用 E 盘本地临时副本并记录数据源信息（仅读盘触发时调用）。"""
+        """准备/复用 E 盘本地临时副本并记录数据源信息（仅读盘触发时调用）。
+        云盘文件被 WPS/同步进程占用或仍在下载（.part）时：等待 2 秒重试最多 5 次，
+        期间状态栏提示「等待云盘下载完成」；数据源只显示正式文件名，不显示 .part。"""
         try:
             # 先按源文件修改时间+大小准备/复用 E 盘本地副本，再一次解析本地副本
-            copy_path = core.prepare_local_copy(self.cfg)
+            cfg_copy = dict(self.cfg)
+            cfg_copy["_wait_status_cb"] = lambda msg: self._set_cloud_wait_tip(msg, "warn")
+            copy_path = core.prepare_local_copy(cfg_copy)
+            self._set_cloud_wait_tip("")
             meta = core.local_copy_status(self.cfg)
-            src = meta.get("source_path") or ""
+            src = core.formal_source_path(meta.get("source_path") or "")
             reused = bool(meta.get("reused"))
             copy_txt = ("复用 E 盘本地副本（源文件修改时间+大小未变化，未重复复制）"
                         if reused else "已按源文件修改时间+大小复制到 E 盘本地副本")
@@ -3724,8 +3794,11 @@ class AssistantApp:
             d = self.direction.get()
             self.rows = self._filter_rows_by_direction(d)
         except Exception as e:
+            # 超过重试次数明确报错：只写日志 + 状态栏红字提示，绝不弹阻塞式错误框卡住界面
+            busy = isinstance(e, core.CloudFileBusyError) or core.is_transient_fs_error(e)
             self._log(f"读表失败: {e}")
-            messagebox.showerror("错误", f"读表失败:\n{e}")
+            self._set_cloud_wait_tip(
+                ("等待云盘下载完成失败：" if busy else "读表失败：") + str(e).replace("\n", " ")[:140], "err")
             return
         self._ensure_poc_stock()
         self._backfill_supplier()
@@ -6311,6 +6384,7 @@ class AssistantApp:
 
     def _begin_run_session(self):
         self._float_run_started = time.time()
+        self._float_starting = False
         if getattr(self, "run_control", None) is not None:
             self.run_control.begin_session()
 
@@ -7141,7 +7215,42 @@ class AssistantApp:
         messagebox.showinfo("完成", f"核对清单已导出:\n{path}")
 
     # ---------- 录入 ----------
-    def start_run(self):
+    def start_run(self, via="ui", action=None, opts=None):
+        """『开始录入』主流程。
+        - via="ui"    主界面按钮（选项/确认框直接读界面控件并弹窗）；
+        - via="float" 浮窗 command.json（action=start 正式 / start_rehearsal 预演）：由桥接线程直接调用，
+          不依赖主界面消息循环；确认框已在浮窗弹出（写明正式/预演、条数件数），主流程与主界面完全相同
+          （品牌/已录过滤 → 入库类比对 POC 已录 → 台账二次去重 → 断点 → 起录入线程），不允许另写一套。
+          正式模式默认保存草稿、不自动审核；预演只填不存。
+        """
+        _from_float = (via == "float")
+        _o = dict(opts or {}) if _from_float else {}
+        _act = str(action or ("start" if not _from_float else "start")).lower()
+
+        def _say(title, text, kind="info"):
+            if _from_float:
+                self._log(f"[浮窗启动] {title}：{str(text).replace(chr(10), ' ')}")
+                self._float_notice(f"{title}：{text}")
+            else:
+                getattr(messagebox, f"show{kind}")(title, text)
+
+        def _ask(title, text):
+            # 浮窗入口：确认框已在浮窗点按钮时弹出（写明正式/预演、条数件数），这里按已确认继续并留日志
+            if _from_float:
+                self._log(f"[浮窗启动] 已确认「{title}」：{str(text).replace(chr(10), ' ')}")
+                return True
+            return bool(messagebox.askyesno(title, text))
+
+        def _ui_run(fn):
+            """浮窗入口从后台线程调 start_run：界面刷新一律抛回主线程（不阻塞启动流程）。"""
+            if _from_float and threading.current_thread() is not threading.main_thread():
+                try:
+                    self.root.after(0, fn)
+                except Exception:
+                    pass
+            else:
+                fn()
+
         retry_rows = getattr(self, "_pending_retry_rows", None)
         self._pending_retry_rows = None
         try:
@@ -7149,19 +7258,36 @@ class AssistantApp:
         except Exception:
             pass
         if not self.rows:
-            messagebox.showinfo("提示", "请先读取清单")
+            _say("提示", "请先读取清单")
             return
-        title = self.record_dir.get()
-        key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
+        if _from_float:
+            title = str(_o.get("title") or (getattr(self, "_float_opts", {}) or {}).get("title") or "")
+            if not title:
+                try:
+                    title = self.record_dir.get()
+                except Exception:
+                    title = ""
+            key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
+            if _o.get("key") and _o.get("kinds"):
+                key, kinds = str(_o.get("key")), tuple(_o.get("kinds") or kinds)
+        else:
+            title = self.record_dir.get()
+            key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
         # 方向切换加载中禁止开始录入；POC 列表页就绪改为在真正开始录入/比对时由对应流程现场检测（切换方向不再碰 POC）
-        if getattr(self, "_dir_switching", False):
-            messagebox.showinfo("正在加载本地清单", "方向切换/本地清单加载尚未完成，请稍候再开始录入。")
+        if getattr(self, "_dir_switching", False) or (_from_float and _o.get("dir_switching")):
+            _say("正在加载本地清单", "方向切换/本地清单加载尚未完成，请稍候再开始录入。")
             return
         limit = 0
-        try:
-            limit = int(self.limit_var.get() or 0)
-        except ValueError:
-            limit = 0
+        if _from_float:
+            try:
+                limit = int(_o.get("limit") or 0)
+            except Exception:
+                limit = 0
+        else:
+            try:
+                limit = int(self.limit_var.get() or 0)
+            except ValueError:
+                limit = 0
 
         # 按下拉选的类型，从已读清单里挑对应行；『只重跑失败条目』时只保留那几条失败行
         use_rows = [x for x in self.rows if x.get("kind") in kinds]
@@ -7175,7 +7301,7 @@ class AssistantApp:
             _ids = {id(x) for x in retry_rows}
             use_rows = [x for x in self.rows if id(x) in _ids]
             if not use_rows:
-                messagebox.showinfo("提示", "失败条目已不在当前清单中（报表可能已刷新），请先重新读取清单。")
+                _say("提示", "失败条目已不在当前清单中（报表可能已刷新），请先重新读取清单。")
                 return
 
         # 入库类：录入前必须先核对 POC 已录明细（防重复建单）。
@@ -7185,7 +7311,7 @@ class AssistantApp:
             st = getattr(self, "poc_state", "")
             if st != "ok":
                 why = (f"\n上次比对失败原因：{getattr(self, 'poc_fail_msg', '')}" if st == "fail" else "")
-                if not messagebox.askyesno(
+                if not _ask(
                         "先比对 POC 已录",
                         "入库类方向为避免重复录入，写入前必须先核对 POC 已录明细。"
                         f"{why}\n\n"
@@ -7195,13 +7321,24 @@ class AssistantApp:
                 self._log("[开始录入] 尚未完成 POC 比对，先连接 POC 比对已录明细，完成后自动继续录入…")
                 if retry_rows:
                     self._pending_retry_rows = retry_rows
-                self.annotate_poc_records(on_done=self.start_run)
+                if _from_float:
+                    # 比对完成后再从浮窗入口继续（on_done 里另起线程，避免占用主线程消息循环）
+                    def _cont():
+                        threading.Thread(
+                            target=lambda: self.start_run(
+                                via="float", action=_act,
+                                opts=dict(getattr(self, "_float_opts", {}) or {})),
+                            daemon=True).start()
+                    _ui_run(lambda on_done=_cont: self.annotate_poc_records(on_done=on_done))
+                else:
+                    self.annotate_poc_records(on_done=self.start_run)
                 return
 
         # 本地台账二次去重：同一天同一批号已经入过账的，直接标已录，不再建单
         try:
             import poc_ledger
-            tdate = self._target_date()
+            tdate = (str(_o.get("biz_date")) if (_from_float and _o.get("biz_date"))
+                     else self._target_date())
             booked = []
             for x in use_rows:
                 # 台账必须按方向查：采购入库/调拨入库单不能把同批号的领用出库行误判为“已录”
@@ -7228,7 +7365,7 @@ class AssistantApp:
                       "、".join(f"{x['batch_no']}" for x in already))
         use_rows = [x for x in use_rows if x.get("record_state") != "已录"]
         if not use_rows:
-            messagebox.showinfo("提示", "所选明细都已在 POC 录入，无需重复补录。")
+            _say("提示", "所选明细都已在 POC 录入，无需重复补录。")
             return
         if retry_rows:
             for x in use_rows:
@@ -7237,27 +7374,33 @@ class AssistantApp:
                 x["failure_detail"] = None
                 x["failure_screenshot"] = ""
             try:
-                self._render()
+                _ui_run(self._render)
             except Exception:
                 pass
 
         # 按类型分派：出库 / 采购入库 / 调拨入库 / 采购+调拨合并 各自一套写单流程
         if key not in ("outbound", "inbound_purchase", "inbound_transfer", "inbound_mixed"):
-            messagebox.showinfo("流程未接入", f"「{title}」的 POC 写单流程尚未接入。")
+            _say("流程未接入", f"「{title}」的 POC 写单流程尚未接入。")
             return
 
         if limit > 0:
             use_rows = use_rows[:limit]
 
         # 空跑：未勾选「连接 POC 录入」，任何方向都只出清单，不碰 POC
-        if not self.apply_var.get():
-            messagebox.showinfo("空跑", "当前未勾选「连接 POC 录入」，只读取/导出清单，不操作 POC。")
+        _apply = True if _from_float else bool(self.apply_var.get())
+        if not _apply:
+            _say("空跑", "当前未勾选「连接 POC 录入」，只读取/导出清单，不操作 POC。")
             return
 
         # 录入模式：预演只填不保存（不保存/不审核/不生成单号）；正式模式默认只保存草稿、不自动审核
-        _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
-        _save_rt = False if _pv else bool(self.save_var.get())
-        _approve_rt = False if _pv else bool(self.approve_var.get() and self.save_var.get())
+        if _from_float:
+            _pv = (_act == "start_rehearsal")
+            _save_rt = (not _pv)          # 正式模式默认保存草稿
+            _approve_rt = False           # 正式模式不自动审核
+        else:
+            _pv = bool(getattr(self, "preview_var", None) and self.preview_var.get())
+            _save_rt = False if _pv else bool(self.save_var.get())
+            _approve_rt = False if _pv else bool(self.approve_var.get() and self.save_var.get())
 
         # 采购入库：POC 一张单只能挂一个供应商，按供应商分组，每组开一张单
         groups = None
@@ -7288,8 +7431,8 @@ class AssistantApp:
             tip += (f"录入模式={'预演模式（只填不保存，不点保存/审核/不生成单号）' if _pv else '正式模式'}，"
                     f"保存草稿={_save_rt}，审核={_approve_rt}。\n是否继续？")
             if not groups and not transfer_rows:
-                messagebox.showinfo("提示", "这些行都取不到供应商，没法定供应商开单。\n"
-                                            "请先在映射表里配上品牌→供应商再试。")
+                _say("提示", "这些行都取不到供应商，没法定供应商开单。"
+                             "请先在映射表里配上品牌→供应商再试。")
                 return
         else:
             tip = (f"即将连接 POC 录入「{title}」{len(use_rows)} 条明细。\n"
@@ -7298,29 +7441,35 @@ class AssistantApp:
         if getattr(self, "_auto_retry_confirm", False):
             self._auto_retry_confirm = False
             self._log(f"[只重跑失败条目] 自动确认：仅重跑 {len(use_rows)} 条（重跑前已查台账/POC，已入不重复开单）")
-        elif not messagebox.askyesno("确认", tip):
+        elif not _ask("确认", tip):
             return
 
-        self.run_btn.configure(state="disabled")
-        target_date = self._target_date()
+        _ui_run(lambda: self.run_btn.configure(state="disabled"))
+        if _from_float and _o.get("biz_date"):
+            target_date = str(_o.get("biz_date"))
+        else:
+            target_date = self._target_date()
         self._last_run_key = key
         self._last_run_title = title
         self._last_run_date = target_date
         self._log(f"本次业务日期（按界面所选页签）：{target_date}")
-        self._log(f"[录入模式] {'预演模式（只填不保存）' if _pv else '正式模式（默认保存草稿并勾选审核）'}")
+        if _from_float:
+            self._log(f"[浮窗启动] 已下发 action={_act}：{'预演模式（只填不保存）' if _pv else '正式模式（默认保存草稿、不自动审核）'}；"
+                      f"共 {len(use_rows)} 条；与主界面『开始录入』走同一套主流程（查重/POC 比对/预检/断点）")
+        self._log(f"[录入模式] {'预演模式（只填不保存）' if _pv else '正式模式（默认保存草稿，不自动审核）'}")
         # 断点续跑：点「开始录入」先把每条拆成独立任务（批号/动作/件数/重量/仓库/日期）原子写入进度文件
         try:
             if self._resume_mod is not None and not _pv:
                 _pa = self._resume_mod.TaskProgress().active()
                 if _pa:
                     _sm = self._resume_mod.TaskProgress().summary(_pa)
-                    if not messagebox.askyesno(
+                    if not _ask(
                             "覆盖未完成进度",
                             f"检测到上次任务「{_pa.get('title') or _pa.get('flow')}」尚未完成：\n"
                             f"已完成 {_sm['done']} 条 / 共 {_sm['total']} 条。\n\n"
                             "现在重新开始会覆盖上次未完成的进度（上次已完成记录保留在旧备份 .bak）。\n"
                             "如需接着上次继续，请取消并在重启助手时选择『从断点继续』。\n\n确认覆盖并重新开始？"):
-                        self.run_btn.configure(state="normal")
+                        _ui_run(lambda: self.run_btn.configure(state="normal"))
                         return
         except Exception:
             pass
@@ -7352,8 +7501,8 @@ class AssistantApp:
                               warehouse=wh, date=target_date,
                               extra={"record_title": title,
                                      "preview_mode": _pv,
-                                     "save": bool(self.save_var.get()) and not _pv,
-                                     "approve": bool(self.approve_var.get() and self.save_var.get() and not _pv)},
+                                     "save": bool(_save_rt) and not _pv,
+                                     "approve": False if _from_float else bool(self.approve_var.get() and self.save_var.get() and not _pv)},
                               action_fn=action_fn)
                 for task, orig in zip(tp.data["tasks"], all_task_rows):
                     orig["_task_id"] = task["id"]
@@ -9080,14 +9229,19 @@ class AssistantApp:
         try:
             ipc.ensure_dir()
             ipc.clear_stop_flag()
+            ipc.clear_command()
             self._today_stats = ipc.load_daily_stats()
         except Exception:
             pass
         try:
+            self._float_opts = dict(getattr(self, "_float_opts", None) or {})
+            self._float_starting = False
+            self._float_last_notice = None
             self._float_bridge = ipc.FloatBridge(
                 log=self._log,
                 state_provider=self._float_state,
                 on_stop_flag=self._float_on_stop_flag,
+                on_command=self._float_on_command,
                 handlers={
                     "calibrate_window": self._float_calibrate_window,
                     "reconnect_poc": self._float_reconnect_poc,
@@ -9184,6 +9338,65 @@ class AssistantApp:
             pass
 
     # ---------------- state.json 提供者（桥接线程每 ≤1s 调用，禁止读 tk 变量） ----------------
+    def _float_refresh_opts(self):
+        """主线程：把浮窗『开始录入』要用的界面选项 + 待录条数/件数快照成纯字典。
+        桥接线程/浮窗启动线程只读这个字典，不碰 Tk 变量（主界面假死也能用）。"""
+        try:
+            title = self.record_dir.get()
+            key, kinds = RECORD_TYPES.get(title, ("outbound", ("领用", "转出")))
+            limit = 0
+            try:
+                limit = int(self.limit_var.get() or 0)
+            except Exception:
+                limit = 0
+            rows = [x for x in (self.rows or []) if x.get("kind") in kinds]
+            rows = [x for x in rows
+                    if x.get("brand_state") not in ("品牌待确认", "不入库-待确认", "不入库")
+                    and x.get("record_state") != "已录"]
+            if limit > 0:
+                rows = rows[:limit]
+            n = len(rows)
+            pcs = 0.0
+            for x in rows:
+                try:
+                    pcs += float(x.get("pieces") or 0)
+                except Exception:
+                    pass
+            ctx = dict(getattr(self, "_float_ctx", None) or {})
+            try:
+                ctx.setdefault("warehouse", self._task_warehouse())
+                ctx.setdefault("direction", core.DIRECTIONS.get(self.direction.get(), self.direction.get()))
+                ctx.setdefault("biz_date", self._target_date())
+            except Exception:
+                pass
+            self._float_ctx = ctx
+            self._float_opts = {
+                "title": title,
+                "key": key,
+                "kinds": list(kinds),
+                "limit": limit,
+                "dir_switching": bool(getattr(self, "_dir_switching", False)),
+                "pending_n": n,
+                "pending_pcs": round(pcs, 3),
+                "warehouse": str(ctx.get("warehouse") or ""),
+                "direction": str(ctx.get("direction") or ""),
+                "biz_date": str(ctx.get("biz_date") or ""),
+                "preview_ui": bool(getattr(self, "preview_var", None) and self.preview_var.get()),
+            }
+        except Exception:
+            pass
+
+    def _refresh_float_opts(self):
+        """兼容短名调用。"""
+        self._float_refresh_opts()
+
+    def _float_notice(self, text: str):
+        """给浮窗的即时提示（写入 state.json notice，浮窗日志区显示一行）。"""
+        try:
+            self._float_last_notice = {"text": str(text or ""), "ts": time.time()}
+        except Exception:
+            pass
+
     def _float_state(self):
         now = time.time()
         rc = getattr(self, "run_control", None)
@@ -9205,6 +9418,15 @@ class AssistantApp:
             except Exception:
                 total = done = 0
         stage = str(getattr(self, "_float_stage", "") or "")
+        # ---- 归一化阶段（浮窗按钮置灰用）：idle / running / paused / stopping ----
+        if state in ("idle", ""):
+            phase = "running" if getattr(self, "_float_starting", False) else "idle"
+        elif state in ("paused", "step", "pause_pending"):
+            phase = "paused"
+        elif state in ("stop_pending", "stopping", "stopped"):
+            phase = "stopping"
+        else:
+            phase = "running"
         # ---- 当前动作（大字） ----
         if state in ("idle", ""):
             action = "空闲 · 等待开始"
@@ -9284,21 +9506,32 @@ class AssistantApp:
             log_path = self._current_log_path()
         except Exception:
             log_path = ""
+        fopts = dict(getattr(self, "_float_opts", None) or {})
         return {
             "pid": os.getpid(),
             "app": "POC 出入库助手",
-            "version": getattr(self._float_ipc, "APP_VERSION", "2026.12.28"),
+            "version": getattr(self._float_ipc, "APP_VERSION", "2026.12.29"),
             "state": state,
+            "phase": phase,
             "action": action,
             "today": self._float_today_snapshot(),
             "poc": poc,
             "ctx": dict(self._float_ctx or {}),
+            "pending": {
+                "n": int(fopts.get("pending_n") or 0),
+                "pcs": float(fopts.get("pending_pcs") or 0.0),
+                "title": str(fopts.get("title") or ""),
+                "direction": str(fopts.get("direction") or ""),
+                "warehouse": str(fopts.get("warehouse") or ""),
+                "biz_date": str(fopts.get("biz_date") or ""),
+            },
             "lamps": {"watchdog": lamp_wd, "dedupe": lamp_dd, "datasource": lamp_ds},
             "speed": round(speed, 2),
             "elapsed_sec": elapsed,
             "cache_mb": round(float(getattr(self, "_cache_mb", 0.0) or 0.0), 2),
             "cache_limit_mb": float(getattr(self, "_cache_limit_mb", 500.0) or 500.0),
             "log_path": log_path,
+            "notice": dict(getattr(self, "_float_last_notice", None) or {}) or None,
         }
 
     def _float_today_snapshot(self):
@@ -9389,6 +9622,61 @@ class AssistantApp:
         except Exception:
             pass
         return False
+
+    # ---------------- command.json 统一命令回调（桥接线程；不依赖主界面消息循环） ----------------
+    def _float_on_command(self, action, cmd):
+        """浮窗 → 主程序统一控制命令：start/start_rehearsal/pause/resume/abort/stop_after_current。
+        桥接线程 0.2s 轮询读取（执行后由桥接删除 command.json）；主界面假死时同样有效。"""
+        rc = getattr(self, "run_control", None)
+        act = str(action or "").strip().lower()
+        if act in ("start", "start_rehearsal"):
+            if rc is not None and rc.is_active():
+                self._log("[浮窗] 收到开始命令，但当前已有任务在运行 → 忽略（禁止重复开始）")
+                self._float_notice("当前已有任务在运行，已忽略重复的开始命令")
+                return
+            if getattr(self, "_float_starting", False):
+                self._log("[浮窗] 收到开始命令，正在启动中 → 忽略重复命令")
+                return
+            self._log(f"[浮窗] 收到开始命令 action={act}（command.json）→ 走与主界面『开始录入』相同的主流程")
+            self._float_notice("")
+            threading.Thread(target=self._float_start_thread, args=(act,), daemon=True).start()
+        elif act == "pause":
+            ok = bool(rc is not None and rc.request_pause("浮窗暂停"))
+            self._log(f"[浮窗] 暂停命令（command.json）：{'已受理，下一个检查点生效（看门狗计时冻结）' if ok else '当前没有运行中的任务 → 已忽略'}")
+            if not ok:
+                self._float_notice("当前没有运行中的任务，暂停命令已忽略")
+        elif act == "resume":
+            ok = bool(rc is not None and rc.request_resume("浮窗继续"))
+            self._log(f"[浮窗] 继续命令（command.json）：{'已受理' if ok else '当前未处于暂停状态 → 已忽略'}")
+            if not ok:
+                self._float_notice("当前未处于暂停状态，继续命令已忽略")
+        elif act == "abort":
+            ok = bool(rc is not None and rc.request_stop("abort", reason="浮窗急停（command.json）",
+                                                        via="float_command"))
+            self._log(f"[浮窗] 急停命令（command.json）：{'已受理，下一个检查点立即停止并保留断点' if ok else '当前没有运行中的任务 → 已忽略'}")
+            if not ok:
+                self._float_notice("当前没有运行中的任务，急停命令已忽略")
+        elif act == "stop_after_current":
+            ok = bool(rc is not None and rc.request_stop("after_current", reason="浮窗：本单录完后停止",
+                                                        via="float_command"))
+            self._log(f"[浮窗] 本单录完后停止命令（command.json）：{'已受理' if ok else '当前没有运行中的任务 → 已忽略'}")
+            if not ok:
+                self._float_notice("当前没有运行中的任务，本单录完后停止已忽略")
+        else:
+            self._log(f"[浮窗] 未知控制命令 action={act}（已忽略）")
+
+    def _float_start_thread(self, action):
+        """浮窗发起的开始：在独立线程跑与主界面相同的主流程 start_run（不依赖主线程消息循环）。"""
+        self._float_starting = True
+        try:
+            time.sleep(0.05)
+            opts = dict(getattr(self, "_float_opts", None) or {})
+            self.start_run(via="float", action=action, opts=opts)
+        except Exception as e:
+            self._log(f"[浮窗启动] 启动失败：{type(e).__name__}: {e}")
+            self._float_notice(f"浮窗启动失败：{e}")
+        finally:
+            self._float_starting = False
 
     # ---------------- stop.flag 回调（桥接线程） ----------------
     def _float_on_stop_flag(self, mode, flag):
