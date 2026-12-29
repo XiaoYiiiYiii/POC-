@@ -3932,10 +3932,11 @@ class AssistantApp:
             self._log(f"[列表OCR] 保留核对截图保存失败：{type(e).__name__}: {e}")
             return ""
 
-    def _find_list_uia_row_by_batch(self, cl, batch_no):
-        """仅用于回退时定位列表行（找单号/详情按钮），不参与「已录」判定。"""
+    def _find_list_uia_row_by_batch(self, cl, batch_no, pieces=None, weight=None):
+        """仅用于回退时定位列表行（找单号/详情按钮/状态），不单独作为「已录」判定；
+        同批号多行时必须按件数+重量精确匹配到对应行。"""
         try:
-            r = cl.find_list_row_by_batch(batch_no)
+            r = cl.find_list_row_by_batch(batch_no, pieces=pieces, weight=weight)
             return r
         except Exception:
             return None
@@ -4038,12 +4039,38 @@ class AssistantApp:
                     d = str(d or "").strip()
                     return bool(d) and bool(lo.parse_doc_no(d, 1.0)[3])
 
+                _uia_cache = {"rows": None}
+
+                def _uia_visible_rows():
+                    """一次读取当前列表可见行的 UIA 数据，供多条存疑行复用（避免每行都重新遍历 UIA/翻页，省约 4 秒/行）。"""
+                    if _uia_cache["rows"] is None:
+                        try:
+                            _uia_cache["rows"] = cl._list_doc_rows() or []
+                        except Exception:
+                            _uia_cache["rows"] = []
+                    return _uia_cache["rows"]
+
                 def _resolve_doc(r):
-                    """OCR 单号非法时用 UIA 列表同批号且件数/重量一致的行校正，避免对幻影单号反复点详情。"""
+                    """OCR 单号/状态非法或存疑时，用 UIA 列表同批号且件数/重量完全一致的行校正；
+                    同批号多行（Z13 14件/27件、盛虹 50件/52件）必须按件数+重量选对应行，不能取第一条。"""
                     raw = str(r.get("doc_no") or "").strip()
+                    ur = None
+                    if r.get("batch"):
+                        wb = cl._norm_batch(r.get("batch"))
+                        cands = [u for u in _uia_visible_rows()
+                                 if cl._norm_batch(u.get("batch")) == wb]
+                        exact = [u for u in cands
+                                 if lo.qty_equal(r.get("pieces"), r.get("weight"),
+                                                 u.get("pieces"), u.get("weight"))]
+                        if exact:
+                            ur = exact[0]
+                        elif len(cands) == 1:
+                            ur = cands[0]
+                        else:
+                            ur = self._find_list_uia_row_by_batch(
+                                cl, r.get("batch"), pieces=r.get("pieces"), weight=r.get("weight"))
                     if _valid_doc(raw):
-                        return raw, None
-                    ur = self._find_list_uia_row_by_batch(cl, r.get("batch")) if r.get("batch") else None
+                        return raw, ur
                     if not ur:
                         return "", None
                     udoc = str(ur.get("doc_no") or "").strip()
@@ -4061,19 +4088,20 @@ class AssistantApp:
                     if dno:
                         if dno != raw_doc:
                             r["doc_no"] = dno
-                            self._log(f"[列表OCR] 单号 {raw_doc or '空'} 非法/疑似误识别 → 按UIA同批号行校正为 {dno}")
-                        # 仅“单号存疑”且 UIA 行件数/重量/状态都能对上：截图行已可信，不用点详情
-                        if (ur is not None and set(reasons) <= {"单号存疑"}
+                            self._log(f"[列表OCR] 单号 {raw_doc or '空'} 非法/疑似误识别 → 按UIA同批号+件数/重量行校正为 {dno}")
+                        # 仅“单号存疑/状态存疑”且 UIA 行件数/重量/状态都能对上：截图行已可信，不用点详情
+                        if (ur is not None and set(reasons) <= {"单号存疑", "状态存疑"}
                                 and lo.qty_equal(r.get("pieces"), r.get("weight"),
                                                  ur.get("pieces"), ur.get("weight"))
                                 and str(ur.get("status") or "").strip()):
-                            if not str(r.get("status") or "").strip():
-                                r["status"] = ur.get("status")
+                            ust = str(ur.get("status") or "").strip()
+                            if str(r.get("status") or "").strip() != ust:
+                                r["status"] = ust
                             r["fallback"] = False
                             r["fallback_reasons"] = []
                             r["uia_doc_fixed"] = True
-                            self._log(f"[列表OCR] 单据 {dno} 批号 {r.get('batch')}：单号已由UIA校正，"
-                                      f"件数/重量/状态一致，无需回退详情")
+                            self._log(f"[列表OCR] 单据 {dno} 批号 {r.get('batch')} 件数 {r.get('pieces')}："
+                                      f"单号/状态已由UIA同行校正（{ust}），件数/重量一致，无需回退详情")
                             continue
                         _add_fb(dno, "OCR存疑(" + ",".join(reasons) + ")")
                     else:
@@ -4116,7 +4144,8 @@ class AssistantApp:
                                 r["doc_no"] = d2
                         _add_fb(dno, f"数字不一致(OCR {r.get('pieces')}件/{r.get('weight')}kg)")
                     elif not page.get("page_ok"):
-                        ur = self._find_list_uia_row_by_batch(cl, x.get("batch_no"))
+                        ur = self._find_list_uia_row_by_batch(cl, x.get("batch_no"),
+                                                              pieces=x.get("pieces"), weight=x.get("weight"))
                         if ur and _valid_doc(ur.get("doc_no")):
                             _add_fb(ur.get("doc_no"), "整页校验未通过且OCR未匹配到该批号")
                 # ③ 整页校验未通过但逐行未定位出问题行：该页所有 OCR 行回退详情
@@ -10317,8 +10346,13 @@ class AssistantApp:
         try:
             u = self._capture_ui_run_opts()
             title, key, kinds, limit = u["title"], u["key"], u["kinds"], u["limit"]
-            rows = [x for x in (self.rows or []) if x.get("kind") in kinds]
-            rows = [x for x in rows
+            all_rows = [x for x in (self.rows or []) if x.get("kind") in kinds]
+            review_rows = [x for x in all_rows
+                           if x.get("record_state") == "待核对"
+                           and x.get("brand_state") not in ("品牌待确认", "不入库-待确认", "不入库")]
+            if limit > 0:
+                review_rows = review_rows[:limit]
+            rows = [x for x in all_rows
                     if x.get("brand_state") not in ("品牌待确认", "不入库-待确认", "不入库")
                     and not _ra.is_recorded_state(x.get("record_state")) and x.get("record_state") != "数量异常"
                     and x.get("record_state") != "待核对"]
@@ -10329,6 +10363,13 @@ class AssistantApp:
             for x in rows:
                 try:
                     pcs += float(x.get("pieces") or 0)
+                except Exception:
+                    pass
+            review_n = len(review_rows)
+            review_pcs = 0.0
+            for x in review_rows:
+                try:
+                    review_pcs += float(x.get("pieces") or 0)
                 except Exception:
                     pass
             ctx = dict(getattr(self, "_float_ctx", None) or {})
@@ -10344,6 +10385,8 @@ class AssistantApp:
                 "dir_switching": bool(getattr(self, "_dir_switching", False)),
                 "pending_n": n,
                 "pending_pcs": round(pcs, 3),
+                "pending_review_n": review_n,
+                "pending_review_pcs": round(review_pcs, 3),
                 "warehouse": str(ctx.get("warehouse") or ""),
                 "direction": str(ctx.get("direction") or ""),
                 "biz_date": str(ctx.get("biz_date") or ""),
@@ -10486,6 +10529,8 @@ class AssistantApp:
             "pending": {
                 "n": int(fopts.get("pending_n") or 0),
                 "pcs": float(fopts.get("pending_pcs") or 0.0),
+                "review_n": int(fopts.get("pending_review_n") or 0),
+                "review_pcs": float(fopts.get("pending_review_pcs") or 0.0),
                 "title": str(fopts.get("title") or ""),
                 "direction": str(fopts.get("direction") or ""),
                 "warehouse": str(fopts.get("warehouse") or ""),

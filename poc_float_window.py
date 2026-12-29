@@ -1401,8 +1401,17 @@ class FloatWindow:
             pcs = float(p.get("pcs") or 0)
         except Exception:
             pcs = 0.0
+        try:
+            review_n = int(p.get("review_n") or 0)
+        except Exception:
+            review_n = 0
+        try:
+            review_pcs = float(p.get("review_pcs") or 0)
+        except Exception:
+            review_pcs = 0.0
         return {
             "n": n, "pcs": pcs,
+            "review_n": review_n, "review_pcs": review_pcs,
             "title": str(p.get("title") or ""),
             "direction": str(p.get("direction") or ctx.get("direction") or ""),
             "warehouse": str(p.get("warehouse") or ctx.get("warehouse") or ""),
@@ -1449,7 +1458,10 @@ class FloatWindow:
                f"方向：{info['direction'] or '—'}\n"
                f"仓库：{info['warehouse'] or '—'}\n"
                f"业务日期：{info['biz_date'] or '—'}\n"
-               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n\n"
+               f"待录：{info['n']} 条 / {_fmt_pcs(info['pcs'])} 件\n"
+               + (f"待核对：{info['review_n']} 条 / {_fmt_pcs(info['review_pcs'])} 件（报表刚更新，点确认后先实时核对）\n"
+                  if info['review_n'] > 0 else "")
+               + "\n"
                "确认后助手会先强制实时查询 POC 当天全部单据，\n"
                "再弹出「新增/已存在跳过/待确认」确认框。\n确认开始吗？")
         if not self._confirm("开始录入（继承主界面选项）", tip):
@@ -1502,7 +1514,10 @@ class FloatWindow:
         info = self._pending_info()
         if ph == "idle":
             dshort = self._DIR_SHORT.get(info["direction"], (info["direction"] or "—")[:8])
-            txt = f"▶ 开始录入 · {dshort} {info['n']}条/{_fmt_pcs(info['pcs'])}件"
+            if info["n"] <= 0 and info.get("review_n", 0) > 0:
+                txt = f"▶ 开始录入 · {dshort} 待核对{info['review_n']}条"
+            else:
+                txt = f"▶ 开始录入 · {dshort} {info['n']}条/{_fmt_pcs(info['pcs'])}件"
             self._set_btn(self.btn_start, txt, GREEN, GREEN_D, "#FFFFFF", normal=True)
         elif ph == "running":
             self._set_btn(self.btn_start, "⏸ 暂停（F9）", BLUE, BLUE_D, "#FFFFFF", normal=True)

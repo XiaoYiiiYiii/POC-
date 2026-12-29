@@ -1062,13 +1062,18 @@ class PocClient:
         if existing is not None:
             try:
                 self._force_front(int(self.main.NativeWindowHandle), maximize=True)
-                time.sleep(0.15)
-                self._force_front(existing.NativeWindowHandle, maximize=False)
+                time.sleep(0.12)
+                activated = self._activate_mdi_child(existing)
+                try:
+                    self._force_front(existing.NativeWindowHandle, maximize=False)
+                except Exception:
+                    pass
                 time.sleep(0.2)
             except Exception:
-                pass
+                activated = False
             self._trusted_open_list = list_name
-            log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活复用（不关闭、不重开）")
+            log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活复用（不关闭、不重开）"
+                + ("；MDI 页签已切到最前" if activated else "；⚠ 未能确认切到最前，操作前会再次校验"))
             return existing
         if list_name in self.INBOUND_LIST_NAMES:
             try:
@@ -1103,9 +1108,11 @@ class PocClient:
                 others = [nm for _c, _h, nm in self._all_non_main_children()
                           if nm and nm != list_name and not self._is_list_window_title(nm)]
                 if existing is not None and not others:
-                    # 只有目标入库页还开着（其它列表/单据窗口已清掉），直接激活主窗复用，不必再 OCR 找入口
+                    # 只有目标入库页还开着（其它列表/单据窗口已清掉），直接激活复用，不必再 OCR 找入口
                     self._force_front(int(hwnd), maximize=True)
-                    time.sleep(0.25)
+                    time.sleep(0.2)
+                    self._activate_mdi_child(existing)
+                    time.sleep(0.1)
                     self._trusted_open_list = list_name
                     log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活（无需重新 OCR 点入口）")
                     return {"via": "existing", "score": 1.0, "x": 0, "y": 0, "rect": ()}
@@ -1140,6 +1147,8 @@ class PocClient:
                         if nm and nm != list_name and not self._is_list_window_title(nm)]
                 if not docs:
                     self._force_front(int(hwnd), maximize=True)
+                    time.sleep(0.12)
+                    self._activate_mdi_child(existing_now)
                     try:
                         self._force_front(existing_now.NativeWindowHandle, maximize=False)
                     except Exception:
@@ -2179,25 +2188,79 @@ class PocClient:
             pass
         return exact or partial
 
-    def _activate_mdi_child(self, child) -> bool:
-        """把已打开的 MDI 子窗切到前台（WM_MDIACTIVATE）。自绘页签栏 UIA 不暴露，
-        子窗被别的列表盖住时点击会落到别的页签上，必须先激活再操作。"""
+    def _mdi_child_is_front(self, child) -> bool:
+        """判断目标 MDI 子窗是否确实是 MDI 工作区里最前的列表页签（按 Z 序，不受豆包/助手窗口遮挡影响）。"""
         try:
+            import win32gui
+            import win32con
             hwnd = int(getattr(child, "NativeWindowHandle", 0) or 0)
             if not hwnd:
                 return False
-            import win32gui
-            main_h = int(self.main.NativeWindowHandle or 0)
-            mdi = []
-            win32gui.EnumChildWindows(
-                main_h,
-                lambda h, _: mdi.append(h) if "MDICLIENT" in (win32gui.GetClassName(h) or "").upper() else None,
-                None)
+            p = win32gui.GetParent(hwnd)
+            mdi = 0
+            for _ in range(4):
+                if not p:
+                    break
+                if "MDICLIENT" in (win32gui.GetClassName(p) or "").upper():
+                    mdi = p
+                    break
+                p = win32gui.GetParent(p)
             if not mdi:
                 return False
-            ctypes.windll.user32.SendMessageW(mdi[0], 0x0222, hwnd, 0)  # WM_MDIACTIVATE
-            time.sleep(0.6)
-            return True
+            h = win32gui.GetWindow(mdi, win32con.GW_CHILD)
+            while h:
+                if h == hwnd:
+                    return True
+                try:
+                    if win32gui.IsWindowVisible(h) and self._is_list_window_title(win32gui.GetWindowText(h)):
+                        return False
+                except Exception:
+                    pass
+                h = win32gui.GetWindow(h, win32con.GW_HWNDNEXT)
+            return False
+        except Exception:
+            return False
+
+    def _activate_mdi_child(self, child) -> bool:
+        """把已打开的 MDI 子窗切到前台（WM_MDIACTIVATE）。自绘页签栏 UIA 不暴露，
+        子窗被别的列表盖住时 PrintWindow 截图/点击会落到前台另一个列表上（串表），必须先真正切页签并校验。"""
+        try:
+            import win32gui
+            hwnd = int(getattr(child, "NativeWindowHandle", 0) or 0)
+            if not hwnd or not win32gui.IsWindow(hwnd):
+                return False
+            p = win32gui.GetParent(hwnd)
+            mdi = 0
+            for _ in range(4):
+                if not p:
+                    break
+                if "MDICLIENT" in (win32gui.GetClassName(p) or "").upper():
+                    mdi = p
+                    break
+                p = win32gui.GetParent(p)
+            if not mdi:
+                main_h = int(self.main.NativeWindowHandle or 0)
+                found = []
+                win32gui.EnumChildWindows(
+                    main_h,
+                    lambda h, _: found.append(h) if "MDICLIENT" in (win32gui.GetClassName(h) or "").upper() else None,
+                    None)
+                if not found:
+                    return False
+                mdi = found[0]
+            for _attempt in range(2):
+                if self._mdi_child_is_front(child):
+                    return True
+                res = ctypes.c_ulong(0)
+                # SMTO_ABORTIFHUNG=0x2，发送 WM_MDIACTIVATE(wParam=目标子窗)
+                ctypes.windll.user32.SendMessageTimeoutW(
+                    ctypes.c_void_p(int(mdi)), 0x0222, ctypes.c_void_p(int(hwnd)), 0,
+                    0x0002, 1500, ctypes.byref(res))
+                for _ in range(12):
+                    time.sleep(0.08)
+                    if self._mdi_child_is_front(child):
+                        return True
+            return self._mdi_child_is_front(child)
         except Exception:
             return False
 
@@ -5507,11 +5570,25 @@ class PocClient:
         try:
             self._force_front(self.main.NativeWindowHandle, maximize=True)
             time.sleep(0.12)
-            if int(getattr(child, "NativeWindowHandle", 0) or 0) != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
-                self._force_front(child.NativeWindowHandle, maximize=False)
+            child_h = int(getattr(child, "NativeWindowHandle", 0) or 0)
+            if child_h != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
+                # 必须真正把目标页签切到最前，否则 PrintWindow(child) 会截到叠在上面的另一个列表内容（串表）
+                activated = self._activate_mdi_child(child)
+                if not activated:
+                    try:
+                        self._force_front(child_h, maximize=False)
+                        time.sleep(0.3)
+                        activated = self._mdi_child_is_front(child)
+                    except Exception:
+                        activated = False
+                if not activated:
+                    res["error"] = (f"目标列表页签『{self.LIST_NAME}』未能切到最前"
+                                    "（当前前台是其它列表/窗口），已停止读取避免串表")
+                    return res
             time.sleep(0.25)
-        except Exception:
-            pass
+        except Exception as e:
+            res["error"] = f"激活列表页签失败: {type(e).__name__}: {e}"
+            return res
         parts = self._list_grid_parts(child)
         if not parts:
             res["error"] = "列表网格结构未取到（表头/数据区/合计栏缺失）"
@@ -5615,7 +5692,10 @@ class PocClient:
             total_count = 0
         q_problems = list(q.get("problems") or [])
         if top_t is not None and bot_t is not None and top_t != bot_t:
-            q_problems.append(f"顶部总计 {top_t} ≠ 底部记录总数 {bot_t}")
+            # 顶部“入库单共计：N张”OCR 易误读（例如 8 读成 6）；底部“记录 X of Y”与可见行数/合计行一致时，
+            # 以底部记录数+OCR行数+底部合计为准，不能因顶部误读把整页判失败拖入整页详情回读。
+            log(f"[列表OCR] 提示：顶部总计 {top_t} 与底部记录总数 {bot_t} 不一致，"
+                f"以底部记录总数 {bot_t}（与明细行/合计行交叉校验）为准")
         footer = self._list_footer_totals(parts, image=(screens[0][0] if screens else None), log=log)
         page = lo.summarize_page(merged, total_count, footer.get("pieces"), footer.get("weight"),
                                  query_problems=q_problems)
@@ -5718,8 +5798,9 @@ class PocClient:
                 break
         return None
 
-    def find_list_row_by_batch(self, batch, win=None, max_pages=30):
+    def find_list_row_by_batch(self, batch, win=None, max_pages=30, pieces=None, weight=None):
         """在列表 UIA 行里按批号定位行（仅用于回退时找到该行『详情』按钮/单号，不用于判定已录）。
+        同批号可能有多行（如 Z13 14件/27件）：传了 pieces/weight 时优先返回件数重量完全一致的那一行。
         找不到返回 None。"""
         want = self._norm_batch(batch)
         if not want:
@@ -5729,17 +5810,29 @@ class PocClient:
             self._list_scroll_to_top(win)
         except Exception:
             pass
+        want_p = self._to_float(pieces) if pieces is not None else None
+        want_w = self._to_float(weight) if weight is not None else None
+        first = None
         for _ in range(max_pages):
             try:
                 rows = self._list_doc_rows()
             except Exception:
                 rows = []
             for r in rows:
-                if self._norm_batch(r.get("batch")) == want:
-                    return r
+                if self._norm_batch(r.get("batch")) != want:
+                    continue
+                if want_p is not None:
+                    rp = self._to_float(r.get("pieces"))
+                    rw = self._to_float(r.get("weight"))
+                    w_ok = (want_w is None or rw is None
+                            or abs(rw - want_w) <= max(0.05, abs(want_w) * 1e-4))
+                    if rp is not None and abs(rp - want_p) < 0.01 and w_ok:
+                        return r
+                if first is None:
+                    first = r
             if not self._list_scroll_page_down(win):
                 break
-        return None
+        return first
 
     def read_existing_details(self, skip_navigate=False, only_docs=None):
         """只读遍历当前列表所有已有单据，回读明细行（不弃审、不保存）。
@@ -5752,17 +5845,18 @@ class PocClient:
             time.sleep(1.0)
         else:
             time.sleep(0.5)
-        _child = self._find_mdi_child(self.LIST_NAME) or self.main
-        if _child is not None:
-            # 从别的列表切过来时本页签可能在后台，不前置的话点击会落到前台另一张表上、开不了单据窗
-            try:
-                self._force_front(int(self.main.NativeWindowHandle), maximize=True)
-                time.sleep(0.15)
-                if int(getattr(_child, "NativeWindowHandle", 0) or 0) != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
-                    self._force_front(_child.NativeWindowHandle, maximize=False)
-            except Exception:
-                pass
-            time.sleep(0.4)
+        _child = self._find_mdi_child(self.LIST_NAME) or self._find_non_main_child(self.LIST_NAME)
+        if _child is None:
+            raise RuntimeError(f"找不到列表窗『{self.LIST_NAME}』，拒绝回读（避免读错页面）")
+        # 目标页签在后台时点击详情会落到前台另一张列表上：必须真正切到最前并校验，切不过去就报错停止
+        self._force_front(int(self.main.NativeWindowHandle), maximize=True)
+        time.sleep(0.15)
+        child_h = int(getattr(_child, "NativeWindowHandle", 0) or 0)
+        if child_h != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
+            if not self._activate_mdi_child(_child):
+                raise RuntimeError(f"目标列表页签『{self.LIST_NAME}』未能切到最前，拒绝回读/点击详情")
+            time.sleep(0.15)
+        time.sleep(0.4)
         only = None
         if only_docs is not None:
             only = [str(d).strip() for d in only_docs if str(d).strip()]
@@ -5959,11 +6053,12 @@ class PocInboundClient(PocClient):
         self.ensure_list_page(self.LIST_NAME, timeout=self.LIST_PAGE_READY_TIMEOUT,
                               retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=True,
                               log=self._ensure_log(), raise_on_fail=True)
-        child = self._find_mdi_child(self.LIST_NAME) or self.main
+        child = self._find_mdi_child(self.LIST_NAME) or self._find_non_main_child(self.LIST_NAME)
         if child is None:
             raise ListPageNotReadyError(f"POC 主窗口未就绪：入库列表页未就绪",
                                         info={"list_name": self.LIST_NAME, "ok": False, "reason": "主窗口未找到"})
-        self._force_front(child.NativeWindowHandle, maximize=False)
+        if not self._activate_mdi_child(child):
+            raise RuntimeError(f"目标列表页签『{self.LIST_NAME}』未能切到最前，无法新增单据")
         time.sleep(0.4)
 
         self.doc_hwnd = None
@@ -6763,7 +6858,7 @@ class PocInboundClient(PocClient):
     def _list_doc_rows(self, list_name=None) -> list:
         """枚举列表可视行，返回 [{row, doc_no, batch, pieces, weight, status, detail_rect}]。"""
         list_name = list_name or self.LIST_NAME
-        child = self._find_mdi_child(list_name) or self.main
+        child = self._find_mdi_child(list_name) or self._find_non_main_child(list_name)
         if child is None:
             return []
         raw = {}
@@ -6822,15 +6917,20 @@ class PocInboundClient(PocClient):
         """打开列表里已有入库单（默认今日第一张）；若已审核先弃审。返回命中行信息。
         页面已在列表时不再整页导航，直接定位该行；列表可视区没有时翻页按单号找。"""
         import pyautogui
-        _child = self._find_mdi_child(self.LIST_NAME)
+        _child = self._find_mdi_child(self.LIST_NAME) or self._find_non_main_child(self.LIST_NAME)
         if _child is None:
             self.navigate_to(self.LIST_NAME)
             time.sleep(0.8)
-            _child = self._find_mdi_child(self.LIST_NAME) or self.main
-        if _child is not None:
-            # 从别的列表切过来时本页签可能在后台，不前置的话点击会落到前台另一张表上、开不了单据窗
-            self._force_front(_child.NativeWindowHandle, maximize=False)
-            time.sleep(0.3)
+            _child = self._find_mdi_child(self.LIST_NAME) or self._find_non_main_child(self.LIST_NAME)
+        if _child is None:
+            raise RuntimeError(f"找不到列表窗『{self.LIST_NAME}』，无法打开已有单据")
+        # 必须真正切到目标 MDI 页签最前，否则点击『详情』会落到前台另一个列表上
+        self._force_front(int(self.main.NativeWindowHandle), maximize=True)
+        time.sleep(0.12)
+        if int(getattr(_child, "NativeWindowHandle", 0) or 0) != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
+            if not self._activate_mdi_child(_child):
+                raise RuntimeError(f"目标列表页签『{self.LIST_NAME}』未能切到最前，无法打开已有单据")
+        time.sleep(0.3)
         rows = self._list_doc_rows()
         if not rows:
             raise RuntimeError("列表里没有可打开的入库单")
@@ -7190,11 +7290,12 @@ class PocTransferClient(PocInboundClient):
         self.ensure_list_page(self.LIST_NAME, timeout=self.LIST_PAGE_READY_TIMEOUT,
                               retries=self.LIST_PAGE_READY_RETRIES, allow_reuse=True,
                               log=self._ensure_log(), raise_on_fail=True)
-        child = self._find_mdi_child(self.LIST_NAME) or self.main
+        child = self._find_mdi_child(self.LIST_NAME) or self._find_non_main_child(self.LIST_NAME)
         if child is None:
             raise ListPageNotReadyError(f"POC 主窗口未就绪：列表页未就绪",
                                         info={"list_name": self.LIST_NAME, "ok": False, "reason": "主窗口未找到"})
-        self._force_front(child.NativeWindowHandle, maximize=False)
+        if not self._activate_mdi_child(child):
+            raise RuntimeError(f"目标列表页签『{self.LIST_NAME}』未能切到最前，无法新增调拨单")
         time.sleep(0.4)
 
         add = self.full_cfg["anchors"]["list_add_btn"][self.LIST_NAME]

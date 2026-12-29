@@ -293,7 +293,9 @@ def parse_total_count(top_texts, bottom_texts=None):
         if m:
             bottom = int(m.group(2))
             break
-    total = top if top is not None else bottom
+    # 底部记录总数来自网格 Footer（与当前可见明细行一一对应），比顶部『入库单共计：N张』的 OCR 更可靠；
+    # 顶部仅作辅助/日志提示，底部有值时一律优先用底部。
+    total = bottom if bottom is not None else top
     return total, top, bottom, " | ".join([str(x) for x in (top_texts or []) + (bottom_texts or [])])
 
 
