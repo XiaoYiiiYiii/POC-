@@ -32,6 +32,7 @@ LOG_ROOT = LOG_DIR
 SHOT_ROOT = os.path.join(CACHE_ROOT, "screenshots")
 SUCCESS_SUBDIR = "success"
 FAIL_SUBDIR = "fail"
+VERIFY_SUBDIR = "verify"   # 开启「保留核对截图」时保存的列表核对截图（7天，随清理缓存删除）
 ARCHIVE_ROOT = os.path.join(CACHE_ROOT, "archive")
 ARCHIVE_DIRNAME = "archive"  # 兼容旧引用（logs/archive）；新归档统一放 ARCHIVE_ROOT
 RUN_STATE_FILE = os.path.join(CACHE_ROOT, "current_run.json")
@@ -42,6 +43,7 @@ DEFAULT_RETENTION = {
     "log_retention_days": 30,
     "shot_retention_days": 7,       # 成功截屏（保留更短）
     "fail_shot_retention_days": 30,  # 失败截屏（留更久）
+    "verify_shot_retention_days": 7,  # 核对截图（设置开启时才保存，保留7天）
     "keep_recent_runs": 0,          # 0 = 不按运行次数限制；>0 只保留最近 N 次运行的记录
     "auto_archive_before_delete": True,
     "cache_limit_mb": 500,
@@ -138,6 +140,11 @@ def fail_dir(day: str = None, run_id: str = None, shot_root: str = None) -> str:
     return os.path.join(root, FAIL_SUBDIR, day or _date_str(), run_id or current_run_id(create=True) or "ad_hoc")
 
 
+def verify_dir(day: str = None, run_id: str = None, shot_root: str = None) -> str:
+    root = shot_root or SHOT_ROOT
+    return os.path.join(root, VERIFY_SUBDIR, day or _date_str(), run_id or current_run_id(create=True) or "ad_hoc")
+
+
 def _safe_name(text: str, max_len: int = 40) -> str:
     s = str(text or "").strip().replace("\n", " ").replace("\r", " ")
     s = re.sub(r'[\\/:*?"<>|\s]+', "_", s).strip("_")
@@ -193,6 +200,49 @@ def capture_success_shot(region=None, tag: str = "", batch: str = "", poc_hwnd=N
     if im is None:
         return ""
     return save_success_shot(im, batch=batch, tag=tag, run_id=run_id, shot_root=shot_root)
+
+
+def save_failure_image(image, batch: str = "", reason: str = "", log_dir: str = None,
+                       prefix: str = "失败截图", run_id: str = None, shot_root: str = None) -> str:
+    """把已经在内存里的截图直接存进错误包（失败/存疑截图，保留30天）；不重新截屏。"""
+    if image is None:
+        return ""
+    day = _date_str()
+    d = fail_dir(day, run_id, shot_root)
+    _ensure_dir(d)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    parts = [prefix or "失败截图", ts]
+    if batch:
+        parts.append(_safe_name(batch, 24))
+    parts.append(_safe_name(reason or "未知原因", 48))
+    path = os.path.join(d, "_".join(parts) + ".png")
+    try:
+        image.save(path)
+        return path
+    except Exception:
+        return ""
+
+
+def save_verify_shot(image, list_name: str = "", tag: str = "", run_id: str = None,
+                     shot_root: str = None) -> str:
+    """设置开启「保留核对截图」时保存列表核对截图到 screenshots/verify（保留7天，随清理缓存删除）。"""
+    if image is None:
+        return ""
+    day = _date_str()
+    d = verify_dir(day, run_id, shot_root)
+    _ensure_dir(d)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    parts = ["核对截图", ts]
+    if list_name:
+        parts.append(_safe_name(list_name, 24))
+    if tag:
+        parts.append(_safe_name(tag, 36))
+    path = os.path.join(d, "_".join(parts) + ".png")
+    try:
+        image.save(path)
+        return path
+    except Exception:
+        return ""
 
 
 def capture_failure_shot(batch: str = "", reason: str = "", log_dir: str = None,
@@ -321,7 +371,7 @@ def list_log_files(log_root: str = None):
 def list_shot_files(shot_root: str = None, kind: str = None):
     root = shot_root or SHOT_ROOT
     files = _walk_files(root, IMG_EXT)
-    if kind in (SUCCESS_SUBDIR, FAIL_SUBDIR):
+    if kind in (SUCCESS_SUBDIR, FAIL_SUBDIR, VERIFY_SUBDIR):
         files = [f for f in files if os.sep + kind + os.sep in f["path"]]
     return files
 
@@ -339,10 +389,10 @@ def run_shot_files(run_id: str = None, shot_root: str = None, day: str = None):
     root = shot_root or SHOT_ROOT
     res = []
     days = [day] if day else sorted(
-        {d for kind in (SUCCESS_SUBDIR, FAIL_SUBDIR)
+        {d for kind in (SUCCESS_SUBDIR, FAIL_SUBDIR, VERIFY_SUBDIR)
          for d in (os.listdir(os.path.join(root, kind)) if os.path.isdir(os.path.join(root, kind)) else [])
          if _DATE_RE.match(d)})
-    for kind in (SUCCESS_SUBDIR, FAIL_SUBDIR):
+    for kind in (SUCCESS_SUBDIR, FAIL_SUBDIR, VERIFY_SUBDIR):
         for d in days:
             rdir = os.path.join(root, kind, d, rid)
             res.extend(_walk_files(rdir, IMG_EXT))
@@ -540,7 +590,7 @@ def _run_dirs(shot_root: str):
     """全部运行目录：[(run_id, path, latest_mtime, kind, date)]"""
     out = []
     seen = {}
-    for kind in (SUCCESS_SUBDIR, FAIL_SUBDIR):
+    for kind in (SUCCESS_SUBDIR, FAIL_SUBDIR, VERIFY_SUBDIR):
         kroot = os.path.join(shot_root, kind)
         for day, dpath in _day_dirs(kroot):
             for rid in os.listdir(dpath):
@@ -642,6 +692,12 @@ def auto_clean(settings: dict = None, now: float = None, shot_root: str = None, 
         if f["mtime"] < fail_cut:
             expired.append(f)
             reasons.append(("fail", f["path"]))
+    # 3b) 核对截图过期（设置开启时保存的列表核对截图，固定保留7天）
+    verify_cut = cutoff(cfg.get("verify_shot_retention_days", 7))
+    for f in list_shot_files(shot_root, VERIFY_SUBDIR):
+        if f["mtime"] < verify_cut:
+            expired.append(f)
+            reasons.append(("verify", f["path"]))
     # 4) 只保留最近 N 次运行
     keep_runs = int(cfg.get("keep_recent_runs") or 0)
     if keep_runs > 0:

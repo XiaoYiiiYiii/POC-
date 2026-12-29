@@ -5175,10 +5175,578 @@ class PocClient:
                     pass
         return None
 
-    def read_existing_details(self, skip_navigate=False):
+    # ==================== 列表截图 OCR 核对（主通道）+ 逐行详情回退 ====================
+    @staticmethod
+    def _uia_ctrl_str(c):
+        if c is None:
+            return ""
+        for fn in ("GetValuePattern", "GetLegacyIAccessiblePattern"):
+            try:
+                v = getattr(c, fn)().Value
+                if v not in (None, ""):
+                    return str(v).strip()
+            except Exception:
+                pass
+        try:
+            return str(c.Name or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _uia_find(root, pred, max_depth=10):
+        """深度优先查 UIA 树（跳过 DataItem/HeaderItem 子节点，速度优先）。"""
+        stack = [(root, 0)]
+        while stack:
+            x, d = stack.pop()
+            try:
+                if pred(x):
+                    return x
+                if d < max_depth and x.ControlTypeName not in ("DataItemControl", "HeaderItemControl"):
+                    kids = x.GetChildren()
+                    for ch in reversed(kids):
+                        stack.append((ch, d + 1))
+            except Exception:
+                continue
+        return None
+
+    def _list_child_window(self, list_name=None):
+        try:
+            child = self._find_mdi_child(list_name or self.LIST_NAME)
+        except Exception:
+            child = None
+        return child
+
+    def _list_grid_parts(self, win):
+        """读取列表网格几何（全部换算为相对窗口左上角的像素坐标）。
+        返回 {win_rect, header, data, footer, columns, footer_cells}；失败返回 None。"""
+        if win is None:
+            return None
+        try:
+            import win32gui
+            L, T, R, B = win32gui.GetWindowRect(win.NativeWindowHandle)
+        except Exception:
+            return None
+        grid = self._uia_find(win, lambda x: x.ControlTypeName == "TableControl"
+                              and (x.AutomationId or "") == "gridControlIn", max_depth=8)
+        if grid is None:
+            try:
+                grid = win.TableControl(searchDepth=8, AutomationId="gridControlIn")
+                if not grid.Exists(0.2):
+                    grid = None
+            except Exception:
+                grid = None
+        root = grid if grid is not None else win
+        hp = self._uia_find(root, lambda x: x.ControlTypeName == "CustomControl"
+                            and (x.Name or "").strip() == "表头面板", max_depth=6)
+        dp = self._uia_find(root, lambda x: x.ControlTypeName == "CustomControl"
+                            and (x.Name or "").strip() == "数据面板", max_depth=6)
+        fp = self._uia_find(root, lambda x: x.ControlTypeName == "CustomControl"
+                            and (x.Name or "").strip() == "Footer Panel", max_depth=6)
+        if fp is None or (hp is None and dp is None):
+            return None
+        try:
+            fr = fp.BoundingRectangle
+            footer_rect = (fr.left - L, fr.top - T, fr.right - L, fr.bottom - T)
+        except Exception:
+            footer_rect = None
+        header_rects = []
+        if hp is not None:
+            try:
+                for ch in hp.GetChildren():
+                    try:
+                        nm = (ch.Name or "").strip()
+                        r = ch.BoundingRectangle
+                        if nm and r and r.right > r.left:
+                            header_rects.append((nm, r.left - L, r.right - L))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        columns = __import__("poc_list_ocr").match_header_columns(header_rects)
+        # 数据区：数据面板矩形（剔除表头/合计栏）
+        data_rect = None
+        if dp is not None:
+            try:
+                dr = dp.BoundingRectangle
+                data_rect = (max(0, dr.left - L), max(0, dr.top - T), dr.right - L, dr.bottom - T)
+            except Exception:
+                data_rect = None
+        if data_rect is None and footer_rect:
+            hy = 197
+            data_rect = (0, min(hy + 22, footer_rect[1]), R - L, footer_rect[1])
+        footer_cells = {}
+        if fp is not None:
+            try:
+                for ch in fp.GetChildren():
+                    try:
+                        nm = (ch.Name or "").strip()
+                        if nm in ("件数", "重量"):
+                            r = ch.BoundingRectangle
+                            footer_cells[nm] = {
+                                "ctrl": ch,
+                                "rect": (r.left - L, r.top - T, r.right - L, r.bottom - T),
+                            }
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return {"win_rect": (L, T, R, B), "w": R - L, "h": B - T,
+                "header": header_rects, "data_rect": data_rect, "footer_rect": footer_rect,
+                "columns": columns, "footer_cells": footer_cells}
+
+    def read_list_query_conditions(self, win, expected_date="", expected_warehouse=""):
+        """确认列表查询条件：仓库、日期区间（SDate~EDate）、全部单据页签。返回 {ok, ...problems}。"""
+        problems = []
+        warehouse = start = end = ""
+        all_docs = False
+        try:
+            grp = self._uia_find(win, lambda x: x.ControlTypeName == "PaneControl"
+                                 and ((x.Name or "").strip() == "groupControl3"
+                                      or (x.AutomationId or "") == "groupControl3"), max_depth=6)
+            if grp is not None:
+                kids = []
+                try:
+                    kids = grp.GetChildren()
+                except Exception:
+                    pass
+                for ch in kids:
+                    try:
+                        t = ch.ControlTypeName
+                        nm = (ch.Name or "").strip()
+                        if (ch.AutomationId or "") == "tWare" or nm == "仓      库:":
+                            if (ch.AutomationId or "") == "tWare":
+                                warehouse = self._uia_ctrl_str(ch)
+                        if (ch.AutomationId or "") in ("SDate", "EDate"):
+                            v = self._uia_ctrl_str(ch)
+                            if (ch.AutomationId or "") == "SDate":
+                                start = v
+                            else:
+                                end = v
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # 页签：全部单据
+        try:
+            tab = self._uia_find(win, lambda x: x.ControlTypeName == "TabItemControl"
+                                 and (x.Name or "").strip() == "全部单据", max_depth=8)
+            pane = self._uia_find(win, lambda x: x.ControlTypeName == "PaneControl"
+                                  and (x.Name or "").strip() == "全部单据"
+                                  and (x.AutomationId or "") == "xtraTabPage1", max_depth=8)
+            if tab is not None:
+                try:
+                    all_docs = bool(tab.GetSelectionItemPattern().IsSelected)
+                except Exception:
+                    all_docs = pane is not None
+            else:
+                all_docs = pane is not None
+        except Exception:
+            all_docs = False
+        if not warehouse:
+            problems.append("仓库未选择")
+        elif expected_warehouse and warehouse.strip() != expected_warehouse.strip() \
+                and expected_warehouse.strip() not in warehouse and warehouse not in expected_warehouse:
+            problems.append(f"仓库={warehouse}，期望={expected_warehouse}")
+        if not start or not end:
+            problems.append("日期区间为空")
+        elif expected_date and (start[:10] != expected_date[:10] or end[:10] != expected_date[:10]):
+            problems.append(f"日期区间={start}~{end}，期望={expected_date}")
+        if not all_docs:
+            problems.append("未选中『全部单据』页签")
+        return {"ok": not problems, "warehouse": warehouse, "start": start, "end": end,
+                "all_docs": all_docs, "problems": problems}
+
+    def _list_row_signature(self, list_name=None):
+        try:
+            rows = self._list_doc_rows(list_name or self.LIST_NAME)
+            return tuple((str(r.get("doc_no") or ""), str(r.get("batch") or ""),
+                          r.get("pieces"), r.get("weight")) for r in rows)
+        except Exception:
+            return ()
+
+    def _list_scroll_btn(self, win, name):
+        """找列表网格滚动条上的『上一页/下一页/上一行/向下一行』按钮。"""
+        if win is None:
+            return None
+        grid = self._uia_find(win, lambda x: x.ControlTypeName == "TableControl"
+                              and (x.AutomationId or "") == "gridControlIn", max_depth=8)
+        if grid is None:
+            return None
+        found = []
+
+        def walk(x, d=0):
+            if d > 10 or found:
+                return
+            try:
+                if x.ControlTypeName == "ScrollBarControl":
+                    for k in x.GetChildren():
+                        try:
+                            if k.ControlTypeName == "ButtonControl" and (k.Name or "").strip() == name:
+                                r = k.BoundingRectangle
+                                if r and r.right > r.left and r.bottom > r.top:
+                                    found.append(k)
+                                    return
+                        except Exception:
+                            pass
+                if not found:
+                    for ch in x.GetChildren():
+                        walk(ch, d + 1)
+            except Exception:
+                pass
+        walk(grid)
+        return found[0] if found else None
+
+    def _list_scroll_click(self, win, action="down", wait=0.5):
+        """在列表网格上点滚动按钮翻一页（need POC 前台）。返回是否点击成功。"""
+        names = ("下一页", "向下一行") if action == "down" else ("上一页", "上一行")
+        import pyautogui
+        for nm in names:
+            b = self._list_scroll_btn(win, nm)
+            if b is None:
+                continue
+            try:
+                self._force_front(self.main.NativeWindowHandle, maximize=True)
+                time.sleep(0.12)
+                if int(getattr(win, "NativeWindowHandle", 0) or 0) != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
+                    self._force_front(win.NativeWindowHandle, maximize=False)
+                time.sleep(0.18)
+                r = b.BoundingRectangle
+                pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                time.sleep(wait)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _list_scroll_to_top(self, win, log=None, max_steps=40):
+        before_all = self._list_row_signature()
+        for _ in range(max_steps):
+            b = self._list_scroll_btn(win, "上一页") or self._list_scroll_btn(win, "上一行")
+            if b is None:
+                break
+            before = self._list_row_signature()
+            if not self._list_scroll_click(win, "up", wait=0.45):
+                break
+            after = self._list_row_signature()
+            if after == before:
+                # 首次点击可能因窗口刚激活落空，补点一次再判
+                if self._list_scroll_click(win, "up", wait=0.5):
+                    after2 = self._list_row_signature()
+                    if after2 != before:
+                        continue
+                if log:
+                    log(f"[列表OCR] 向上翻页无变化，已停在首屏")
+                break
+        return self._list_row_signature() == before_all or True
+
+    def _list_scroll_page_down(self, win):
+        before = self._list_row_signature()
+        for wait in (0.45, 0.6):
+            if self._list_scroll_click(win, "down", wait=wait) and self._list_row_signature() != before:
+                return True
+            self._list_scroll_click(win, "down", wait=wait)
+            if self._list_row_signature() != before:
+                return True
+        return False
+
+    def _list_footer_totals(self, parts, image=None, log=None):
+        """底部合计行件数/重量：优先 UIA 合计栏精确值，缺失时 OCR 合计栏单元格兜底。"""
+        import poc_list_ocr as lo
+        out = {"pieces": None, "weight": None, "source": ""}
+        src = []
+        for key, label in (("pieces", "件数"), ("weight", "重量")):
+            cell = (parts.get("footer_cells") or {}).get(label)
+            if not cell:
+                continue
+            v = self._uia_ctrl_str(cell.get("ctrl"))
+            try:
+                s = re.sub(r"[,\s，]", "", str(v or ""))
+                if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+                    out[key] = float(s)
+                    src.append(f"{label}=UIA")
+                    continue
+            except Exception:
+                pass
+            if image is not None:
+                try:
+                    texts = lo.ocr_strip(image, cell["rect"])
+                    for t, _c in texts:
+                        val, _cc, _corr, _note = lo.parse_number(t, 1.0)
+                        if val is not None:
+                            out[key] = val
+                            src.append(f"{label}=OCR")
+                            break
+                except Exception:
+                    pass
+        out["source"] = ",".join(src)
+        return out
+
+    def scan_list_ocr(self, expected_batches=None, expected_date="", expected_warehouse="",
+                      keep_screens=False, on_doubt_shot=None, on_keep_shot=None,
+                      run_id=None, log=None, skip_navigate=False):
+        """列表截图 OCR 主通道：确认查询条件 → 整页截图（超一屏逐屏滚）→ 按列 OCR →
+        去重合并 → 顶部总条数+底部合计行交叉校验。只做识别与校验，不点详情、不落盘成功截图。
+        返回 {ok, rows, page, meta, error}。"""
+        import poc_list_ocr as lo
+        import inspect
+        log = log or self._ensure_log()
+        res = {"ok": False, "rows": [], "page": {}, "meta": {}, "error": ""}
+        if not skip_navigate:
+            try:
+                self.navigate_to(self.LIST_NAME)
+                time.sleep(1.0)
+            except Exception as e:
+                res["error"] = f"打开列表失败: {e}"
+                return res
+        else:
+            time.sleep(0.4)
+        child = self._list_child_window()
+        if child is None:
+            res["error"] = f"找不到列表窗『{self.LIST_NAME}』"
+            return res
+        try:
+            self._force_front(self.main.NativeWindowHandle, maximize=True)
+            time.sleep(0.12)
+            if int(getattr(child, "NativeWindowHandle", 0) or 0) != int(getattr(self.main, "NativeWindowHandle", 0) or 0):
+                self._force_front(child.NativeWindowHandle, maximize=False)
+            time.sleep(0.25)
+        except Exception:
+            pass
+        parts = self._list_grid_parts(child)
+        if not parts:
+            res["error"] = "列表网格结构未取到（表头/数据区/合计栏缺失）"
+            return res
+        cols = parts.get("columns") or {}
+        missing_cols = [f for f in lo.REQUIRED_FIELDS if f not in cols]
+        if missing_cols:
+            res["error"] = f"表头缺少必要列：{','.join(missing_cols)}（已识别列={','.join(cols.keys())}）"
+            return res
+        q = self.read_list_query_conditions(child, expected_date=expected_date,
+                                            expected_warehouse=expected_warehouse)
+        meta = {"list_name": self.LIST_NAME, "query": q, "screens": 0,
+                "doubt_shots": [], "kept_shots": [], "ocr_error": ""}
+        res["meta"] = meta
+        log(f"[列表OCR] {self.LIST_NAME} 查询条件：仓库={q.get('warehouse') or '空'} "
+            f"日期={q.get('start') or '?'}~{q.get('end') or '?'} 全部单据={'是' if q.get('all_docs') else '否'}"
+            + (f" ⚠ {'；'.join(q['problems'])}" if q.get("problems") else " ✓"))
+        # 回到首屏，避免上次滚动位置导致漏行
+        try:
+            self._list_scroll_to_top(child, log=log)
+        except Exception:
+            pass
+        parts = self._list_grid_parts(child) or parts
+        cols = parts.get("columns") or cols
+        data_rect = parts.get("data_rect")
+        if not data_rect:
+            res["error"] = "数据区坐标缺失"
+            return res
+        W, H = parts["w"], parts["h"]
+        _, dy0, _, dy1 = data_rect
+        # 先截首屏读顶部总计/底部记录数
+        screens = []          # [(image, rows, err)]
+        merged = []
+        total_count = None
+        top_texts, bottom_texts = [], []
+        max_screens = 15
+        last_sig = None
+        try:
+            for si in range(max_screens):
+                try:
+                    im = lo.capture_window_image(child.NativeWindowHandle)
+                except Exception as e:
+                    meta["ocr_error"] = f"窗口截图失败: {type(e).__name__}: {e}"
+                    screens.append((None, [], meta["ocr_error"]))
+                    break
+                if si == 0:
+                    try:
+                        top_box = (0, max(0, dy0 - 108), min(W, 680), max(12, dy0 - 58))
+                        top_texts = [t for t, _c in lo.ocr_strip(im, top_box)]
+                    except Exception:
+                        top_texts = []
+                try:
+                    try:
+                        bot_box = (0, min(H - 4, (parts.get("footer_rect") or (0, dy1, 0, H))[3]),
+                                   min(W, 420), H)
+                        bottom_texts = [t for t, _c in lo.ocr_strip(im, bot_box)]
+                    except Exception:
+                        pass
+                    col_items = lo.ocr_column_strips(im, cols, dy0 + 2, dy1 - 2)
+                    rows_s = lo.group_rows(col_items, cols, known_batches=expected_batches,
+                                           expected_date=expected_date)
+                except Exception as e:
+                    meta["ocr_error"] = f"第{si + 1}屏 OCR 失败: {type(e).__name__}: {e}"
+                    screens.append((im, [], meta["ocr_error"]))
+                    break
+                prev_n = len(merged)
+                merged = lo.merge_screen_rows(merged, rows_s)
+                screens.append((im, rows_s, ""))
+                if len(screens) >= 2:
+                    # 释放前面已经确认无存疑的屏图像（保留到页级判定后统一释放也可以；多屏时省内存）
+                    pass
+                if si == 0:
+                    tc, _t, _b, _raw = lo.parse_total_count(top_texts, bottom_texts)
+                    # 首屏没读到总条数时保持 None，继续往下读底部『记录 X of Y』或翻页，绝不当作 0 行提前结束
+                    if tc is not None:
+                        total_count = tc
+                    if q.get("problems") and not q.get("ok"):
+                        # 查询条件不符时不翻页，避免读错范围；交给调用方整体回退详情
+                        break
+                if total_count is not None and len(merged) >= int(total_count):
+                    break
+                if total_count == 0:
+                    break
+                sig = self._list_row_signature()
+                if sig is not None and last_sig is not None and sig == last_sig:
+                    # 翻页后可见单据完全没变化：滚动已到底或失败，停止避免空转并交给整页校验兜底
+                    break
+                if not self._list_scroll_page_down(child):
+                    if len(merged) <= prev_n:
+                        break
+                last_sig = sig
+            meta["screens"] = len([s for s in screens if s[0] is not None])
+        except Exception as e:
+            meta["ocr_error"] = f"{type(e).__name__}: {e}"
+            res["error"] = meta["ocr_error"]
+        # 页级信息
+        total2, top_t, bot_t, raw_cnt = lo.parse_total_count(top_texts, bottom_texts)
+        if total_count is None:
+            total_count = total2
+        if total_count is None:
+            total_count = 0
+        q_problems = list(q.get("problems") or [])
+        if top_t is not None and bot_t is not None and top_t != bot_t:
+            q_problems.append(f"顶部总计 {top_t} ≠ 底部记录总数 {bot_t}")
+        footer = self._list_footer_totals(parts, image=(screens[0][0] if screens else None), log=log)
+        page = lo.summarize_page(merged, total_count, footer.get("pieces"), footer.get("weight"),
+                                 query_problems=q_problems)
+        page.update({"top_total": top_t, "bottom_total": bot_t, "count_text": raw_cnt,
+                     "footer_source": footer.get("source", ""), "query": q})
+        res["page"] = page
+        res["rows"] = merged
+        res["ok"] = not meta.get("ocr_error")
+        # 日志：纯文本结果（不含图片）
+        for r in merged:
+            if r.get("fallback"):
+                log(f"[列表OCR] 第{r.get('cy')}px行 {lo.row_brief(r)} → 回退详情（{','.join(r.get('fallback_reasons') or [])}）")
+        log(f"[列表OCR] {self.LIST_NAME} 共截图 {meta['screens']} 屏，识别 {len(merged)} 行；"
+            f"顶部总计={page.get('top_total')} 底部记录总数={page.get('bottom_total')}；"
+            f"底部合计 件数={footer.get('pieces')} 重量={footer.get('weight')}（{footer.get('source') or '未读到'}）")
+        if page.get("page_ok"):
+            log(f"[列表OCR] 整页交叉校验通过：行数 {page['row_count']}={page['total_count']}，"
+                f"合计件数 {page['sum_pieces']:g}={page['footer_pieces']}，"
+                f"合计重量 {page['sum_weight']:g}={page['footer_weight']}")
+        else:
+            log(f"[列表OCR] ⚠ 整页交叉校验未通过：{'；'.join(page.get('problems') or [])}")
+        # 截图处置：成功屏只在内存识别后销毁；存疑/识别失败屏落盘进错误包(30天)；开启开关才保留全部(7天)
+        try:
+            def _save_doubt(img, reason):
+                if img is None or not callable(on_doubt_shot):
+                    return
+                try:
+                    p = on_doubt_shot(img, reason)
+                    if p:
+                        meta["doubt_shots"].append(p)
+                except Exception:
+                    pass
+            bad_reason = ""
+            if meta.get("ocr_error"):
+                bad_reason = f"OCR识别失败_{meta['ocr_error'][:30]}"
+            elif page.get("problems"):
+                bad_reason = "整页校验未通过_" + "_".join(page.get("problems") or [])[:40]
+            if screens:
+                for idx_s, (im, rows_s, err_s) in enumerate(screens):
+                    if im is None:
+                        continue
+                    screen_bad = bool(err_s) or any(r.get("fallback") for r in rows_s)
+                    if screen_bad and not bad_reason:
+                        rs = [r for r in rows_s if r.get("fallback")]
+                        bad_reason = "行存疑_" + (rs[0].get("batch") or rs[0].get("doc_no") or "未知") + "_" + \
+                                    (",".join(rs[0].get("fallback_reasons") or [])[:40] or "识别存疑")
+                    if keep_screens and callable(on_keep_shot):
+                        try:
+                            p2 = on_keep_shot(im, f"{self.LIST_NAME}_第{idx_s + 1}屏")
+                            if p2:
+                                meta["kept_shots"].append(p2)
+                        except Exception:
+                            pass
+                # 存疑截图：有问题的屏；整页校验失败且没有具体问题行时保存全部屏（最多 3 屏）
+                doubt_saved = 0
+                for idx_s, (im, rows_s, err_s) in enumerate(screens):
+                    if im is None:
+                        continue
+                    screen_bad = bool(err_s) or any(r.get("fallback") for r in rows_s)
+                    need = screen_bad or (page.get("problems") and (not any(any(r.get("fallback") for r in s[1]) for s in screens)))
+                    if need and doubt_saved < 3:
+                        rr = next((r for r in rows_s if r.get("fallback")), None)
+                        rs_reason = bad_reason
+                        if rr:
+                            rs_reason = f"行存疑_{(rr.get('batch') or rr.get('doc_no') or '未知')}_{','.join(rr.get('fallback_reasons') or [])[:30]}"
+                        elif err_s:
+                            rs_reason = f"OCR识别失败_{err_s[:40]}"
+                        _save_doubt(im, f"{self.LIST_NAME}_第{idx_s + 1}屏_{rs_reason}")
+                        doubt_saved += 1
+        finally:
+            # 内存销毁（不落盘的截图仅保留在局部变量，这里显式清空）
+            try:
+                for im, _r, _e in screens:
+                    if im is not None:
+                        try:
+                            im.close()
+                        except Exception:
+                            pass
+                screens.clear()
+            except Exception:
+                pass
+        return res
+
+    def _find_list_row_by_doc(self, doc_no, win=None, max_pages=30):
+        """在列表里按单号定位行（必要时逐页翻找）；找到返回行 dict（含 detail_rect）。"""
+        doc_no = str(doc_no or "").strip()
+        if not doc_no:
+            return None
+        win = win or self._list_child_window()
+        try:
+            self._list_scroll_to_top(win)
+        except Exception:
+            pass
+        for i in range(max_pages):
+            rows = self._list_doc_rows()
+            hit = next((r for r in rows if str(r.get("doc_no") or "").strip() == doc_no), None)
+            if hit is not None:
+                return hit
+            if not self._list_scroll_page_down(win):
+                break
+        return None
+
+    def find_list_row_by_batch(self, batch, win=None, max_pages=30):
+        """在列表 UIA 行里按批号定位行（仅用于回退时找到该行『详情』按钮/单号，不用于判定已录）。
+        找不到返回 None。"""
+        want = self._norm_batch(batch)
+        if not want:
+            return None
+        win = win or self._list_child_window()
+        try:
+            self._list_scroll_to_top(win)
+        except Exception:
+            pass
+        for _ in range(max_pages):
+            try:
+                rows = self._list_doc_rows()
+            except Exception:
+                rows = []
+            for r in rows:
+                if self._norm_batch(r.get("batch")) == want:
+                    return r
+            if not self._list_scroll_page_down(win):
+                break
+        return None
+
+    def read_existing_details(self, skip_navigate=False, only_docs=None):
         """只读遍历当前列表所有已有单据，回读明细行（不弃审、不保存）。
         返回 [{batch, grade, pieces, weight, doc_no, supplier}]，供清单比对标记已录/新增。
-        skip_navigate=True：调用方刚导航并同步过业务日期，直接读当前页，避免再次切页把日期/焦点带偏。"""
+        skip_navigate=True：调用方刚导航并同步过业务日期，直接读当前页，避免再次切页把日期/焦点带偏。
+        only_docs：只回读指定单号（列表截图OCR回退的问题行），其余行不点详情；
+                   保留轮询等窗最长4秒、重试3次、漏单刷新补读一轮。"""
         if not skip_navigate:
             self.navigate_to(self.LIST_NAME)
             time.sleep(1.0)
@@ -5195,6 +5763,13 @@ class PocClient:
             except Exception:
                 pass
             time.sleep(0.4)
+        only = None
+        if only_docs is not None:
+            only = [str(d).strip() for d in only_docs if str(d).strip()]
+            if not only:
+                return []
+            log = self._ensure_log()
+            log(f"[回退明细] 仅对列表OCR存疑/对不上的 {len(set(only))} 张单回读详情：{'、'.join(dict.fromkeys(only))}")
         rows = self._list_doc_rows()
         details = []
         seen = set()
@@ -5215,13 +5790,36 @@ class PocClient:
                     "weight": self._to_float(cols.get("重量", {}).get("value")),
                     "doc_no": doc_no,
                     "supplier": str(r.get("supplier") or ""),
+                    "via": "详情兜底",
                 })
             if len(details) == n0:
                 log(f"[回读] 单据 {doc_no} 单据窗已打开但未读到明细行")
             self.close_doc()
             time.sleep(0.4)
 
-        for r in rows:
+        # 指定单号可能在其他滚动屏：按单号逐页查找，不整批回读
+        todo_rows = []
+        if only is not None:
+            try:
+                self._list_scroll_to_top(_child)
+            except Exception:
+                pass
+            found = {str(r.get("doc_no") or "").strip(): r for r in rows if str(r.get("doc_no") or "").strip()}
+            for doc_no in dict.fromkeys(only):
+                r = found.get(doc_no)
+                if r is None:
+                    r = self._find_list_row_by_doc(doc_no, win=_child)
+                    if r is not None:
+                        found[doc_no] = r
+                if r is not None and r.get("detail_rect") is not None:
+                    todo_rows.append(r)
+                else:
+                    log(f"[回读] 列表找不到单据 {doc_no} 的行/详情按钮，稍后刷新再找")
+                    missing.append(doc_no)
+        else:
+            todo_rows = rows
+
+        for r in todo_rows:
             doc_no = str(r.get("doc_no") or "").strip()
             if not doc_no or doc_no in seen:
                 continue
@@ -5248,11 +5846,20 @@ class PocClient:
             except Exception:
                 time.sleep(1.5)
             try:
+                self._list_scroll_to_top(_child)
+            except Exception:
+                pass
+            try:
                 rows2 = self._list_doc_rows()
             except Exception:
                 rows2 = []
             for doc_no in missing:
                 r2 = next((x for x in rows2 if str(x.get("doc_no") or "").strip() == doc_no), None)
+                if r2 is None:
+                    try:
+                        r2 = self._find_list_row_by_doc(doc_no, win=_child)
+                    except Exception:
+                        r2 = None
                 if r2 is None or r2.get("detail_rect") is None:
                     log(f"[回读] 补读找不到行/详情按钮：{doc_no}")
                     continue
