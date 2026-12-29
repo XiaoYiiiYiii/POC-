@@ -6308,7 +6308,7 @@ class PocInboundClient(PocClient):
         nb = self._norm(batch)
         out = []
         for r in self._list_doc_rows():
-            if nb and nb in self._norm(r.get("batch")):
+            if nb and nb == self._norm(r.get("batch")):
                 out.append(r)
         return out
 
@@ -6382,12 +6382,13 @@ class PocInboundClient(PocClient):
             bv = cols.get("批号")
             if bv is None:
                 continue
-            if nb in self._norm(bv["value"]):
-                gv = cols.get("等级", {}).get("value")
-                if grade and gv and not self._grade_eq(grade, gv):
-                    continue
-                target_rect = bv["rect"]
-                break
+            if nb != self._norm(bv["value"]):
+                continue
+            gv = cols.get("等级", {}).get("value")
+            if grade and gv and not self._grade_eq(grade, gv):
+                continue
+            target_rect = bv["rect"]
+            break
         if target_rect is None:
             self.close_doc()
             return {"ok": False, "doc_no": doc_no, "msg": "单据里没定位到该批号明细行"}
@@ -6400,7 +6401,7 @@ class PocInboundClient(PocClient):
         time.sleep(0.6)
 
         # 删后回读：批号应已消失
-        still = any(nb in self._norm(c.get("批号", {}).get("value") or "")
+        still = any(nb == self._norm(c.get("批号", {}).get("value") or "")
                     for c in self._detail_cells().values())
         if still:
             self.close_doc()
