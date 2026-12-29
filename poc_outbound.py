@@ -1099,23 +1099,27 @@ class PocClient:
             raise EntryLocateError("POC 主窗口未就绪，无法定位入口", info={"list_name": list_name, "ok": False})
         log = self._ensure_log()
 
-        # 入库目标列表：先关掉其它列表/查询窗口，避免多页签并存时被切到旧页/后台页签，
-# 也避免 UIA 树过大导致就绪探测变慢；目标页本身保留（可能刚同步过业务日期）。
+        # 入库目标列表：目标页已打开且无残留单据窗 → 直接激活复用，保留其它列表页签不关闭
+        # （多页签间用 MDI 激活切换即可；关闭再重开其它列表会白等 OCR 找入口 15~25 秒）。
+        # 只有目标页确实没打开（或残留单据窗）时，才清掉其它旧列表后再走入口定位打开目标。
         if list_name in self.INBOUND_LIST_NAMES:
             try:
-                self._close_inbound_lists(keep=list_name, log=log)
                 existing = self._find_non_main_child(list_name)
                 others = [nm for _c, _h, nm in self._all_non_main_children()
                           if nm and nm != list_name and not self._is_list_window_title(nm)]
                 if existing is not None and not others:
-                    # 只有目标入库页还开着（其它列表/单据窗口已清掉），直接激活复用，不必再 OCR 找入口
                     self._force_front(int(hwnd), maximize=True)
-                    time.sleep(0.2)
+                    time.sleep(0.12)
                     self._activate_mdi_child(existing)
-                    time.sleep(0.1)
+                    try:
+                        self._force_front(existing.NativeWindowHandle, maximize=False)
+                    except Exception:
+                        pass
+                    time.sleep(0.2)
                     self._trusted_open_list = list_name
-                    log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活（无需重新 OCR 点入口）")
+                    log(f"[页面切换] 目标页面={list_name} 已在工作区打开，直接激活复用（不关闭、不重开；其它页签保留）")
                     return {"via": "existing", "score": 1.0, "x": 0, "y": 0, "rect": ()}
+                self._close_inbound_lists(keep=list_name, log=log)
             except Exception:
                 pass
 

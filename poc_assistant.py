@@ -7886,9 +7886,9 @@ class AssistantApp:
                 # 没有待新增行：仅提示结果，不动手
                 _say("实时查重结果", confirm_text + "\n\n没有需要新增录入的行，本次不执行开单。")
                 return
-            if not self._run_confirm_dialog("确认开始录入（实时查重结果）", confirm_text, via=via):
-                self._log("[开始录入] 用户取消确认，未执行任何开单")
-                return
+            # 不再二次弹「确认开始录入」：用户点开始/确认时已经明确确认过，实时查重结果只写日志，直接执行
+            self._log(f"[开始录入] 已确认（不再二次弹窗）→ 直接执行新增 {counts['new']['count']} 条 / "
+                      f"{counts['new']['pieces']:g} 件")
             use_rows = list(selected_new)
         else:
             # 出库方向保持原有清单筛选（不使用 inbound 当天入库单据比对）
@@ -8575,11 +8575,23 @@ class AssistantApp:
         mkinds = sorted({str(x.get("kind") or "").strip().lower()
                          for x in manifest.get("rows", [])
                          if str(x.get("kind") or "").strip().lower() in ("purchase", "transfer")})
-        self._log("[录后核对] 保存/审核结束：重新读取 POC 当天列表，逐单核对单号/批号/件数/重量/单据状态…")
+        outcomes = []
+        for r in runners:
+            outcomes.extend(list(getattr(r, "outcomes", []) or []))
+        # 录后核对只回读本次真正动过的方向：本次只录了调拨，就不必再把采购列表整页 OCR 一遍；
+        # 另一个方向沿用开录前刚完成的实时查重明细，合并后刷新全部行状态（避免误把未重扫方向当新增）。
+        post_kinds = sorted({str((getattr(o, "row", None) or {}).get("kind") or "").strip().lower()
+                             for o in outcomes
+                             if str((getattr(o, "row", None) or {}).get("kind") or "").strip().lower()
+                             in ("purchase", "transfer")})
+        if not post_kinds:
+            post_kinds = list(mkinds)
+        self._log(f"[录后核对] 保存/审核结束：只重新读取本次动过的方向（{'、'.join(post_kinds) or '无'}）"
+                  "逐单核对单号/批号/件数/重量/单据状态，不再重复扫描未改动方向的整张列表…")
         post, post_ok = [], False
         try:
             try:
-                post = self._fetch_poc_details(date, only_kinds=(mkinds or None))
+                post = self._fetch_poc_details(date, only_kinds=(post_kinds or None))
             except TypeError:
                 # 兼容被替换成单参数签名的测试/封装
                 post = self._fetch_poc_details(date)
@@ -8588,6 +8600,14 @@ class AssistantApp:
             self._log(f"[录后核对] 读取 POC 最新列表异常：{type(e).__name__}: {e}")
             post_ok = False
         if post_ok:
+            scanned = set(post_kinds or [])
+            if mkinds and scanned and not set(mkinds).issubset(scanned):
+                prev = list(getattr(self, "poc_details", None) or [])
+                keep_other = [d for d in prev
+                              if str(d.get("kind") or "").strip().lower() not in scanned]
+                if keep_other:
+                    post = keep_other + list(post)
+                    self._log(f"[录后核对] 未改动方向沿用开录前实时明细 {len(keep_other)} 行并合并本次回读 {len(post) - len(keep_other)} 行")
             self.poc_details = post
             self._poc_details_date = date
             try:

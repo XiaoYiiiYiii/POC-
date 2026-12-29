@@ -3139,7 +3139,7 @@ class InboundV2:
 
             saved, doc_no = False, ""
             try:
-                self._call_quiet("提交明细编辑", self.commit_grid_edit)
+                # 每行 enter_row 末尾已提交网格编辑并回读复核；这里不再重复提交，省 1 秒/单
                 # 新增单保存前再校验一次单据日期，不一致禁止保存；并单沿用原单表头日期
                 if self.doc_date and not merge_no:
                     from poc_preflight import ensure_doc_date

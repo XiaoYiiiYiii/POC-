@@ -648,6 +648,14 @@ def ensure_doc_date(client, doc_hwnd, date_str, log=None, retries=2):
     ctrl = doc.Control(searchDepth=14, AutomationId="tDate")
     if not ctrl.Exists(0.5):
         raise RuntimeError("单据窗里找不到『日期』控件 tDate")
+    # 先读当前值：已是目标日期就不重写（保存前二次校验、当天新单默认日期等场景省去无谓写入等待）
+    try:
+        cur = read_pane_value(ctrl)
+        if parse_date(cur) == date_str:
+            log(f"    [单据日期] 当前 {cur!r} 已等于目标 {date_str}，无需重写")
+            return cur
+    except Exception:
+        pass
     got = ""
     for i in range(retries + 1):
         got = write_date_pane(client, ctrl, date_str)

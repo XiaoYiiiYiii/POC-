@@ -192,7 +192,14 @@ class TransferV2(InboundV2):
             if not self._wait_popup_closed(1.5):
                 pyautogui.press("enter")
                 self._wait_popup_closed(1.0)
+            # POC 回填字段可能略慢：轮询等待约 1.8 秒再判失败，避免立刻读空导致整轮参照重选
             last_got = self.read_id(aid)
+            if u.norm_name(last_got) != u.norm_name(picked):
+                for _ in range(10):
+                    self._sleep(0.18)
+                    last_got = self.read_id(aid)
+                    if u.norm_name(last_got) == u.norm_name(picked):
+                        break
             if u.norm_name(last_got) == u.norm_name(picked):
                 self.log(f"    [{label}] 选中「{picked}」→ 回读「{last_got}」→ 一致")
                 return last_got
@@ -279,12 +286,13 @@ class TransferV2(InboundV2):
         child = c._find_mdi_child(c.LIST_NAME)
         if child is None:
             raise RuntimeError(f"未打开『{c.LIST_NAME}』列表页")
-        c._force_front(child.NativeWindowHandle, maximize=False)
-        self._sleep(0.4)
+        if not c._activate_mdi_child(child):
+            raise RuntimeError(f"列表页签『{c.LIST_NAME}』未能切到最前，无法新增调拨单")
+        self._sleep(0.25)
         c.doc_hwnd = None
         for _ in range(3):
             c._click_btn_in(c._find_mdi_child(c.LIST_NAME) or child, "新增")
-            self._sleep(2.0)
+            # 轮询等单据窗出现（替代固定 sleep 2s，窗口一出来就继续）
             c.doc_hwnd = c._wait_win(c.DOC_TITLE, 4.0)
             if c.doc_hwnd:
                 break
@@ -417,7 +425,8 @@ class TransferV2(InboundV2):
             raise RuntimeError(f"确认后单据里找不到批号 {batch} 的明细行")
         self.log(f"  第{row_no + 1}行定位成功：批号「{batch}」等级「{grade}」，开始按列名写件数/重量")
 
-        self.verify_auto(row_no, item)
+        # 复用刚读到的明细单元格，避免再遍历一次整张网格 UIA
+        self.verify_auto(row_no, item, cols=cells.get(row_no))
         fixed_missing = core.is_fixed_missing_weight(item)
         self._fill_cell(row_no, "件数", item.get("pieces"), numeric=True)
         if fixed_missing:
@@ -444,9 +453,10 @@ class TransferV2(InboundV2):
         self.recheck_numbers(row_no, item)
         return True
 
-    def verify_auto(self, row_no, item):
+    def verify_auto(self, row_no, item, cols=None):
         """选存货后系统自动带出的类别/规格/等级/品牌/存货名称，与报表逐一比对。"""
-        cols = (self.c._detail_cells().get(row_no) or {})
+        if cols is None:
+            cols = (self.c._detail_cells().get(row_no) or {})
         problems = []
 
         def val(col):
@@ -754,8 +764,8 @@ class TransferV2(InboundV2):
 
             saved, doc_no = False, ""
             try:
-                self._call_quiet("提交明细编辑", self.commit_grid_edit)
-                # 保存前再写一次并校验日期，不一致禁止保存
+                # 每行 enter_row 末尾已提交网格编辑并回读复核；这里不再重复提交，省 1 秒/单
+                # 保存前再校验日期（已是目标日期则 ensure_doc_date 只读不写；不一致禁止保存）
                 if self.doc_date:
                     from poc_preflight import ensure_doc_date
                     self._call_quiet("写单据日期", ensure_doc_date,
