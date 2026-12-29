@@ -116,6 +116,14 @@ def resolve_brand_exact(raw: str, cfg: dict = None, extra_whitelist=None):
     for k, v in alias.items():
         if norm_brand_key(k) == key and str(v or "").strip():
             return str(v).strip(), "alias"
+    # 红字组是用户维护的明确归类规则（如 石化聚合物/恒逸高新/海宁恒逸 → 统一入恒逸稳）：
+    # 含配置关键词即确认归属恒逸，不弹窗、不猜字形；品牌原文保留，供应商由 supplier_for 统一映射。
+    red = (cfg or {}).get("red_group") or {}
+    for kw in red.get("keywords") or []:
+        k = norm_brand_key(kw)
+        if k and k in key:
+            sup = str(red.get("supplier") or "恒逸  稳").strip()
+            return str(raw or "").strip(), f"red_group:{sup}"
     return None, ""
 
 
@@ -1322,8 +1330,18 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
                     last_brand = _exact
                     last_brand_unknown = False
                     last_brand_row = r
-                    brand_source = "白名单"
-                    brand_change_reason = "白名单精确匹配" if _kind == "whitelist" else "白名单别名映射"
+                    if _kind == "whitelist":
+                        brand_source = "白名单"
+                        brand_change_reason = "白名单精确匹配"
+                    elif _kind == "alias":
+                        brand_source = "白名单"
+                        brand_change_reason = "白名单别名映射"
+                    elif str(_kind).startswith("red_group"):
+                        brand_source = "红字组"
+                        brand_change_reason = "红字组配置（用户维护关键词，统一入恒逸稳）"
+                    else:
+                        brand_source = "白名单"
+                        brand_change_reason = "白名单精确匹配"
                 else:
                     brand_unknown = True  # 未命中白名单的未知品牌，保留原文，待人工确认
                     last_brand = raw

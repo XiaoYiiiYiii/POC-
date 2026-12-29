@@ -4816,16 +4816,19 @@ class AssistantApp:
                     x["brand_unknown"] = False
                     x["brand_state"] = None
                     x["brand_inferred"] = False
-                    x["brand_source"] = "白名单"
-                    x["brand_change_reason"] = ("白名单精确匹配" if kind == "whitelist"
-                                                else "白名单别名映射")
+                    is_red = str(kind).startswith("red_group")
+                    x["brand_source"] = "红字组" if is_red else "白名单"
+                    x["brand_change_reason"] = (
+                        "白名单精确匹配" if kind == "whitelist"
+                        else ("红字组配置（用户维护关键词，统一入恒逸稳）"
+                              if is_red else "白名单别名映射"))
                     sup, pend = core.supplier_for(self.cfg, exact)
                     if sup:
                         x["supplier"] = sup
                         x["supplier_pending"] = pend
-                        x["supplier_src"] = "品牌白名单"
+                        x["supplier_src"] = "红字组配置" if is_red else "品牌白名单"
                     self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终「{exact}」 "
-                              f"原因={x['brand_change_reason']}（仅精确匹配；含POC历史品牌时不改写原文）")
+                              f"原因={x['brand_change_reason']}（供应商={x.get('supplier') or '待确认'}）")
                     continue
                 is_stop = bool(x.get("brand_stop")) or any(k and k in raw for k in stop_kws)
                 infer_b, infer_src, hist_cands = (None, "无历史", [])
@@ -4867,6 +4870,12 @@ class AssistantApp:
                 carry = f"（沿用行{x.get('brand_carried_from')}）" if x.get("brand_carried_from") else ""
                 self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终「{final or '空'}」 "
                           f"原因={reason_txt}{carry}")
+            elif x.get("brand_source") == "红字组":
+                reason_txt = x.get("brand_change_reason") or "红字组配置（用户维护关键词，统一入恒逸稳）"
+                x["brand_change_reason"] = reason_txt
+                if raw:
+                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw}」→ 最终「{final}」 "
+                              f"原因={reason_txt}（归属供应商={x.get('supplier') or '恒逸  稳'}，不弹窗不归并其他品牌）")
             elif x.get("brand_source") == "白名单":
                 reason_txt = x.get("brand_change_reason") or "白名单精确匹配"
                 if reason_txt not in ("白名单精确匹配", "白名单别名映射"):
@@ -4881,7 +4890,7 @@ class AssistantApp:
                     x["supplier"] = sup
                     x["supplier_pending"] = pend
                     if not x.get("supplier_src"):
-                        x["supplier_src"] = "品牌映射"
+                        x["supplier_src"] = ("红字组配置" if x.get("brand_source") == "红字组" else "品牌映射")
         self._brand_pending = [x for x in rows
                                if x.get("brand_state") in ("品牌待确认", "不入库-待确认")]
         if self._brand_pending and interactive:
