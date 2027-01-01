@@ -7852,6 +7852,8 @@ class AssistantApp:
         _from_float = (via == "float")
         _o = dict(opts or {})
         _act = str(action or "start").lower()
+        if not _o.get("_qty_updates_done"):
+            self._qty_updates_this_run = []
 
         def _say(title, text, kind="info"):
             if _from_float:
@@ -7978,8 +7980,87 @@ class AssistantApp:
             if brand_blocked:
                 self._log("[品牌] 以下行待确认/不入库，不自动开单（计入待确认）：" + "、".join(
                     f"行{x.get('row')} {x.get('batch_no')}" for x in brand_blocked))
-            # 数量异常：禁止重录；仍保留在清单里计入「待确认」
+            # 数量异常分两种：
+            # ① 同批号后续又来货（报表件数/重量大于 POC 原单）→ 自动按 弃审→改明细→保存→审核 更新原单；
+            # ② 报表变少/跨供应商等异常 → 仍禁止自动重录，保留待确认人工处理。
             exc_rows = [x for x in self.rows if x.get("kind") in kinds and x.get("record_state") == "数量异常"]
+            _upd_plan = []
+            if exc_rows and not _pv and _save_rt and not _o.get("_qty_updates_done"):
+                _scope_exc = [x for x in exc_rows if (not retry_rows or x in retry_rows)]
+                _upd_plan = [p for p in (self._qty_exc_upgrade_plan(x) for x in _scope_exc) if p]
+            if _upd_plan:
+                _o["_qty_updates_done"] = True
+                _o_saved = dict(_o)
+                _keep_upd = "原料采购入库列表" if any(p["kind"] == "purchase" for p in _upd_plan) else "原料其它入库列表"
+                self._log("[追加数量] 检测到同批号后续又来货，先按 弃审→改明细→保存→审核 更新原单："
+                          + "；".join(
+                              f"行{p['row'].get('row')} {p['batch']}：{p['old_pieces']:g}件/{p['old_weight']:g}kg "
+                              f"→ {p['pieces']:g}件/{p['weight']:g}kg（单号 {p['doc_no']}）"
+                              for p in _upd_plan))
+
+                def _bg_upd(_plan=list(_upd_plan), _opts=_o_saved, _keep=_keep_upd):
+                    import traceback
+                    done, fails = [], []
+                    try:
+                        from poc_outbound import PocInboundClient, PocTransferClient, ANCHORS
+                        cls_map = {"purchase": PocInboundClient, "transfer": PocTransferClient}
+                        for kind, cls in cls_map.items():
+                            todo = [p for p in _plan if p["kind"] == kind]
+                            if not todo:
+                                continue
+                            rt = dict(self.cfg["runtime"])
+                            rt["dry_run"] = False
+                            rt["save_document"] = True
+                            rt["approve_document"] = bool(_approve_rt)
+                            cl = cls(rt, ANCHORS, full_cfg=self.cfg)
+                            cl.page_log = self._log
+                            cl.attach()
+                            for p in todo:
+                                try:
+                                    res = cl.update_detail_qty(
+                                        p["doc_no"], p["batch"], p["grade"],
+                                        p["pieces"], p["weight"],
+                                        approve_after=bool(_approve_rt),
+                                        expect_pieces=p["old_pieces"],
+                                        expect_weight=p["old_weight"])
+                                except Exception as e:
+                                    res = {"ok": False, "msg": f"{type(e).__name__}: {e}"}
+                                    self._log("   " + traceback.format_exc())
+                                if res.get("ok"):
+                                    done.append(p)
+                                    self._log(f"   ✔ 行{p['row'].get('row')} {p['batch']}：{p['doc_no']} "
+                                              f"{res.get('msg')}")
+                                else:
+                                    fails.append((p, res.get("msg")))
+                                    self._log(f"   ✘ 行{p['row'].get('row')} {p['batch']}：{res.get('msg')}")
+                        self._qty_updates_this_run = list(done)
+                        # 更新后重新回读 POC，把新增的件数/重量同步进清单与合计
+                        try:
+                            det = self._fetch_poc_details(target_date, keep_list=_keep)
+                            if getattr(self, "poc_read_ok", False):
+                                self.poc_details = det
+                                self._poc_details_date = target_date
+                                self._save_poc_details_cache(det, target_date)
+                                self._fresh_compare_done = {"date": target_date, "ts": time.time(),
+                                                            "count": len(det or [])}
+                        except Exception as e:
+                            self._log(f"[追加数量] 更新后回读 POC 失败：{type(e).__name__}: {e}")
+
+                        def _resume_upd():
+                            try:
+                                self._apply_record_marks(getattr(self, "poc_details", []) or [])
+                            except Exception:
+                                pass
+                            self.start_run(via=via, action=_act, opts=_opts)
+
+                        self._ui(_resume_upd)
+                    except Exception as e:
+                        self._log(f"[追加数量] 更新异常：{type(e).__name__}: {e!r}\n{traceback.format_exc()}")
+                        _opts["_qty_updates_done"] = True
+                        self._ui(lambda: self.start_run(via=via, action=_act, opts=_opts))
+
+                threading.Thread(target=self._com_thread(_bg_upd, "追加数量更新"), daemon=True).start()
+                return
             if exc_rows:
                 _exc_lines = []
                 for x in exc_rows:
@@ -7988,7 +8069,8 @@ class AssistantApp:
                         f"行{x.get('row')} {x.get('batch_no')}：POC 单 {q.get('doc_no') or x.get('doc_no') or '—'} "
                         f"{q.get('poc_pieces', '—')}件/{q.get('poc_weight', '—')}kg，"
                         f"报表 {q.get('report_pieces', x.get('pieces'))}件/{q.get('report_weight', x.get('weight'))}kg")
-                self._log("[数量异常] 以下行 POC 已有单但件数/重量不符，禁止重录，请人工核对差异：" + "；".join(_exc_lines))
+                self._log("[数量异常] 以下行 POC 已有单但件数/重量不符（非追加来货或无法自动更新），禁止重录，请人工核对差异："
+                          + "；".join(_exc_lines))
 
             # 本次申报范围：历史已录 + 待确认 + 前 N 条新增（limit 只截取新增行）
             if retry_rows:
@@ -8003,6 +8085,15 @@ class AssistantApp:
             if _from_float and retry_rows:
                 self._pending_retry_rows = retry_rows
             if counts["new"]["count"] <= 0:
+                upd = list(getattr(self, "_qty_updates_this_run", None) or [])
+                if upd:
+                    msg = ("已自动更新原单追加数量 " + str(len(upd)) + " 条："
+                           + "；".join(f"行{p['row'].get('row')} {p['batch']} {p['doc_no']} "
+                                      f"{p['old_pieces']:g}件→{p['pieces']:g}件" for p in upd)
+                           + "；没有其他待新增行，本次不再开新单。")
+                    self._log("[追加数量] " + msg)
+                    self._qty_updates_this_run = []
+                    return
                 # 没有待新增行：仅提示结果，不动手
                 _say("实时查重结果", confirm_text + "\n\n没有需要新增录入的行，本次不执行开单。")
                 return
@@ -8275,6 +8366,40 @@ class AssistantApp:
             self._log(f"[重新比对失败] {type(e).__name__}: {e}")
 
     # ---------- 采购 + 调拨 合并 ----------
+    def _qty_exc_upgrade_plan(self, row):
+        """同批号后续追加数量：原单件数/重量 < 本次报表，且为采购/调拨入库时，生成改明细计划。
+        只允许数量向上增加（后面又来货），不做向下改小或跨供应商修改。"""
+        if not isinstance(row, dict) or row.get("record_state") != "数量异常":
+            return None
+        kind = str(row.get("kind") or "").strip().lower()
+        if kind not in ("purchase", "transfer"):
+            return None
+        q = row.get("qty_exc") if isinstance(row.get("qty_exc"), dict) else {}
+        doc_no = str(q.get("doc_no") or row.get("doc_no") or "").strip()
+        batch = str(row.get("batch_no") or "").strip()
+        if not doc_no or not batch:
+            return None
+        def _n(v):
+            try:
+                return float(v)
+            except Exception:
+                return None
+        rep_p = _n(row.get("pieces")); rep_w = _n(row.get("weight"))
+        old_p = _n(q.get("poc_pieces")); old_w = _n(q.get("poc_weight"))
+        if None in (rep_p, rep_w, old_p, old_w):
+            return None
+        if rep_p <= old_p + 0.01:
+            return None
+        if rep_w < old_w - 0.05:
+            return None
+        return {
+            "kind": kind, "doc_no": doc_no, "batch": batch,
+            "grade": str(row.get("grade") or "").strip(),
+            "pieces": rep_p, "weight": rep_w,
+            "old_pieces": old_p, "old_weight": old_w,
+            "row": row,
+        }
+
     def _dedupe_against_poc(self, rows, date):
         """开单前当场去重：只认刚实时查到的 POC 明细，不再用本地台账跳过。
 

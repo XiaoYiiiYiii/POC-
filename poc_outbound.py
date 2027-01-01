@@ -6416,6 +6416,114 @@ class PocInboundClient(PocClient):
         return {"ok": True, "doc_no": doc_no,
                 "msg": f"已删明细并{'重新审核' if approve_after else '保存草稿'}"}
 
+    def update_detail_qty(self, doc_no: str, batch: str, grade: str = "",
+                          pieces=0, weight=0, approve_after: bool = True,
+                          expect_pieces=None, expect_weight=None) -> dict:
+        """同批号后续追加数量：打开原单 → 校验旧明细 → 弃审 → 改件数/重量 → 保存 → 审核。
+
+        只允许把同一条明细的件数/重量改大或按预期旧值修改；修改前后都回读校验，
+        任一环节不符就不保存/不审核，避免改错单据或把未审核单落在中间状态。
+        """
+        nb = self._norm(batch)
+        want_p = self._to_float(pieces)
+        want_w = self._to_float(weight)
+        exp_p = None if expect_pieces in (None, "") else self._to_float(expect_pieces)
+        exp_w = None if expect_weight in (None, "") else self._to_float(expect_weight)
+        if not doc_no or not nb or want_p is None or want_w is None:
+            return {"ok": False, "doc_no": doc_no, "msg": "缺少单号/批号/新件数重量，未修改"}
+        if exp_p is not None and want_p < exp_p - 1e-6:
+            return {"ok": False, "doc_no": doc_no, "msg": "新件数小于原单件数，非追加数量，不自动修改"}
+        target = None
+        try:
+            target = self.open_existing_doc(doc_no, unapprove=False)
+        except Exception as e:
+            return {"ok": False, "doc_no": doc_no, "msg": f"打开原单失败：{type(e).__name__}: {e}"}
+        doc_no = str(target.get("doc_no") or doc_no)
+        st = str(target.get("status") or "").strip()
+        was_approved = (any(w in st for w in ("审核通过", "已审核", "已审"))
+                        and not any(w in st for w in ("待审核", "未审核", "未审", "弃审")))
+
+        def _find_target_row():
+            matches = []
+            for rn, cols in (self._detail_cells() or {}).items():
+                bv = cols.get("批号") or cols.get("批次")
+                if bv is None or self._norm(bv.get("value")) != nb:
+                    continue
+                gv = str((cols.get("等级") or {}).get("value") or "").strip()
+                if grade and gv and not self._grade_eq(grade, gv):
+                    continue
+                matches.append((rn, cols))
+            return matches
+
+        matches = _find_target_row()
+        if len(matches) != 1:
+            self.discard_doc()
+            return {"ok": False, "doc_no": doc_no,
+                    "msg": f"单据里匹配批号 {batch} 的明细行数为 {len(matches)}，不自动修改"}
+        rn, cols = matches[0]
+        cur_p = self._to_float((cols.get("件数") or {}).get("value"))
+        cur_w = self._to_float((cols.get("重量") or {}).get("value"))
+        if exp_p is not None and (cur_p is None or abs(cur_p - exp_p) > 0.01):
+            self.discard_doc()
+            return {"ok": False, "doc_no": doc_no,
+                    "msg": f"原单当前 {cur_p} 件与预期 {exp_p} 件不一致，不自动修改"}
+        if exp_w is not None and (cur_w is None or abs(cur_w - exp_w) > 0.05):
+            self.discard_doc()
+            return {"ok": False, "doc_no": doc_no,
+                    "msg": f"原单当前 {cur_w} kg与预期 {exp_w} kg不一致，不自动修改"}
+
+        try:
+            if was_approved:
+                self.unapprove()
+                time.sleep(0.5)
+            ok_adj = self._adjust_row(cols, {
+                "batch_no": batch, "grade": grade,
+                "pieces": want_p, "weight": want_w,
+            })
+            matches2 = _find_target_row()
+            if not matches2:
+                raise RuntimeError("改后未找到原批号明细行")
+            cols2 = matches2[0][1]
+            read_p = self._to_float((cols2.get("件数") or {}).get("value"))
+            read_w = self._to_float((cols2.get("重量") or {}).get("value"))
+            if (not ok_adj or read_p is None or abs(read_p - want_p) > 0.01
+                    or read_w is None or abs(read_w - want_w) > 0.05):
+                raise RuntimeError(f"改后回读不符：件数 {read_p}（期望 {want_p}），重量 {read_w}（期望 {want_w}）")
+            self._click_toolbar_button("保存", "toolbar_save")
+            time.sleep(1.2)
+            if approve_after:
+                self._click_toolbar_button("审核", "toolbar_approve")
+                time.sleep(0.8)
+            self.close_doc()
+            # 回到列表后点一次【查询】，让列表底部合计刷新为新件数/重量（避免 OCR 交叉校验读到旧合计）
+            try:
+                time.sleep(0.3)
+                self._click_list_query(self.LIST_NAME, wait=1.2)
+            except Exception:
+                pass
+            return {"ok": True, "doc_no": doc_no,
+                    "old_pieces": cur_p, "old_weight": cur_w,
+                    "new_pieces": want_p, "new_weight": want_w,
+                    "was_approved": was_approved, "approved": bool(approve_after),
+                    "msg": f"{cur_p:g}件/{cur_w:g}kg → {want_p:g}件/{want_w:g}kg 已保存"
+                           f"{'并重新审核' if approve_after else '（草稿）'}"}
+        except Exception as e:
+            # 已经动过明细：尝试保存并按原审核状态恢复，避免把单据留在未审核半成品
+            try:
+                self._click_toolbar_button("保存", "toolbar_save")
+                time.sleep(0.8)
+                if was_approved or approve_after:
+                    self._click_toolbar_button("审核", "toolbar_approve")
+                    time.sleep(0.6)
+            except Exception:
+                pass
+            try:
+                self.close_doc()
+            except Exception:
+                pass
+            return {"ok": False, "doc_no": doc_no,
+                    "msg": f"修改明细失败：{type(e).__name__}: {e}"}
+
     # ==================== 存货明细档案：自动新建（入库缺批号时） ====================
     ITEM_DLG_TITLE = "明细保存"
 
@@ -6918,9 +7026,10 @@ class PocInboundClient(PocClient):
                 return r
         return None
 
-    def open_existing_doc(self, doc_no: str = None) -> dict:
-        """打开列表里已有入库单（默认今日第一张）；若已审核先弃审。返回命中行信息。
-        页面已在列表时不再整页导航，直接定位该行；列表可视区没有时翻页按单号找。"""
+    def open_existing_doc(self, doc_no: str = None, unapprove: bool = True) -> dict:
+        """打开列表里已有入库单（默认今日第一张）；unapprove=True 时若已审核先弃审。
+        页面已在列表时不再整页导航，直接定位该行；列表可视区没有时翻页按单号找。
+        返回命中行信息；unapprove=False 时保持原审核状态，供修改前先校验明细。"""
         import pyautogui
         _child = self._find_mdi_child(self.LIST_NAME) or self._find_non_main_child(self.LIST_NAME)
         if _child is None:
@@ -6975,7 +7084,7 @@ class PocInboundClient(PocClient):
         st = str(target.get("status") or "").strip()
         is_approved = (any(w in st for w in ("审核通过", "已审核", "已审"))
                        and not any(w in st for w in ("待审核", "未审核", "未审", "弃审")))
-        if is_approved:
+        if is_approved and unapprove:
             print(f"  单据 {target['doc_no']} 已审核，先弃审")
             self.unapprove()
             target["status_before_unapprove"] = st
@@ -6984,7 +7093,7 @@ class PocInboundClient(PocClient):
         return target
 
     def _adjust_row(self, cols: dict, item: dict):
-        """把已有明细行的件数/重量改成清单值，回读该行控件校验。"""
+        """把已有明细行的件数/重量改成清单值，回读该行控件校验。返回是否回读一致。"""
         rect = cols["批号"]["rect"]
         qy = (rect.top + rect.bottom) // 2
         want_p = self._to_float(item["pieces"])
@@ -6997,7 +7106,11 @@ class PocInboundClient(PocClient):
             time.sleep(0.35)
         if want_w and (cur_w is None or abs(cur_w - want_w) > 1e-4):
             wstr = f"{want_w:.2f}".rstrip("0").rstrip(".")
-            self._fill_qty(self.anc["in_weight_col_x"], qy, wstr)
+            wr = cols.get("重量", {}).get("rect")
+            if wr is not None and getattr(wr, "right", 0) > getattr(wr, "left", 0):
+                self._set_cell_qty(wr, wstr)
+            else:
+                self._fill_qty(self.anc["in_weight_col_x"], qy, wstr)
             time.sleep(0.35)
         # 回读原行控件（不按批号重新遍历，避免同批号 AA/A 串到邻行）
         pc = cols.get("件数", {}).get("control")
@@ -7017,6 +7130,7 @@ class PocInboundClient(PocClient):
               f"重量 {cur_w}→{aw} {'OK' if ok else '不符!'}")
         if not ok:
             self.warnings.append(f"批次 {item['batch_no']} 改后回读件数/重量不符，请人工复核")
+        return ok
 
     def reconcile_doc(self, items: list):
         """按清单比对已有单：批号+等级定位行；同批号改件数重量，缺行补录，多余批号告警。"""
