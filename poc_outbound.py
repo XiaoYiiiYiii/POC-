@@ -3440,7 +3440,7 @@ class PocClient:
             return best[1]
         return None
 
-    def _detail_cells(self) -> dict:
+    def _detail_cells(self, win=None) -> dict:
         """枚举单据可视明细行，返回 {row: {col: {"value", "rect"}}}。"""
         cells = {}
         pat = re.compile(r"^(.+?)\s*row\s*(\d+)\s*$")
@@ -3466,8 +3466,25 @@ class PocClient:
                     walk(ch, d + 1)
             except Exception:
                 pass
-        walk(self._doc_win())
+        walk(win if win is not None else self._doc_win())
         return cells
+
+    def _outbound_slot_name(self) -> str:
+        """出库/补平明细行的统一货位：优先 fixed_outbound.slot，其次 inbound_warehouse，默认玻璃厂。"""
+        fc = self.full_cfg or {}
+        return str(((fc.get("fixed_outbound") or {}).get("slot"))
+                   or fc.get("inbound_warehouse")
+                   or "华茂原料仓库-玻璃厂").strip()
+
+    def _row_slot_problems(self, row: dict, item: dict) -> list:
+        """回读/复核用：货位必须已选成统一货位（空货位 POC 审核会被拦）。"""
+        want = self._outbound_slot_name()
+        if not want:
+            return []
+        got = self._row_col(row, "货位")
+        if want in got:
+            return []
+        return [f"货位 单据={got or '空'} 期望={want}"]
 
     def _read_in_weight(self, batch_no: str):
         """按明细批号回读重量（采购/调拨/补平共用）。"""
@@ -3871,6 +3888,8 @@ class PocClient:
         # 6) 填最后一行：写件数 → 回读重量（不符写清单重量）→ 批号/规格/等级/件数/重量逐格回读，
         #    不符当场重填并记录『第 X 行回读不符，已重填』。
         self.fill_current_last_row(item, line_no, print, kind="outbound")
+        # 货位必须逐行确认：POC 偶尔不会给新增行自动带出货位，空货位会导致审核被拦（单据留在待审核）
+        self._ensure_outbound_row_slot(item, line_no, print, kind="outbound")
         self._shot(f"line_{line_no}_{item['batch_no']}")
         print(f"  第{line_no}条 批号={item['batch_no']} 件数={item['pieces']} 重量={item['weight']} 已逐格回读校验")
 
@@ -3983,6 +4002,7 @@ class PocClient:
             w = self._to_float(self._row_col(row, "重量")) or 0.0
             doc_pcs += p; doc_wt += w
             pr = self._row_all_problems(row, it)
+            pr += self._row_slot_problems(row, it)
             if pr:
                 mismatches.append({"row": i, "batch": self._row_col(row, "批号"), "problems": pr})
                 problems.append(f"第 {i} 行不符：{'；'.join(pr)}")
@@ -3991,6 +4011,7 @@ class PocClient:
                 _sn = self._row_spec_note(row, it)
                 log(f"  [整单复核] 第 {i}/{len(items)} 行 批号={self._row_col(row, '批号')} "
                     f"规格={self._row_col(row, '规格')} 等级={self._row_col(row, '等级')} "
+                    f"货位={self._row_col(row, '货位') or '(空)'} "
                     f"件数={self._row_col(row, '件数')} 重量={self._row_col(row, '重量')} 一致 ✔"
                     + (f"（{_sn}）" if _sn else ""))
         if total is not None and total != len(items):
@@ -4070,6 +4091,73 @@ class PocClient:
         self._shot("saved")
         print("[已保存] 单据为待审核状态，未审核。")
 
+    def _read_doc_approval_state(self, win=None) -> str:
+        """OCR 回读单据顶部审核状态：approved / pending / unknown:原文 / ''。
+        只截单据窗上部状态区，避免把工具栏『审核/弃审』按钮文字混进来。"""
+        try:
+            import win32gui
+            from PIL import ImageGrab
+            import poc_docgrid as dg
+            hwnd = win.NativeWindowHandle if win is not None else self.doc_hwnd
+            if not hwnd:
+                return ""
+            l, t, r, b = win32gui.GetWindowRect(int(hwnd))
+            w, h = r - l, b - t
+            if w < 200 or h < 100:
+                return ""
+            box = (l + int(w * 0.20), t + int(h * 0.04), l + int(w * 0.95), t + int(h * 0.34))
+            im = ImageGrab.grab(bbox=box)
+            texts = [str(x[0]) for x in dg.ocr_image(im)]
+            joined = re.sub(r"\s+", "", "".join(texts))
+            if "待审核" in joined or "未审核" in joined or "待审" in joined:
+                return "pending"
+            if "审核通过" in joined or "已审核" in joined or "已审" in joined:
+                return "approved"
+            return "unknown:" + joined[:60]
+        except Exception as e:
+            return f"error:{type(e).__name__}:{e}"
+
+    def _approve_and_verify(self, label: str, win=None, anc_key: str = "toolbar_approve",
+                            shot_tag: str = "approved") -> bool:
+        """点工具栏【审核】并回读顶部状态，确认真的从待审核变为审核通过；
+        未生效（例如明细货位为空被 POC 拦截/按钮没点到）则抛错，绝不假报『已审核』。"""
+        import pyautogui
+        self._click_toolbar_button("审核", anc_key)
+        time.sleep(0.9)
+        st = self._read_doc_approval_state(win)
+        if st == "approved":
+            self._shot(shot_tag)
+            print(f"[审核] {label} 已审核（状态回读=审核通过）")
+            return True
+        # 有些情况下首次点击落在校验弹窗上/尚未刷新：再等一次；仍非审核通过再尝试一次点击
+        time.sleep(0.4)
+        st = self._read_doc_approval_state(win)
+        if st == "approved":
+            self._shot(shot_tag)
+            print(f"[审核] {label} 已审核（状态回读=审核通过）")
+            return True
+        # 若按钮点击被弹窗阻住，先尝试按回车/关掉提示后重点一次（仅一次）
+        try:
+            pyautogui.press("enter")
+            time.sleep(0.35)
+        except Exception:
+            pass
+        st = self._read_doc_approval_state(win)
+        if st == "approved":
+            self._shot(shot_tag)
+            print(f"[审核] {label} 已审核（状态回读=审核通过）")
+            return True
+        self._click_toolbar_button("审核", anc_key)
+        time.sleep(0.9)
+        st = self._read_doc_approval_state(win)
+        if st == "approved":
+            self._shot(shot_tag)
+            print(f"[审核] {label} 已审核（状态回读=审核通过）")
+            return True
+        self._shot(shot_tag + "_not_approved")
+        raise RuntimeError(f"{label}审核未生效：单据状态回读为 {st or '未知'}（仍不是审核通过；"
+                           f"请检查明细货位是否为空或被 POC 提示拦截）")
+
     @_tuned_step("approve_click")
     def approve(self):
         self._t_sleep("approve_click")
@@ -4080,10 +4168,7 @@ class PocClient:
             raise RuntimeError(f"出库单表头必填项不完整：{'、'.join(str(x) for x in missing)}；已禁止审核")
         if getattr(self, "_outbound_require_review", False) and not getattr(self, "_outbound_review_ok", False):
             raise RuntimeError("保存前整单复核未通过，已禁止审核")
-        self._click_toolbar_button("审核", "toolbar_approve")
-        time.sleep(0.6)
-        self._shot("approved")
-        print("[警告] 已执行审核（按 --approve）。")
+        self._approve_and_verify("出库单", win=None, anc_key="toolbar_approve", shot_tag="approved")
 
     # ==================== 其他出入库补平 ====================
     @staticmethod
@@ -4809,6 +4894,9 @@ class PocClient:
         self._adjust_line += 1
         print(f"  [补平明细] 记录计数 {cur}/{total}，末行批号={item['batch_no']} 确认，填件数/重量…")
         self._fill_detail_qty(item)
+        # 补平单（领用/其他出库）同样逐行确认货位，空货位会拦住审核
+        self._ensure_outbound_row_slot(item, self._adjust_line, print, kind="adjust",
+                                        win=getattr(self, "adjust_doc", None))
         self._shot(f"adjust_line_{self._adjust_line}_{item['batch_no']}")
         wt_note = "定重·重量按系统带出" if item.get("fixed_weight") else f"清单重量={item['weight']}"
         print(f"  补平明细 {self._adjust_line}：批号={item['batch_no']} 等级={item.get('grade','')} "
@@ -4864,10 +4952,8 @@ class PocClient:
         if getattr(self, "_outbound_require_review", False) and not getattr(self, "_outbound_review_ok", False):
             raise RuntimeError("补平单保存前整单复核未通过，已禁止审核")
         self._assert_adjust_date("审核前")
-        self._click_toolbar_button("审核", "toolbar_approve")
-        time.sleep(0.6)
-        self._shot("adjust_approved")
-        print("[警告] 补平单已执行审核。")
+        self._approve_and_verify("补平单", win=getattr(self, "adjust_doc", None),
+                                  anc_key="toolbar_approve", shot_tag="adjust_approved")
 
     def close_adjust_doc(self):
         doc = getattr(self, "adjust_doc", None)
@@ -7229,30 +7315,38 @@ class PocInboundClient(PocClient):
         return {"doc": doc_rows, "ok": ok, "mismatch": mismatch,
                 "missing": missing, "extra": extra}
 
-    def _fill_slot_row(self, row: dict, slot_name: str, tag: str = "") -> bool:
+    @staticmethod
+    def _rect4(r):
+        """兼容 uiautomation Rect（.left/.top…）与 DocGrid 的 (l,t,r,b) 元组。"""
+        if hasattr(r, "left"):
+            return r.left, r.top, r.right, r.bottom
+        return r[0], r[1], r[2], r[3]
+
+    def _fill_slot_row(self, row: dict, slot_name: str, tag: str = "", win=None) -> bool:
         """对已定位到的明细行填货位（下拉选指定货位并回读）。row 为该行 cols。"""
         import pyautogui
         if "货位" not in row:
             self.warnings.append("未定位到货位格，请手工选货位")
             return False
         slot_rect = row["货位"]["rect"]
+        sl, st, sr, sb = self._rect4(slot_rect)
         cur = str(row["货位"].get("value") or "")
         if slot_name in cur:
             print(f"    [货位] {tag} 已是 {cur}")
             return True
-        cy = (slot_rect.top + slot_rect.bottom) // 2
-        cx = (slot_rect.left + slot_rect.right) // 2
+        cy = (st + sb) // 2
+        cx = (sl + sr) // 2
         # 实测：单击货位格中心即展开内联下拉；Alt+↓ 反而会收起下拉，勿用。
         pyautogui.click(cx, cy)
         self._t_sleep("slot_open")
         self._shot(f"slot_open_{tag}")
-        # 下拉选项是自绘 TreeItem（表头“货位名”在其上一行）。用 UIA 定位节点真实
-        # 矩形再点，避免按偏移算 Y 落空；找不到再回退到格底下方一行的坐标。
-        opt_rect = self._find_slot_tree_item()
+        # 下拉选项是自绘 TreeItem（表头“货位名”在其上一行）。优先按货位名命中真实节点矩形，
+        # 找不到再退回第一个非表头节点，最后按格底下方一行的坐标兜底。
+        opt_rect = self._find_slot_tree_item(win=win, slot_name=slot_name)
         if opt_rect is not None:
             ox, oy = (opt_rect.left + opt_rect.right) // 2, (opt_rect.top + opt_rect.bottom) // 2
         else:
-            ox, oy = cx, slot_rect.bottom + 30
+            ox, oy = cx, sb + 30
         pyautogui.click(ox, oy)
         self._t_sleep("slot_pick")
         # 选中后回车确认并点同行件数格失焦，把值提交进行数据源（否则保存会丢）
@@ -7260,43 +7354,76 @@ class PocInboundClient(PocClient):
         self._t_sleep("slot_pick")
         fz = row.get("件数")
         if fz is not None:
-            fr = fz["rect"]
-            pyautogui.click((fr.left + fr.right) // 2, (fr.top + fr.bottom) // 2)
+            fl, ft, fr, fb = self._rect4(fz["rect"])
+            pyautogui.click((fl + fr) // 2, (ft + fb) // 2)
             self._t_sleep("slot_pick")
         self._shot(f"slot_pick_{tag}")
-        # 回读确认
+        # 回读确认（按同一行 Y 坐标匹配，避免同批号多行串到邻行）
         got = ""
-        for rn, cols in self._detail_cells().items():
-            bv = cols.get("批号")
-            if bv is not None and tag in re.sub(r"\s+", "", str(bv["value"] or "")).upper():
-                got = str(cols.get("货位", {}).get("value") or "")
-                if slot_name in got:
-                    print(f"    [货位] {tag} 货位={got}")
-                    self._t_report("slot_open", True); self._t_report("slot_pick", True)
-                    return True
+        target_y = cy
+        for rn, cols in self._detail_cells(win).items():
+            bv = cols.get("批号") or cols.get("批次")
+            if bv is None or tag not in re.sub(r"\s+", "", str(bv["value"] or "")).upper():
+                continue
+            try:
+                br = cols.get("批号", {}).get("rect")
+                bl, bt, b_right, bb = self._rect4(br)
+                if abs(((bt + bb) // 2) - target_y) > 18:
+                    continue
+            except Exception:
+                pass
+            got = str(cols.get("货位", {}).get("value") or "")
+            if slot_name in got:
+                print(f"    [货位] {tag} 货位={got}")
+                self._t_report("slot_open", True); self._t_report("slot_pick", True)
+                return True
         self.warnings.append(f"批次 {tag} 货位未选中（当前 {got or '空'}），请手工补")
         self._t_report("slot_open", False); self._t_report("slot_pick", False)
         return False
 
-    def _find_slot_tree_item(self):
-        """在当前单据窗里找货位下拉的 TreeItem 节点，返回其 BoundingRectangle。"""
+    def _find_slot_tree_item(self, win=None, slot_name: str = ""):
+        """在当前单据窗（及前台弹窗）里找货位下拉的 TreeItem 节点，返回其 BoundingRectangle。"""
         try:
             import uiautomation as ua
-            win = ua.ControlFromHandle(self.doc_hwnd)
+            roots = []
+            if win is not None:
+                roots.append(win)
+            elif getattr(self, "doc_hwnd", None):
+                roots.append(ua.ControlFromHandle(self.doc_hwnd))
+            try:
+                import win32gui
+                fg = win32gui.GetForegroundWindow()
+                if fg and all(int(getattr(r, "NativeWindowHandle", 0) or 0) != int(fg) for r in roots):
+                    roots.append(ua.ControlFromHandle(fg))
+            except Exception:
+                pass
             found = []
-            def walk(x):
-                if found:
+
+            def walk(x, d=0):
+                if d > 12:
                     return
                 try:
                     if x.ControlTypeName == "TreeItemControl":
-                        found.append(x.BoundingRectangle)
-                        return
+                        r = x.BoundingRectangle
+                        if r.right > r.left and r.bottom > r.top:
+                            found.append((str(x.Name or "").strip(), r))
+                            return
                     for ch in x.GetChildren():
-                        walk(ch)
+                        walk(ch, d + 1)
                 except Exception:
                     pass
-            walk(win)
-            return found[0] if found else None
+
+            for root in roots:
+                walk(root)
+            want = re.sub(r"\s+", "", str(slot_name or ""))
+            if want:
+                for nm, r in found:
+                    if want in re.sub(r"\s+", "", nm):
+                        return r
+            for nm, r in found:
+                if nm and "货位名" not in nm:
+                    return r
+            return found[0][1] if found else None
         except Exception:
             return None
 
@@ -7313,6 +7440,49 @@ class PocInboundClient(PocClient):
             self.warnings.append(f"批次 {batch_no} 未定位到货位格，请手工选货位")
             return False
         return self._fill_slot_row(row, slot_name, batch_no)
+
+    def _ensure_outbound_row_slot(self, item: dict, line_no: int, log=print,
+                                  kind: str = "outbound", win=None) -> str:
+        """出库单/补平单新增一行后强制确认货位：空货位自动下拉选统一货位并回读；
+        连续 3 次仍选不上则抛错阻断保存/审核（空货位 POC 审核本来也会被拦截）。"""
+        slot = self._outbound_slot_name()
+        if not slot:
+            return ""
+        import pyautogui
+        grid = self._make_grid(log, win=win)
+        hwnd = win.NativeWindowHandle if win is not None else self.doc_hwnd
+        self._force_front(hwnd, maximize=False)
+        last_got = ""
+        for attempt in range(1, 4):
+            idx, vals = self._locate_bottom_target(grid, item)
+            if idx is None:
+                raise RuntimeError(f"第{line_no}行未定位到货位格（无法确认货位）")
+            got = self._row_col(vals, "货位")
+            last_got = got
+            if slot in got:
+                if attempt == 1:
+                    log(f"  第{line_no}行货位={got} ✔")
+                else:
+                    log(f"  第{line_no}行货位已补选={got} ✔")
+                return got
+            log(f"  第{line_no}行货位为空/不符（当前={got or '空'}），自动选货位「{slot}」…")
+            try:
+                self._fill_slot_row(vals, slot, tag=str(item.get("batch_no") or ""), win=win)
+            except Exception as e:
+                log(f"  [货位] 第{line_no}行下拉选择异常：{type(e).__name__}: {e}")
+            time.sleep(0.3)
+            idx2, vals2 = self._locate_bottom_target(grid, item)
+            got2 = self._row_col(vals2, "货位") if vals2 else ""
+            if slot in got2:
+                log(f"  第{line_no}行货位已补选={got2} ✔")
+                return got2
+            last_got = got2 or last_got
+            try:
+                pyautogui.press("esc")
+            except Exception:
+                pass
+            time.sleep(0.25)
+        raise RuntimeError(f"第{line_no}行货位未选中（当前={last_got or '空'}，期望={slot}），已停止且禁止保存")
 
     def close_doc(self):
         if self.doc_hwnd:
