@@ -2107,12 +2107,20 @@ class AssistantApp:
         # 连接 POC 补平（默认空跑，不碰 POC）
         c1 = uik.Card(parent, padx=16, pady=11)
         c1.pack(fill="x", pady=(0, 12))
-        uik.card_title(c1, "连接 POC 补平", "默认三项全勾：连接补平 / 保存草稿 / 审核；执行前仍需确认，审核不可撤回")
+        uik.card_title(c1, "连接 POC 补平", "默认三项全勾：连接补平 / 保存草稿 / 审核；调减出库可选其他出库（默认）或领用出库；执行前仍需确认，审核不可撤回")
         self.adj_apply_var = tk.BooleanVar(value=True)
         self.adj_save_var = tk.BooleanVar(value=True)
         self.adj_approve_var = tk.BooleanVar(value=True)
+        self.adj_use_outbound_var = tk.BooleanVar(
+            value=bool(self.cfg.get("adjust_use_issue_outbound", False)))
         ar = tk.Frame(c1.inner, bg=uik.CARD)
         ar.pack(fill="x")
+        tk.Checkbutton(ar, text="调减走领用出库（默认其他出库）",
+                       variable=self.adj_use_outbound_var,
+                       command=self._on_adjust_outbound_mode_toggle,
+                       bg=uik.CARD, fg=uik.TEXT, activebackground=uik.CARD,
+                       selectcolor="#FFFFFF", font=uik.F(10), bd=0,
+                       highlightthickness=0, cursor="hand2").pack(side="left", padx=(0, 14))
         for txt, var, cmd, fg in [
             ("连接 POC 补平", self.adj_apply_var, None, uik.TEXT),
             ("保存草稿(待审核)", self.adj_save_var, None, uik.TEXT),
@@ -5527,6 +5535,26 @@ class AssistantApp:
             messagebox.showwarning("提示", "审核前必须先保存单据：已同时勾选「保存草稿(待审核)」。")
             self.adj_save_var.set(True)
 
+    def _on_adjust_outbound_mode_toggle(self):
+        """调减出库方式：默认其他出库；勾选后改走领用出库，并持久化记住选择。"""
+        try:
+            v = bool(self.adj_use_outbound_var.get())
+            self.cfg["adjust_use_issue_outbound"] = v
+            self._save_cfg()
+            self._log("[补平设置] 调减出库方式已切换为：" + ("领用出库" if v else "其他出库"))
+        except Exception as e:
+            self._log(f"[补平设置] 保存出库方式失败: {e}")
+
+    def _adjust_outbound_label(self, with_verb: bool = True) -> str:
+        issue = False
+        try:
+            issue = bool(self.adj_use_outbound_var.get())
+        except Exception:
+            issue = bool(self.cfg.get("adjust_use_issue_outbound", False))
+        if with_verb:
+            return "领用出库(调减)" if issue else "其他出库(调减)"
+        return "领用出库" if issue else "其他出库"
+
     def _update_adjust_buttons(self, busy: bool = False):
         """按『POC 库存基准是否可信』刷新『执行补平』按钮和红字提示（不可信一律禁用）。"""
         try:
@@ -5997,7 +6025,7 @@ class AssistantApp:
                     if x.get("offbook") or x.get("poc_only"):
                         note = ("表格无此批号（账外批次，全额调减至0"
                                 + ("，件数0按重量调减" if x.get("weight_only") else "") + "）")
-                    w.writerow(["其他出库(调减)", x["batch_no"], x["brand"], x["spec"],
+                    w.writerow([self._adjust_outbound_label(), x["batch_no"], x["brand"], x["spec"],
                                 x["grade"], x["pieces"], x["weight"], note])
                 for x in plan.get("manual", []):
                     w.writerow(["待人工·不建单", x["batch_no"], x.get("brand", ""),
@@ -6025,13 +6053,16 @@ class AssistantApp:
         offbooks = [x for x in outs if x.get("offbook") or x.get("poc_only")]
         offbook_pcs = round(sum(float(x.get("pieces") or 0) for x in offbooks), 2)
         offbook_wt = round(sum(float(x.get("weight") or 0) for x in offbooks), 2)
+        _out_label = self._adjust_outbound_label()
+        _out_mode = self._adjust_outbound_label(with_verb=False)
         summary = (f"将新增：其他入库(补入) {len(ins)} 张 共 {ins_pcs} 件 / {ins_wt} kg；"
-                   f"其他出库(调减) {len(outs)} 张 共 {outs_pcs} 件 / {outs_wt} kg\n"
+                   f"{_out_label} {len(outs)} 张 共 {outs_pcs} 件 / {outs_wt} kg\n"
                    + (f"其中「表格无此批号」账外批次 {len(offbooks)} 条（{offbook_pcs} 件 / {offbook_wt} kg）："
                       f"按 POC 结存全额调减至 0，品牌/规格/等级/仓库自动从 POC 库存带回\n" if offbooks else "")
                    + f"重量尾差 {len(tail)} 条【只导出，不建单】；待人工 {len(manual)} 条【跳过，不自动开单】"
                    + (f"（其中「表格无此批号」{len(manual_poc_only)} 条，请人工核对）" if manual_poc_only else "")
                    + (f"；本日台账已录 {len(done)} 条【自动跳过】" if done else "")
+                   + f"\n调减出库方式：{_out_mode}（结存对账页可勾选切换）"
                    + f"\n当前设置：保存草稿={self.adj_save_var.get()}，"
                      f"自动审核={self.adj_approve_var.get()}"
                      + ("（默认只保存草稿，不自动审核）" if not self.adj_approve_var.get() else "（高风险！）"))
@@ -6067,7 +6098,7 @@ class AssistantApp:
             if x.get("offbook") or x.get("poc_only"):
                 note = ("表格无此批号·账外批次全额调减至0"
                         + ("（件数0·按重量调减）" if x.get("weight_only") else ""))
-            tv.insert("", "end", values=("其他出库(调减)", x["batch_no"], x["brand"], x["spec"],
+            tv.insert("", "end", values=(_out_label, x["batch_no"], x["brand"], x["spec"],
                                          x["grade"], x["pieces"], x["weight"], note),
                       tags=("out",))
         for x in tail:
@@ -6132,7 +6163,7 @@ class AssistantApp:
             if not messagebox.askyesno(
                     "确认执行补平",
                     f"即将连 POC 建单：\n其他入库(补入) {len(ins)} 张 / {ins_pcs} 件\n"
-                    f"其他出库(调减) {len(outs)} 张 / {outs_pcs} 件\n"
+                    f"{_out_label} {len(outs)} 张 / {outs_pcs} 件\n"
                     f"保存草稿={self.adj_save_var.get()}，审核={self.adj_approve_var.get()}"
                     + ("（默认只保存草稿，不自动审核）" if not self.adj_approve_var.get() else "（高风险！）")
                     + f"\n重量尾差 {len(tail)} 条不建单{manual_tip}。\n\n确认执行？", parent=win):
@@ -6187,8 +6218,10 @@ class AssistantApp:
         ins_pcs = round(sum(x["pieces"] for x in ins), 2)
         outs_pcs = round(sum(x["pieces"] for x in outs), 2)
         off_n = len([x for x in outs if x.get("offbook") or x.get("poc_only")])
+        _out_mode_txt = self._adjust_outbound_label(with_verb=False)
         self._log(f"补平计划：补入 {len(ins)} 条/{ins_pcs} 件，调减 {len(outs)} 条/{outs_pcs} 件"
-                  + (f"（含账外批次「表格无此批号」{off_n} 条，其他出库全额调减至0）" if off_n else "")
+                  + (f"（含账外批次「表格无此批号」{off_n} 条，{_out_mode_txt}全额调减至0）" if off_n else "")
+                  + f"，调减出库方式={_out_mode_txt}"
                   + f"，重量尾差 {len(tail)} 条（只导出不建单），待人工 {len(manual)} 条（不自动开单）")
         self._adjust_plan = plan
         self._show_adjust_plan(plan, can_execute=True)
@@ -7031,6 +7064,8 @@ class AssistantApp:
         # 在 UI 线程拍下本次执行的开关快照，后台线程不再读 tk 变量
         self._adjust_run_save = bool(self.adj_save_var.get())
         self._adjust_run_approve = bool(self.adj_approve_var.get() and self._adjust_run_save)
+        self._adjust_run_issue_outbound = bool(self.adj_use_outbound_var.get())
+        self._log("[补平方式] 调减出库走：" + ("领用出库" if self._adjust_run_issue_outbound else "其他出库（默认）"))
         try:
             self._adjust_run_date = self._target_date()
         except Exception:
@@ -7054,6 +7089,7 @@ class AssistantApp:
                         action="补平", warehouse=wh, date=date,
                         extra={"inbound_n": len(plan.get("inbound", []) or []),
                                "outbound_n": len(plan.get("outbound", []) or []),
+                               "out_mode": "领用出库" if self._adjust_run_issue_outbound else "其他出库",
                                "save": self._adjust_run_save, "approve": self._adjust_run_approve},
                         action_fn=lambda r: ("补入" if r.get("_task_kind") == "inbound" else "调减", wh, date))
                     for task, orig in zip(tp.data["tasks"], raw_refs):
@@ -7122,7 +7158,8 @@ class AssistantApp:
             client.attach()
             client.doc_date = biz_date
             self._log(f"[补平] POC 连接成功，业务日期={client.doc_date}，"
-                      f"保存={rt['save_document']} 审核={rt['approve_document']}")
+                      f"保存={rt['save_document']} 审核={rt['approve_document']}，"
+                      f"调减出库方式={'领用出库' if getattr(self, '_adjust_run_issue_outbound', False) else '其他出库'}")
             # 看门狗：分级探测 + 忙碌等待自动恢复（进程消失/句柄失效/长时间无响应才暂停）
             _wd = self._start_client_watchdog(client)
             if tp is not None:
@@ -7485,8 +7522,92 @@ class AssistantApp:
                     checks.append((it["batch_no"], res))
                     self._log(f"    · {it['batch_no']}：{res}")
 
+            def _process_outbound_via_issue(items):
+                """调减出库走『领用出库』：复用标准领用出库的 开单→逐行录入→整单复核→保存→审核 流程。"""
+                nonlocal no
+                if not items:
+                    return
+                # 1) 台账去重（同其他出库调减）
+                keep = []
+                for it in items:
+                    prev = adj_ledger_get(biz_date, "out", it["batch_no"], it.get("grade", ""))
+                    same = False
+                    if prev:
+                        same = abs(float(prev.get("pieces") or 0) - float(it["pieces"])) <= 0.01
+                        if it.get("weight_only"):
+                            wt_i = float(it.get("weight") or 0)
+                            same = same and abs(float(prev.get("weight") or 0) - wt_i) <= max(0.05, wt_i * 1e-4)
+                    if same:
+                        self._log(f"  [补平台账已存在] {it['batch_no']} {it['pieces']}件/{it.get('weight')}kg 已于 "
+                                  f"{prev.get('ts')} 领用出库调减（单号 {prev.get('doc_no')}），跳过不重复建单")
+                        skipped.append((it["batch_no"], f"台账已有单号 {prev.get('doc_no')}"))
+                        if tp is not None:
+                            try:
+                                tid = it.get("_task_id")
+                                if tid is not None:
+                                    tp.mark_existing(tid, prev.get("doc_no") or "")
+                            except Exception:
+                                pass
+                        self._adjust_mark_done("outbound", it)
+                        continue
+                    keep.append(it)
+                items = keep
+                if not items:
+                    self._log("  调减条目全部已在台账里，跳过建单。")
+                    return
+                # 2) 先打开并同步『原料领用出库列表』查询日期，再走标准领用出库流程
+                _list_name = str(self.cfg.get("list_window_name") or "原料领用出库列表")
+                _want_sync = bool(self.cfg.get("auto_sync_poc_date", True))
+                self._log(f"[领用出库调减] 调减出库改走领用出库，打开『{_list_name}』"
+                          f"并同步业务日期 {biz_date}（共 {len(items)} 条）…")
+                client.ensure_list_page(_list_name, timeout=15.0, retries=3,
+                                        allow_reuse=True, log=self._log, raise_on_fail=True,
+                                        sync_date=(biz_date if _want_sync else ""))
+                res = self._process_outbound_docs(client, items, tag="领用出库(补平调减)")
+                # 3) 映射回补平的完成/失败/台账/本地库存扣减结构
+                doc_by_item = {}
+                for d in res.get("docs") or []:
+                    dn = str(d.get("doc_no") or "")
+                    doc_nos.append(dn)
+                    for x in d.get("items") or []:
+                        doc_by_item[id(x)] = dn
+                        doc_by_item[(str(x.get("batch_no")), str(x.get("grade", "")))] = dn
+                for it in res.get("success") or []:
+                    dn = (doc_by_item.get(id(it))
+                          or doc_by_item.get((str(it.get("batch_no")), str(it.get("grade", "")))) or "")
+                    done.append(it["batch_no"])
+                    self._adjust_mark_done("outbound", it)
+                    applied.append(("outbound", it))
+                    if it.get("offbook") or it.get("poc_only"):
+                        offbook_done.append(it)
+                        self._log(f"  [账外批次已出库] 批号={it['batch_no']}（{it.get('grade', '')}）"
+                                  f"领用出库调减 {it.get('pieces')} 件 / {it.get('weight')} kg"
+                                  + (f"（单号 {dn}）" if dn else "")
+                                  + ("（件数0·按重量调减）" if it.get("weight_only") else ""))
+                    if dn:
+                        try:
+                            adj_ledger_put(biz_date, "out", it["batch_no"], it.get("grade", ""),
+                                           dn, it.get("pieces"), it.get("weight"))
+                        except Exception as e:
+                            self._log(f"  [台账] 写入失败: {type(e).__name__}: {e}")
+                for it in res.get("existing") or []:
+                    skipped.append((it["batch_no"], "已完成（已存在领用出库单）"))
+                    self._adjust_mark_done("outbound", it)
+                for it, reason in res.get("failed") or []:
+                    failed.append((str(it.get("batch_no") or ""), str(reason)))
+                    self._log(f"  [补平失败] {it.get('batch_no')}（{it.get('grade', '')}）：{reason}")
+                # 标准领用出库流程已做保存前整单复核与读单号；这里只记录校验结果
+                for it in res.get("success") or []:
+                    checks.append((it["batch_no"], "已核对 领用出库保存并复核通过"))
+                if res.get("error"):
+                    self._log(f"  [领用出库调减中止] {res.get('error')}")
+
             _process("inbound", ins)
-            _process("outbound", outs)
+            if outs:
+                if getattr(self, "_adjust_run_issue_outbound", False):
+                    _process_outbound_via_issue(outs)
+                else:
+                    _process("outbound", outs)
 
             # ===== 补平后不再去 POC 库存查询翻页回读 =====
             # 用户流程：已在 POC 导出库存表并在本软件浏览（self.poc_stock 已识别差异），
@@ -7516,7 +7637,8 @@ class AssistantApp:
                    f"重量尾差 {len(plan['weight_tail'])} 条未处理。")
             if offbook_done:
                 chk_map = {c["batch"]: c for c in offbook_checks}
-                msg += f"\n\n【账外批次已出库】表格无此批号，其他出库全额调减 {len(offbook_done)} 条："
+                _om = "领用出库" if getattr(self, "_adjust_run_issue_outbound", False) else "其他出库"
+                msg += f"\n\n【账外批次已出库】表格无此批号，{_om}全额调减 {len(offbook_done)} 条："
                 for it in offbook_done:
                     b = str(it.get("batch_no", "")).strip().upper()
                     line = (f"\n  · {b}（{it.get('grade', '')}）：调减 {it.get('pieces')} 件 / "
