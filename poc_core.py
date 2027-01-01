@@ -1343,12 +1343,13 @@ def _parse_list_rows(ws, cfg: dict, direction: str):
                         brand_source = "白名单"
                         brand_change_reason = "白名单精确匹配"
                 else:
-                    brand_unknown = True  # 未命中白名单的未知品牌，保留原文，待人工确认
+                    # 白名单未命中：按原文直接采用，绝不自动归并/改写成候选品牌；
+                    # 仅记录候选备查，不弹窗阻断，供应商未配映射时由 POC 参照按品牌名试搜。
                     last_brand = raw
-                    last_brand_unknown = True
+                    last_brand_unknown = False
                     last_brand_row = r
-                    brand_source = "待确认"
-                    brand_change_reason = "白名单未命中，需人工确认"
+                    brand_source = "原文直用"
+                    brand_change_reason = "白名单未命中，按原文直接采用（不自动归并）"
         else:
             brand_source = "空单元格沿用" if last_brand else ""
             brand_change_reason = "空单元格沿用上一行品牌" if last_brand else ""

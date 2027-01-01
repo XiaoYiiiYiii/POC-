@@ -4843,33 +4843,51 @@ class AssistantApp:
                         cands.append(c)
                 x["brand_infer_source"] = infer_src
                 x["brand_infer_candidates"] = cands
-                x["brand_infer_brand"] = None
-                x["brand_inferred"] = False
-                x["brand_unknown"] = True
-                x["supplier"] = None
-                x["supplier_pending"] = True
-                x["supplier_src"] = ""
                 if is_stop:
+                    x["brand_unknown"] = True
+                    x["supplier"] = None
+                    x["supplier_pending"] = True
+                    x["supplier_src"] = ""
                     x["brand_state"] = "不入库-待确认"
                     x["brand_change_reason"] = "命中停供/取消词"
                     self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终=待确认（不自动改品牌） "
                               f"原因=命中停供/取消词；候选={cands or '无'}（{infer_src}）")
                 else:
-                    x["brand_state"] = "品牌待确认"
-                    x["brand_change_reason"] = "白名单未命中，需人工确认"
-                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终=待确认（保留原文，绝不自动归并） "
-                              f"原因=白名单未命中；候选={cands or '无'}（{infer_src}；相似仅出候选，需人工选择）")
+                    # 不弹窗、不阻断：白名单未命中一律按 xlsx 原文直接采用，绝不自动归并/改写
+                    final_raw = raw.strip()
+                    x["brand"] = final_raw
+                    x["brand_unknown"] = False
+                    x["brand_state"] = None
+                    x["brand_inferred"] = False
+                    x["brand_infer_brand"] = None
+                    x["brand_source"] = "原文直用"
+                    x["brand_change_reason"] = "白名单未命中，按原文直接采用（不自动归并）"
+                    sup, pend = core.supplier_for(self.cfg, final_raw)
+                    x["supplier"] = sup or None
+                    x["supplier_pending"] = pend if sup else True
+                    x["supplier_src"] = "品牌映射" if sup else "原文直用（POC参照匹配）"
+                    extra = f"；候选仅记录不采用={cands}" if cands else ""
+                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终「{final_raw or '空'}」 "
+                              f"原因={x['brand_change_reason']}{extra}")
                 continue
             # 非待确认行：清掉遗留品牌待确认状态，并对品牌原文→最终值变化补留痕
             if x.get("brand_state") in (None, "品牌待确认"):
                 x["brand_state"] = None
             final = str(x.get("brand") or "")
+            if "brand_inferred" not in x:
+                x["brand_inferred"] = False
             if raw != final:
                 reason_txt = (x.get("brand_change_reason") or x.get("brand_source")
                               or "白名单/别名")
                 carry = f"（沿用行{x.get('brand_carried_from')}）" if x.get("brand_carried_from") else ""
                 self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终「{final or '空'}」 "
                           f"原因={reason_txt}{carry}")
+            elif x.get("brand_source") == "原文直用":
+                reason_txt = x.get("brand_change_reason") or "白名单未命中，按原文直接采用（不自动归并）"
+                x["brand_change_reason"] = reason_txt
+                if raw:
+                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw}」→ 最终「{final}」 "
+                              f"原因={reason_txt}（不弹窗；供应商={x.get('supplier') or '待POC参照匹配'}）")
             elif x.get("brand_source") == "红字组":
                 reason_txt = x.get("brand_change_reason") or "红字组配置（用户维护关键词，统一入恒逸稳）"
                 x["brand_change_reason"] = reason_txt
