@@ -41,16 +41,19 @@ def parse_date(text, today=None):
     m = re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?", s)
     if m:
         mo, da = int(m.group(1)), int(m.group(2))
-        # 跨年保护：1月1日看「12月31日」页签应归到上一年（2026-12-31），
-        # 不能机械用 today.year 算成 2027-12-31；仅允许 7 天内的未来页签保留当年。
-        for y in (today.year, today.year - 1):
+        # 跨年保护：「12月31日」在 1 月 1 日看属于上一年（2026-12-31），
+        # 「1月2日」只能是最近已经过去的 2026-01-02（旧模板），不能当未来页签；
+        # 无年份的页签一律取不晚于今天的最近一次日期。
+        try:
+            d = _dt.date(today.year, mo, da)
+        except ValueError:
+            return ""
+        if d > today:
             try:
-                d = _dt.date(y, mo, da)
+                d = _dt.date(today.year - 1, mo, da)
             except ValueError:
-                continue
-            if (d - today).days <= 7:
-                return d.isoformat()
-        return ""
+                return ""
+        return d.isoformat()
     return ""
 
 
