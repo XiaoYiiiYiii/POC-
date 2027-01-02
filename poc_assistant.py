@@ -8199,7 +8199,7 @@ class AssistantApp:
 
             # 本次申报范围：历史已录 + 待确认 + 前 N 条新增（limit 只截取新增行）
             if retry_rows:
-                scope_rows = list(retry_rows)
+                scope_rows = self._canonical_rows(retry_rows)
             else:
                 scope_rows = [x for x in self.rows if x.get("kind") in kinds]
             selected_new, manifest_rows = _ra.build_manifest_scope(scope_rows, limit)
@@ -8235,7 +8235,7 @@ class AssistantApp:
                     f"行{x.get('row')} {x.get('batch_no')}" for x in brand_blocked) + "（先确认品牌或整行处理）")
                 use_rows = [x for x in use_rows if x not in brand_blocked]
             if retry_rows:
-                _ids = {id(x) for x in retry_rows}
+                _ids = {id(x) for x in self._canonical_rows(retry_rows)}
                 use_rows = [x for x in self.rows if id(x) in _ids]
                 if not use_rows:
                     _say("提示", "失败条目已不在当前清单中（报表可能已刷新），请先重新读取清单。")
@@ -8525,11 +8525,49 @@ class AssistantApp:
             "row": row,
         }
 
+    @staticmethod
+    def _row_identity(r):
+        """同一报表行的身份键（长跑/断点任务里的旧行对象与刷新后的新行对象比对用）。"""
+        def _n(v):
+            try:
+                return round(float(v), 4)
+            except Exception:
+                return 0.0
+        return (str(r.get("kind") or "").strip().lower(),
+                str(r.get("row") if r.get("row") is not None else "").strip(),
+                _ra.norm_batch(r.get("batch_no")),
+                _n(r.get("pieces")), _n(r.get("weight")))
+
+    def _canonical_rows(self, rows):
+        """把断点/失败重跑带来的旧行对象映射成当前 self.rows 里同一行的新对象。
+
+        实时查重只更新 self.rows，若直接拿旧引用去筛「新增」，旧行会带着过期状态被重复开单。
+        先按 kind+行号+批号+件数+重量 精确匹配；行号缺失/变化时用 kind+批号+件数+重量 唯一匹配。
+        """
+        cur = [x for x in (self.rows or []) if x.get("kind") in ("purchase", "transfer")]
+        by_id = {id(x): x for x in cur}
+        by_key = {self._row_identity(x): x for x in cur}
+        by_bq = {}
+        for c in cur:
+            k = self._row_identity(c)
+            by_bq.setdefault((k[0], k[2], k[3], k[4]), []).append(c)
+        out = []
+        for x in (rows or []):
+            c = by_id.get(id(x)) or by_key.get(self._row_identity(x))
+            if c is None:
+                idt = self._row_identity(x)
+                lst = by_bq.get((idt[0], idt[2], idt[3], idt[4])) or []
+                if len(lst) == 1:
+                    c = lst[0]
+            out.append(c if c is not None else x)
+        return out
+
     def _dedupe_against_poc(self, rows, date):
         """开单前当场去重：只认刚实时查到的 POC 明细，不再用本地台账跳过。
 
         同批号多行必须逐行核销（每行绑定唯一 POC 明细，件数/重量精确对应）；
         一条明细只能核销一行，其余行继续作为新增进入开单，禁止批号一命中全部跳过。
+        断点续跑/重跑失败传入的旧行副本先映射回当前清单的同一行，避免副本抢不到核销名额被误当新增。
         """
         import poc_preflight as _pf
         rows = list(rows or [])
@@ -8542,23 +8580,35 @@ class AssistantApp:
                 if (not dd) or dd != date:
                     continue
             valid_details.append(d)
-        # 用当前清单全部入库行（含已录/数量异常的历史行）参与配对，保证已核销的明细不被重复占用
-        idx_cur = {id(x) for x in (self.rows or [])}
+        canonical = self._canonical_rows(rows)
+        canon_ids = {id(c) for c in canonical}
+        idx_canon = {id(x) for x in canonical if id(x) in {id(y) for y in (self.rows or [])}}
+        # 用当前清单全部入库行（含已录/数量异常的历史行）参与配对；只有当前清单里确实没有的
+        # 额外行才加入，避免旧任务副本和当前行重复参赛把已录明细“抢走”。
         all_in = [x for x in (self.rows or []) if x.get("kind") in ("purchase", "transfer")]
-        all_in += [x for x in rows if x.get("kind") in ("purchase", "transfer") and id(x) not in idx_cur]
+        cur_ids = {id(x) for x in all_in}
+        for x, c in zip(rows, canonical):
+            if x.get("kind") in ("purchase", "transfer") and id(c) not in cur_ids and id(x) not in cur_ids:
+                all_in.append(x)
+                cur_ids.add(id(x))
         pair_map = _ra.classify_rows(all_in, valid_details)
         keep = []
-        for x in rows:
+        for x, canon in zip(rows, canonical):
             if x.get("kind") not in ("purchase", "transfer"):
                 keep.append(x)
                 continue
-            p = pair_map.get(id(x), {"state": "new", "detail": None})
+            target = canon if id(canon) in {id(y) for y in (self.rows or [])} else x
+            p = pair_map.get(id(target), {"state": "new", "detail": None})
             hit = p.get("detail")
             if p.get("state") == "recorded" and hit:
                 _st = _ra.record_state_for_status(hit.get("status"))
                 x["record_state"] = _st
                 x["doc_no"] = str(hit.get("doc_no") or "")
                 x.pop("qty_exc", None)
+                if canon is not x:
+                    canon["record_state"] = _st
+                    canon["doc_no"] = str(hit.get("doc_no") or "")
+                    canon.pop("qty_exc", None)
                 self._log(f"  · 批号 {x.get('batch_no')}：POC 已存在（逐行配对命中，单号 {hit.get('doc_no') or '—'}，"
                           f"状态 {str(hit.get('status') or '').strip() or '待审核'}），跳过")
                 continue
@@ -10429,6 +10479,12 @@ class AssistantApp:
     def _resume_run(self, data: dict, mode: str):
         """按选择继续/只重跑失败/重新开始；续跑前确认 POC 已打开登录、日期和仓库已切到目标值。"""
         try:
+            if (getattr(self, "_float_starting", False)
+                    or getattr(self, "_float_run_started", 0.0)
+                    or self._poc_automation_busy()):
+                self._log("[断点续跑] 当前已有录入/读取任务在运行，已忽略本次续跑（避免并发开单重复）")
+                messagebox.showwarning("已有任务在运行", "当前有录入或 POC 读取任务正在运行，请等它结束后再续跑。\n进度已保留。")
+                return
             tp = self._resume_mod.TaskProgress()
             tp.attach_from_existing(data)
             ids = tp.select_ids(data, mode)
@@ -10530,12 +10586,12 @@ class AssistantApp:
                 self._resume_task_date = exp_date
                 self._begin_run_tracking("领用出库(续跑)")
                 self.run_btn.configure(state="disabled")
-                threading.Thread(target=self._com_thread(self._run_outbound, "出库续跑"),
+                threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_outbound), "出库续跑"),
                                  args=(rows,), daemon=True).start()
             elif flow == "inbound_transfer":
                 self._begin_run_tracking("调拨入库(续跑)")
                 self.run_btn.configure(state="disabled")
-                threading.Thread(target=self._com_thread(self._run_transfer, "调拨续跑"),
+                threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_transfer), "调拨续跑"),
                                  args=(rows, exp_date), daemon=True).start()
             elif flow in ("inbound_purchase", "inbound_mixed"):
                 self._begin_run_tracking("采购入库(续跑)")
@@ -10553,10 +10609,10 @@ class AssistantApp:
                     transfer_rows = [r for r in rows if r.get("kind") != "purchase"]
                 self.run_btn.configure(state="disabled")
                 if transfer_rows:
-                    threading.Thread(target=self._com_thread(self._run_mixed, "合并续跑"),
+                    threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_mixed), "合并续跑"),
                                      args=(groups, no_sup, transfer_rows, exp_date), daemon=True).start()
                 else:
-                    threading.Thread(target=self._com_thread(self._run_inbound, "采购续跑"),
+                    threading.Thread(target=self._com_thread(self._wrap_run_session(self._run_inbound), "采购续跑"),
                                      args=(groups, no_sup, exp_date), daemon=True).start()
             else:
                 messagebox.showinfo("断点续跑", f"未知的任务类型：{flow}")
@@ -11041,7 +11097,7 @@ class AssistantApp:
         rc = getattr(self, "run_control", None)
         act = str(action or "").strip().lower()
         if act in ("start", "start_rehearsal"):
-            if rc is not None and rc.is_active():
+            if (rc is not None and rc.is_active()) or self._poc_automation_busy():
                 self._log("[浮窗] 收到开始命令，但当前已有任务在运行 → 忽略（禁止重复开始）")
                 self._float_notice("当前已有任务在运行，已忽略重复的开始命令")
                 return
