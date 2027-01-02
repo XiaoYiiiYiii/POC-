@@ -349,7 +349,7 @@ class TransferV2(InboundV2):
             for _ in range(2):
                 self.click_id("tAdd")
                 self._sleep(0.5)
-                dlg = u.find_descendant_window(c.main, "查询", timeout=2.5)
+                dlg = u.find_descendant_window(c.main, "查询", timeout=3.0)
                 if dlg is not None:
                     break
                 c._force_front(c.doc_hwnd, maximize=True)
@@ -412,7 +412,7 @@ class TransferV2(InboundV2):
         c._force_front(c.doc_hwnd, maximize=False)
         self._sleep(0.5)
         row_no = None
-        for _ in range(8):
+        for _ in range(12):
             cells = c._detail_cells()
             for no, cols in cells.items():
                 b = (cols.get("批号") or {}).get("value")

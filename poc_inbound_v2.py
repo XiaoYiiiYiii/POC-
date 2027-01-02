@@ -413,7 +413,7 @@ class InboundV2:
         btn = popup.ButtonControl(searchDepth=8, Name="搜索")
         if btn.Exists(0.6):
             u.click_ctrl(btn)
-        self._sleep(0.7)
+        self._sleep(1.0)
         pops = u._popup_windows(self.c.main)
         return pops[0] if pops else popup
 
@@ -462,8 +462,12 @@ class InboundV2:
             return "missing", None, f"找到了「{poc_name}」但没有可点的行"
         l, t, r, b = u.as_box(cell["rect"])
         pyautogui.doubleClick((l + r) // 2, (t + b) // 2)
-        self._sleep(0.45)
-        got = u.read_value(self._field("供应商"))
+        got = ""
+        for _ in range(8):
+            self._sleep(0.15)
+            got = u.read_value(self._field("供应商"))
+            if u.norm_name(got) == u.norm_name(poc_name):
+                break
         if u.norm_name(got) != u.norm_name(poc_name):
             return "missing", None, f"供应商回读不一致：期望「{poc_name}」，实际「{got}」"
         return "ok", poc_name, why
@@ -2188,7 +2192,7 @@ class InboundV2:
             for _ in range(2):
                 c._click_btn_in(c._doc_win(), "新增")
                 self._sleep(0.5)
-                dlg_hwnd = c._wait_win(getattr(c, "DLG_TITLE", "查询"), 2.0)
+                dlg_hwnd = c._wait_win(getattr(c, "DLG_TITLE", "查询"), 3.0)
                 if dlg_hwnd:
                     break
                 c._force_front(c.doc_hwnd, maximize=True)
