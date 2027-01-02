@@ -348,17 +348,17 @@ class TransferV2(InboundV2):
             dlg = None
             for _ in range(2):
                 self.click_id("tAdd")
-                self._sleep(1.5)
+                self._sleep(0.5)
                 dlg = u.find_descendant_window(c.main, "查询", timeout=2.5)
                 if dlg is not None:
                     break
                 c._force_front(c.doc_hwnd, maximize=True)
-                self._sleep(0.4)
+                self._sleep(0.2)
             if dlg is None:
                 raise RuntimeError("点明细【新增】(tAdd) 没弹出存货『查询』窗")
 
             c._force_front(dlg.NativeWindowHandle, maximize=False)
-            self._sleep(0.4)
+            self._sleep(0.2)
             self.run_step("筛选调拨查询", lambda: self._filter_query(dlg, batch), attempts=3)
             rows = c._popup_rows(dlg)
             self.log(f"    查询「{batch}」命中 {len(rows)} 行")
@@ -406,7 +406,7 @@ class TransferV2(InboundV2):
             ok_btn.Click()
         except Exception:
             ok_btn.GetInvokePattern().Invoke()
-        self._sleep(2.0)
+        self._sleep(0.5)
 
         # 建档/切窗返回后：重新激活单据窗，按列名重新定位（不吃旧焦点）
         c._force_front(c.doc_hwnd, maximize=False)
@@ -453,6 +453,17 @@ class TransferV2(InboundV2):
         self.recheck_numbers(row_no, item)
         return True
 
+    @staticmethod
+    def _spec_same(a, b):
+        """规格比对：相同字面直接算同；报表手写常漏 dtex 的 d（如 260t/288f 对 POC 260dt/288f），
+        仅把「数字+d+t」里的 d 归一后相同才放行，其余字母/孔数不同仍严格判不符。"""
+        na, nb = u.norm_name(a), u.norm_name(b)
+        if na == nb:
+            return True
+        la = re.sub(r"(\d)d(t)", r"\1\2", na.lower())
+        lb = re.sub(r"(\d)d(t)", r"\1\2", nb.lower())
+        return la == lb
+
     def verify_auto(self, row_no, item, cols=None):
         """选存货后系统自动带出的类别/规格/等级/品牌/存货名称，与报表逐一比对。"""
         if cols is None:
@@ -471,7 +482,7 @@ class TransferV2(InboundV2):
         self.log(f"    自动带出：存货 {name!r} 规格 {spec!r} 等级 {grade!r} 品牌 {brand!r}")
         if not name:
             problems.append("存货名称为空")
-        if item.get("spec") and u.norm_name(spec) != u.norm_name(item.get("spec")):
+        if item.get("spec") and not self._spec_same(spec, item.get("spec")):
             problems.append(f"规格不一致：报表 {item.get('spec')} / POC {spec}")
         if item.get("grade") and not self.c._grade_eq(item.get("grade"), grade):
             problems.append(f"等级不一致：报表 {item.get('grade')} / POC {grade}")

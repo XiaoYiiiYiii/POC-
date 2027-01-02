@@ -6162,7 +6162,7 @@ class PocInboundClient(PocClient):
         self.doc_hwnd = None
         for _ in range(2):
             self._click_btn_in(self._find_mdi_child(self.LIST_NAME) or child, "新增")
-            time.sleep(2.0)
+            time.sleep(0.35)
             self.doc_hwnd = self._wait_win(self.DOC_TITLE, 4.0)
             if self.doc_hwnd:
                 break

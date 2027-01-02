@@ -4097,8 +4097,11 @@ class AssistantApp:
                         if dno != raw_doc:
                             r["doc_no"] = dno
                             self._log(f"[列表OCR] 单号 {raw_doc or '空'} 非法/疑似误识别 → 按UIA同批号+件数/重量行校正为 {dno}")
-                        # 仅“单号存疑/状态存疑”且 UIA 行件数/重量/状态都能对上：截图行已可信，不用点详情
-                        if (ur is not None and set(reasons) <= {"单号存疑", "状态存疑"}
+                        # 单号/状态/批号存疑，且 UIA 同行批号+件数+重量+审核状态都能对上：
+                        # 截图行已可信，不用点详情（批号被浮窗/贴边遮挡但 OCR 仍读对时，
+                        # 以前会为这一行反复点『详情』失败，白耗 1 分多钟）。
+                        if (ur is not None
+                                and set(reasons) <= {"单号存疑", "状态存疑", "批号存疑/遮挡"}
                                 and lo.qty_equal(r.get("pieces"), r.get("weight"),
                                                  ur.get("pieces"), ur.get("weight"))
                                 and str(ur.get("status") or "").strip()):
@@ -4109,7 +4112,7 @@ class AssistantApp:
                             r["fallback_reasons"] = []
                             r["uia_doc_fixed"] = True
                             self._log(f"[列表OCR] 单据 {dno} 批号 {r.get('batch')} 件数 {r.get('pieces')}："
-                                      f"单号/状态已由UIA同行校正（{ust}），件数/重量一致，无需回退详情")
+                                      f"批号/单号/状态已由UIA同行确认（{ust}），件数/重量一致，无需回退详情")
                             continue
                         _add_fb(dno, "OCR存疑(" + ",".join(reasons) + ")")
                     else:

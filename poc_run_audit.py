@@ -157,15 +157,20 @@ def brand_supplier_check(row, detail, cfg=None):
             exp = str(_core.supplier_for(cfg, rb)[0] or "").strip()
         except Exception:
             exp = ""
-    act = str(detail.get("supplier") or detail.get("poc_supplier") or "").strip()
-    if exp and act:
+    act_raw = str(detail.get("supplier") or detail.get("poc_supplier") or "").strip()
+    # 列表/详情控件会把过长供应商名截断显示成「安徽佑顺新材料..」「…」；
+    # 仅剥掉尾部省略号再比对，避免把同一家因 UI 截断误判为品牌/供应商不符。
+    def _strip_ellipsis(s):
+        return re.sub(r"(?:\.{2,}|…+|。。。+)$", "", str(s or "").strip()).strip()
+    exp_cmp, act_cmp = _strip_ellipsis(exp), _strip_ellipsis(act_raw)
+    if exp and act_raw:
         try:
             import poc_core as _core
-            ne, na = _core.norm_brand_key(exp), _core.norm_brand_key(act)
+            ne, na = _core.norm_brand_key(exp_cmp), _core.norm_brand_key(act_cmp)
         except Exception:
-            ne, na = norm_text(exp), norm_text(act)
+            ne, na = norm_text(exp_cmp), norm_text(act_cmp)
         if ne != na and ne not in na and na not in ne:
-            return False, f"POC供应商「{act}」≠ 报表品牌「{rb}」对应「{exp}」"
+            return False, f"POC供应商「{act_raw}」≠ 报表品牌「{rb}」对应「{exp}」"
     return True, ""
 
 

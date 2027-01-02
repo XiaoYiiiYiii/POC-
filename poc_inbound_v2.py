@@ -394,8 +394,12 @@ class InboundV2:
             raise u.FieldError("单据表头找不到「供应商」字段")
         r = w.BoundingRectangle
         pyautogui.click(r.right - 8, (r.top + r.bottom) // 2)
-        self._sleep(1.2)
-        pops = u._popup_windows(self.c.main)
+        pops = []
+        for _ in range(10):
+            pops = u._popup_windows(self.c.main)
+            if pops:
+                break
+            self._sleep(0.2)
         if not pops:
             raise u.FieldError("供应商参照弹窗没弹出来")
         return pops[0]
@@ -409,7 +413,7 @@ class InboundV2:
         btn = popup.ButtonControl(searchDepth=8, Name="搜索")
         if btn.Exists(0.6):
             u.click_ctrl(btn)
-        self._sleep(1.2)
+        self._sleep(0.7)
         pops = u._popup_windows(self.c.main)
         return pops[0] if pops else popup
 
@@ -443,7 +447,7 @@ class InboundV2:
             pyautogui.press("esc")
             self._sleep(0.4)
             return "ambiguous" if "候选" in why else "missing", None, why
-        rows = self.c._popup_rows(pop)
+        # 复用上面已读到的 rows，不再重复整窗遍历一次参照网格（省约 1~3 秒/单）
         cell = None
         for row in rows:
             for col, info in row.items():
@@ -458,7 +462,7 @@ class InboundV2:
             return "missing", None, f"找到了「{poc_name}」但没有可点的行"
         l, t, r, b = u.as_box(cell["rect"])
         pyautogui.doubleClick((l + r) // 2, (t + b) // 2)
-        self._sleep(0.9)
+        self._sleep(0.45)
         got = u.read_value(self._field("供应商"))
         if u.norm_name(got) != u.norm_name(poc_name):
             return "missing", None, f"供应商回读不一致：期望「{poc_name}」，实际「{got}」"
@@ -2179,24 +2183,24 @@ class InboundV2:
         pop = None
         for attempt in (1, 2):
             c._force_front(self.c.doc_hwnd, maximize=True)
-            self._sleep(0.4)
+            self._sleep(0.2)
             dlg_hwnd = None
             for _ in range(2):
                 c._click_btn_in(c._doc_win(), "新增")
-                self._sleep(1.5)
+                self._sleep(0.5)
                 dlg_hwnd = c._wait_win(getattr(c, "DLG_TITLE", "查询"), 2.0)
                 if dlg_hwnd:
                     break
                 c._force_front(c.doc_hwnd, maximize=True)
-                self._sleep(0.4)
+                self._sleep(0.2)
             if not dlg_hwnd:
                 raise RuntimeError("点明细【新增】没弹出存货『查询』窗")
             pop = c.ua.ControlFromHandle(dlg_hwnd)
             c._force_front(dlg_hwnd, maximize=False)
-            self._sleep(0.3)
+            self._sleep(0.15)
             self.run_step("筛选存货查询",
                           lambda: c._popup_filter_text(pop, batch, None), attempts=3)
-            self._sleep(1.0)
+            self._sleep(0.7)
             rows = c._popup_rows(pop)
             hit = None
             for row in rows:
@@ -2225,9 +2229,9 @@ class InboundV2:
                 self._sleep(0.5)
                 continue
 
-        # 定位刚带回的明细行：按批号精确匹配
+        # 定位刚带回的明细行：按批号精确匹配（最长等 5 秒，通常第一次就命中）
         row_no = None
-        for _ in range(6):
+        for _ in range(10):
             cells = c._detail_cells()
             for no, cols in cells.items():
                 b = (cols.get("批号", {}) or {}).get("value")
@@ -2271,9 +2275,10 @@ class InboundV2:
             self._fill_cell(row_no, "重量", item.get("weight"), numeric=True)
         # 明细备注：按当前口径一律不填（要恢复时把配置 fill_detail_remark 改 true）
         remark = (item.get("remark") or "").strip()
-        item_name = ((c._detail_cells().get(row_no, {}) or {}).get("存货名称", {}) or {}).get("value") or ""
-        if self.fill_remark and remark and not self._remark_is_luster(remark, item_name):
-            self._fill_cell(row_no, "备注", remark)
+        if self.fill_remark and remark:
+            item_name = ((c._detail_cells().get(row_no, {}) or {}).get("存货名称", {}) or {}).get("value") or ""
+            if not self._remark_is_luster(remark, item_name):
+                self._fill_cell(row_no, "备注", remark)
         # 货位必须选上（采购/调拨都一样），否则保存会被 POC 拒绝、单据算白录
         self.ensure_location(row_no)
         # 收尾：把还开着的单元格编辑器提交掉，否则点「保存」只会吞掉这次点击
@@ -2570,7 +2575,7 @@ class InboundV2:
                 pyautogui.press("enter")
         except Exception:
             pyautogui.press("enter")
-        self._sleep(1.6)
+        self._sleep(0.5)
 
     def _fill_cell(self, row_no, column, value, numeric=False, attempts=3):
         """按控件行索引写入并回读：每行单元格用 UIA 控件名『列 row N』定位，不手写屏幕坐标。"""
