@@ -933,32 +933,50 @@ def _resolve_sheet_names(path: str) -> list:
     return _probe_sheets(path) or []
 
 
-def _match_sheet(names: list, want: str):
-    """在页签列表里匹配目标页签；返回实际页签名。
+def _match_sheet(names: list, want: str, hidden_names=None):
+    """在页签列表里匹配目标页签；返回 (实际页签名, 是否命中显式目标)。
 
-    先全等，再去首尾空格容错；want 为空或匹配不到时返回第一个页签（报表首个即最新日期）。
-    第二个返回值表示是否命中了显式指定的目标页签。
-    """
+    重点：优先只在**可见页签**里匹配。工作簿常同时残留隐藏的旧日期模板页签
+    （例如隐藏的『1月2日』与可见的『1月2日 』同名只差尾空格），若按精确名先匹配
+    会优先读到隐藏旧表导致数量严重偏少；因此先可见页签全等→可见页签去首尾空格→
+    才允许回退隐藏页签。want 为空时取第一个可见页签（首个即最新日期）。"""
     if not names:
         return "", False
+    hidden = set(hidden_names or [])
+    visible = [s for s in names if s not in hidden]
+    pool = visible or list(names)
     if not want or not want.strip():
-        # 未指定页签：默认首个（最新日期），不算未命中，不弹回退告警
-        return names[0], True
+        return pool[0], True
     w = want.strip()
-    for s in names:
+    for s in pool:
         if s == w:
             return s, True
-    for s in names:
+    for s in pool:
         if s.strip() == w:
             return s, True
-    return names[0], False
+    # 可见页签都匹配不到时，才回退到隐藏页签（如整张表只有隐藏的旧页签）
+    if visible and len(visible) != len(names):
+        for s in names:
+            if s in hidden and (s == w or s.strip() == w):
+                return s, True
+    return pool[0], False
 
 
 def list_sheets(xlsx_path: str):
+    """列出可见页签；隐藏的旧日期模板页签不暴露给界面下拉。"""
     wb = openpyxl.load_workbook(xlsx_path, read_only=True)
-    names = wb.sheetnames
-    wb.close()
-    return names
+    try:
+        names = list(wb.sheetnames)
+        vis = []
+        for s in names:
+            try:
+                if str(getattr(wb[s], "sheet_state", "visible")).lower() == "visible":
+                    vis.append(s)
+            except Exception:
+                pass
+        return vis or names
+    finally:
+        wb.close()
 
 
 def list_sheets_for(cfg: dict):
@@ -1232,7 +1250,14 @@ def _load_ws(cfg: dict, sheet_name: str = None):
     if com is not None:
         _app, wb = com
         names = [wb.Sheets(j).Name for j in range(1, wb.Sheets.Count + 1)]
-        actual, hit = _match_sheet(names, want)
+        hidden = []
+        for j in range(1, wb.Sheets.Count + 1):
+            try:
+                if int(wb.Sheets(j).Visible or 0) == 0:
+                    hidden.append(wb.Sheets(j).Name)
+            except Exception:
+                pass
+        actual, hit = _match_sheet(names, want, hidden)
         ws = _GridSheet(_com_sheet_grid(wb, actual))
         ws._resolved_sheet = actual
         ws._sheet_hit = hit
@@ -1260,7 +1285,14 @@ def _load_ws(cfg: dict, sheet_name: str = None):
                 except Exception:
                     pass
             time.sleep(CLOUD_RETRY_WAIT)
-    actual, hit = _match_sheet(wb.sheetnames, want)
+    hidden = []
+    for s in wb.sheetnames:
+        try:
+            if str(getattr(wb[s], "sheet_state", "visible")).lower() != "visible":
+                hidden.append(s)
+        except Exception:
+            pass
+    actual, hit = _match_sheet(wb.sheetnames, want, hidden)
     ws = _pick_ws(wb, actual)
     ws._resolved_sheet = actual
     ws._sheet_hit = hit

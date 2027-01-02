@@ -195,8 +195,16 @@ def read_outbound_rows(cfg: dict):
     wb = openpyxl.load_workbook(cfg["excel_path"], data_only=True)
     target = (cfg.get("sheet_name") or "").strip()
     ws = None
+    visible = []
+    for s in wb.sheetnames:
+        try:
+            if str(getattr(wb[s], "sheet_state", "visible")).lower() == "visible":
+                visible.append(s)
+        except Exception:
+            pass
+    pool = visible or list(wb.sheetnames)
     if target:
-        for s in wb.sheetnames:
+        for s in pool:
             if s.strip() == target:
                 ws = wb[s]
                 break
