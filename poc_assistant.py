@@ -4798,6 +4798,37 @@ class AssistantApp:
             self._log(f"读取 POC 导出表失败: {e}")
             return False
 
+    @staticmethod
+    def _stop_decision_key(batch, raw):
+        import re as _re
+        b = _re.sub(r"\s+", "", str(batch or "")).upper()
+        r = _re.sub(r"\s+", "", str(raw or ""))
+        return f"{b}|{r}"
+
+    def _stop_decision_for(self, batch, raw):
+        tbl = self.cfg.get("brand_stop_decisions")
+        if not isinstance(tbl, dict):
+            return None
+        d = tbl.get(self._stop_decision_key(batch, raw))
+        return d if isinstance(d, dict) else None
+
+    def _remember_stop_decision(self, batch, raw, action, brand=""):
+        tbl = self.cfg.get("brand_stop_decisions")
+        if not isinstance(tbl, dict):
+            tbl = {}
+            self.cfg["brand_stop_decisions"] = tbl
+        tbl[self._stop_decision_key(batch, raw)] = {
+            "batch_no": str(batch or "").strip(),
+            "raw": str(raw or "").strip(),
+            "action": str(action or ""),
+            "brand": str(brand or "").strip(),
+            "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            self._save_cfg()
+        except Exception as e:
+            self._log(f"[品牌留痕] 保存停供行处理记忆失败：{type(e).__name__}: {e}")
+
     def _analyze_brands(self, rows, interactive=False):
         """品牌后处理（读取清单后对全量行调用一次）：
         - 品牌只从 xlsx 单元格直读原文；只做白名单/用户维护别名全字符串精确匹配；
@@ -4855,14 +4886,42 @@ class AssistantApp:
                 x["brand_infer_source"] = infer_src
                 x["brand_infer_candidates"] = cands
                 if is_stop:
-                    x["brand_unknown"] = True
-                    x["supplier"] = None
-                    x["supplier_pending"] = True
-                    x["supplier_src"] = ""
-                    x["brand_state"] = "不入库-待确认"
-                    x["brand_change_reason"] = "命中停供/取消词"
-                    self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终=待确认（不自动改品牌） "
-                              f"原因=命中停供/取消词；候选={cands or '无'}（{infer_src}）")
+                    dec = self._stop_decision_for(batch, raw)
+                    if dec and dec.get("action") == "cancel":
+                        x["brand_unknown"] = True
+                        x["supplier"] = None
+                        x["supplier_pending"] = True
+                        x["supplier_src"] = ""
+                        x["brand_state"] = "不入库"
+                        x["brand_cancelled"] = True
+                        x["brand_decision_memory"] = True
+                        x["brand_change_reason"] = "沿用上次人工确认：整行取消（停供记忆）"
+                        self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终=整行取消（不入库） "
+                                  f"原因=沿用上次人工选择（停供记忆，不再弹窗；批号 {batch}）")
+                    elif dec and dec.get("action") == "adopt" and str(dec.get("brand") or "").strip():
+                        final = str(dec.get("brand") or "").strip()
+                        x["brand"] = final
+                        x["brand_unknown"] = False
+                        x["brand_inferred"] = False
+                        x["brand_state"] = None
+                        x["brand_decision_memory"] = True
+                        x["brand_source"] = "人工确认记忆"
+                        x["brand_change_reason"] = "沿用上次人工确认（停供行）"
+                        sup, pend = core.supplier_for(self.cfg, final)
+                        x["supplier"] = sup
+                        x["supplier_pending"] = pend if sup else True
+                        x["supplier_src"] = "停供记忆（人工确认品牌）" if sup else ""
+                        self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终「{final}」 "
+                                  f"原因=沿用上次人工确认（停供记忆，不再弹窗；批号 {batch}；供应商={sup or '待确认'}）")
+                    else:
+                        x["brand_unknown"] = True
+                        x["supplier"] = None
+                        x["supplier_pending"] = True
+                        x["supplier_src"] = ""
+                        x["brand_state"] = "不入库-待确认"
+                        x["brand_change_reason"] = "命中停供/取消词"
+                        self._log(f"[品牌留痕] 行{row_no} 原值「{raw or '空'}」→ 最终=待确认（不自动改品牌） "
+                                  f"原因=命中停供/取消词；候选={cands or '无'}（{infer_src}）")
                 else:
                     # 不弹窗、不阻断：白名单未命中一律按 xlsx 原文直接采用，绝不自动归并/改写
                     final_raw = raw.strip()
@@ -4976,8 +5035,9 @@ class AssistantApp:
             x["brand_state"] = "不入库"
             x["brand_cancelled"] = True
             x["brand_change_reason"] = "人工选择：整行取消"
+            self._remember_stop_decision(batch, raw, "cancel", "")
             self._log(f"[品牌留痕] 行{row} 原值「{raw or '空'}」→ 最终=整行取消（不入库） "
-                      f"原因=人工选择（批号 {batch}，确认不参与录入）")
+                      f"原因=人工选择（批号 {batch}，确认不参与录入；已记住，下次不再询问）")
             return
         # 采用品牌（仅限人工在弹窗中选择的候选或原文）
         final = str(ans or "").strip()
@@ -4992,8 +5052,9 @@ class AssistantApp:
             x["supplier"] = sup
             x["supplier_pending"] = pend if sup else True
             x["supplier_src"] = "品牌人工确认" if sup else ""
+            self._remember_stop_decision(batch, raw, "adopt", final)
             self._log(f"[品牌留痕] 行{row} 原值「{raw or '空'}」→ 最终「{final}」 "
-                      f"原因=人工选择（弹窗确认；候选来源={src or '原文'}；批号 {batch}）")
+                      f"原因=人工选择（弹窗确认；候选来源={src or '原文'}；批号 {batch}；已记住，下次不再询问）")
 
     def _brand_choose(self, title, msg, choices):
         """模态选择对话框：choices=[(label, value), ...]，返回 value；关闭窗口返回 None。"""
